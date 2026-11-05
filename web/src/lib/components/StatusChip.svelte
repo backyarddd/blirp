@@ -12,6 +12,8 @@
   const NO_UPDATE: StatusInfo = { label: 'No update', tone: 'detached', pulse: false };
   const info = $derived(remote === 'offline' ? OFFLINE : remote === 'stale' ? NO_UPDATE : sessionStatusInfo(session));
   const title = $derived.by(() => {
+    if (remote === null && session.status === 'detached' && !session.stopped_by_user)
+      return 'The process ended with the computer or the blirp daemon (shutdown, restart or update). Resume continues it.';
     if (remote === null) return undefined;
     const last = sessionStatusInfo(session).label;
     const name = app.machineName(session.machine_id);

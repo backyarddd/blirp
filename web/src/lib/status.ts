@@ -15,7 +15,7 @@ const INFO: Record<SessionStatus, StatusInfo> = {
   waiting: { label: 'Waiting', tone: 'waiting', pulse: false },
   completed: { label: 'Completed', tone: 'completed', pulse: false },
   failed: { label: 'Failed', tone: 'failed', pulse: false },
-  detached: { label: 'Detached', tone: 'detached', pulse: false },
+  detached: { label: 'Interrupted', tone: 'detached', pulse: false },
 };
 
 export function statusInfo(status: SessionStatus): StatusInfo {

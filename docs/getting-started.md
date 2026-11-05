@@ -32,7 +32,7 @@ It reports the data directory, `config.toml`, the database, whether the daemon i
 
 In a terminal pane, copy with Ctrl+Shift+C (Cmd+C on macOS; on Windows plain Ctrl+C too while text is selected) and paste with Ctrl+Shift+V (Cmd+V on macOS; on Windows plain Ctrl+V too, as in Windows Terminal and VS Code). On Linux and macOS plain Ctrl+V goes to the program in the terminal, as in native terminals. Every other key goes to the program; the few blirp keeps are listed in [Terminal keys](projects-and-sessions.md#terminal-keys). Pasting a screenshot or a copied file, or dropping files onto the pane, puts their paths into the terminal so the agent can attach them ([projects-and-sessions.md](projects-and-sessions.md#pasting-images-and-files)). The key choice follows the computer your browser or desktop app runs on, not the session's machine.
 
-The session opens as a tab with the live terminal. The sidebar lists sessions grouped by project, each with a status chip: Working, Idle, Waiting (the agent needs you), Completed, Failed, Detached.
+The session opens as a tab with the live terminal. The sidebar lists sessions grouped by project, each with a status chip: Working, Idle, Waiting (the agent needs you), Completed, Failed, Interrupted.
 
 ### A project without a folder
 

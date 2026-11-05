@@ -84,6 +84,23 @@ pub struct ExitInfo {
     pub stopped_by_user: bool,
 }
 
+/// Exit code Windows gives console processes it ends at shutdown, restart or
+/// logoff (DBG_TERMINATE_PROCESS).
+const WINDOWS_SHUTDOWN_EXIT: i32 = 0x4001_0004;
+
+/// Status of a session whose process exited on its own. A Windows
+/// shutdown, restart or logoff interrupted the session rather than failed
+/// it: like a daemon restart it is Detached, and Resume continues it.
+fn exit_status(code: i32) -> SessionStatus {
+    if code == 0 {
+        SessionStatus::Completed
+    } else if cfg!(windows) && code == WINDOWS_SHUTDOWN_EXIT {
+        SessionStatus::Detached
+    } else {
+        SessionStatus::Failed
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TermEvent {
     Data(Bytes),
@@ -377,11 +394,7 @@ impl Terminal {
                 } else {
                     ExitInfo {
                         code: Some(code),
-                        status: if code == 0 {
-                            SessionStatus::Completed
-                        } else {
-                            SessionStatus::Failed
-                        },
+                        status: exit_status(code),
                         stopped_by_user: false,
                     }
                 };
@@ -951,6 +964,19 @@ mod unix_fd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_shutdown_exit_is_interrupted_not_failed() {
+        assert_eq!(exit_status(0), SessionStatus::Completed);
+        assert_eq!(exit_status(1), SessionStatus::Failed);
+        assert_eq!(exit_status(-1), SessionStatus::Failed);
+        let shutdown = exit_status(1_073_807_364);
+        if cfg!(windows) {
+            assert_eq!(shutdown, SessionStatus::Detached);
+        } else {
+            assert_eq!(shutdown, SessionStatus::Failed);
+        }
+    }
 
     #[test]
     fn snapshot_reproduces_scrollback_screen_and_title() {

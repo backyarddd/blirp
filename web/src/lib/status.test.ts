@@ -30,6 +30,7 @@ describe('status mapping', () => {
     expect(ALL.filter((st) => statusInfo(st).pulse)).toEqual(['starting', 'working']);
     expect(statusInfo('waiting').tone).toBe('waiting');
     expect(statusInfo('starting').tone).toBe('working');
+    expect(statusInfo('detached').label).toBe('Interrupted');
   });
   it('knows which sessions are live and have a terminal', () => {
     expect(ALL.filter(isLive)).toEqual(['starting', 'working', 'idle', 'waiting']);

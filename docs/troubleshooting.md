@@ -88,7 +88,7 @@ The runtime token changes at every daemon start, so a browser tab opened with `b
 - Windows 10 1809 or newer is required.
 - An agent that seems stuck at startup usually waits for a terminal answer; blirp answers cursor-position and device-attribute queries while no client is attached. If a TUI still hangs, attach the terminal (open the session) and report the agent and version.
 - `npm` agents are started as `node <script>` from their `.cmd` shim; if `node` is not on the daemon's `PATH`, launching fails with `spawn_failed`.
-- Sessions end when the daemon ends (Windows job object), so an update or a daemon crash turns running sessions into Detached. Use **Resume**.
+- Sessions end when the daemon ends (Windows job object), so an update or a daemon crash turns running sessions into Interrupted. Use **Resume**.
 
 ## An agent is missing or "not installed"
 

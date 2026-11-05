@@ -25,7 +25,7 @@ Not when launching sessions. Only `blirp hooks install` edits agent user configs
 You do not write or maintain anything, it works across different agents, it covers sessions started anywhere, older history stays searchable instead of being cut, and the injected block is bounded in size. You can still keep your own instruction files; blirp does not touch them.
 
 **What happens to running sessions when I close the window?**
-They keep running in the daemon. Reopen from the tray. **Quit blirp** in the tray (or stopping the daemon) ends them; they show as Detached and can be resumed.
+They keep running in the daemon. Reopen from the tray. **Quit blirp** in the tray (or stopping the daemon) ends them; they show as Interrupted and can be resumed.
 
 **Can I use blirp without the desktop app?**
 Yes: install with `--no-app` and run `blirp` (or `blirp daemon --detach` and `blirp open`) for the same UI in your browser. That is also how a headless hub runs.

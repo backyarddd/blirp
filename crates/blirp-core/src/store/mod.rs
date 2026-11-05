@@ -705,7 +705,12 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                summary_json, distilled_through_seq, tokens_in, tokens_out, cost_usd, parent_session_id,
                stopped_by_user, title_updated_at, project_updated_at, compacted_at,
                context_near_full_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+             -- A Windows shutdown exit (0x40010004) is an interruption, not
+             -- a failure (V20): rows written as failed before that rule, still
+             -- in the hub log or sent by an older peer, are stored detached.
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,
+               CASE WHEN ?9 = 'failed' AND ?16 = 1073807364 THEN 'detached' ELSE ?9 END,
+               ?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
              ON CONFLICT(id) DO UPDATE SET
                -- Title and project: each keeps its newest edit by its own
                -- time (ties by value), whatever the rest of the row is (§10).
@@ -1063,6 +1068,49 @@ pub(crate) mod tests {
                 .body_md,
             "one"
         );
+    }
+
+    // V20: sessions Windows ended at shutdown (exit code 0x40010004) were
+    // recorded as failed; they were interrupted, so they become detached.
+    #[test]
+    fn shutdown_failures_migrate_to_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blirp.db");
+        let c = Connection::open(&path).unwrap();
+        for sql in &migrations::MIGRATIONS[..19] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", 19).unwrap();
+        c.execute_batch(
+            "INSERT INTO sessions(id, project_id, machine_id, agent, origin, cwd, status, started_at, last_activity_at, exit_code) VALUES
+               ('shut', 'p', 'm', 'claude', 'blirp', '/w', 'failed', 1, 1, 1073807364),
+               ('crash', 'p', 'm', 'claude', 'blirp', '/w', 'failed', 1, 1, 1),
+               ('done', 'p', 'm', 'claude', 'blirp', '/w', 'completed', 1, 1, 1073807364);",
+        )
+        .unwrap();
+        drop(c);
+        let store = Store::open(&path).unwrap();
+        let status = |id: &str| -> String {
+            store
+                .read(|c| {
+                    Ok(
+                        c.query_row("SELECT status FROM sessions WHERE id = ?1", [id], |r| {
+                            r.get::<_, String>(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(status("shut"), "detached");
+        assert_eq!(status("crash"), "failed");
+        assert_eq!(status("done"), "completed");
+        // A row still written as failed later (the hub log, an older peer)
+        // is stored detached too.
+        let mut late = super::sessions::tests::session("late", "p", 1);
+        late.status = crate::model::SessionStatus::Failed;
+        late.exit_code = Some(1_073_807_364);
+        store.insert_session(&late).unwrap();
+        assert_eq!(status("late"), "detached");
     }
 
     // V19: this machine's sessions without a successful summary had

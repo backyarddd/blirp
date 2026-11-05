@@ -146,8 +146,8 @@ External sessions (started in your own terminal) show up while they run, marked 
 | Idle | Agent finished its turn (Stop hook), or no output for 2 s. |
 | Waiting | Agent needs you: permission prompt or idle notification (only agents with a Notification hook: Claude Code and Gemini CLI). |
 | Completed | Process exited with code 0, or you stopped it, or the agent reported session end. External sessions become Completed when their transcript goes quiet. |
-| Failed | Process exited with a non-zero code, or could not be spawned. |
-| Detached | The daemon stopped (or restarted) while the session was running. The process is gone; use Resume. |
+| Failed | Process exited with a non-zero code, or could not be spawned. A shutdown, restart or logoff is not a failure: those sessions are Interrupted. |
+| Interrupted | The process ended with the computer (shutdown, restart or logoff; on Windows the exit code is 0x40010004) or with blirp's daemon (stop, update, restart) while the session was running. The process is gone; use Resume. |
 
 A session you stop with **Stop** (UI or `blirp stop <id>`) is recorded as Completed with `stopped_by_user` set, whatever exit code the agent returns, and its chip reads **Stopped**, so a deliberate stop is distinguishable from the agent finishing on its own. Stop kills the whole process tree (Windows job object; process group SIGHUP then SIGKILL after 3 s on macOS/Linux). Only sessions blirp launched can be stopped from blirp; external sessions belong to the terminal that started them.
 
@@ -201,7 +201,7 @@ Sessions started outside blirp (your own terminal, an IDE terminal, a script) ar
 
 - have origin `external`, are shown read-only (transcript, summary) with Resume when the agent supports it,
 - are distilled like blirp sessions, so their work reaches the next session's memory,
-- are never marked Detached by a daemon restart.
+- are never marked Interrupted by a daemon restart.
 
 A session launched by blirp is linked to its transcript by the agent session id (Claude Code, set at launch) or by agent + folder + first event within 60 s of launch.
 

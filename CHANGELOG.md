@@ -17,6 +17,13 @@ so every tag needs one.
   below by most recent activity.
 - Sidebar: an open "⋯" menu closes when its session moves, so it can no longer
   act on a different session than the one it sits on.
+- Sessions ended by a Windows shutdown, restart or logoff are no longer marked
+  Failed; they are Interrupted and can be resumed. Existing ones are fixed on
+  upgrade.
+
+### Changed
+
+- The Detached status is now called Interrupted.
 
 ## [0.4.1] - 2026-10-14
 

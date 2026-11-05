@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 /// Index `i` holds the migration that moves the schema from version `i` to `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
 ];
 
 /// Schema of §5. Note on the FTS tables: they are external-content tables keyed
@@ -528,6 +528,15 @@ UPDATE sessions SET distilled_through_seq = -1
  WHERE distilled_through_seq = 0
    AND (summary_json IS NULL OR json_extract(summary_json, '$.distilled_at') IS NULL)
    AND machine_id = (SELECT json_extract(value_json, '$') FROM settings WHERE key = 'machine_id');
+"#;
+
+/// Sessions Windows ended at shutdown, restart or logoff (exit code
+/// 0x40010004) were recorded as failed; they were interrupted, like a
+/// daemon restart, and can be resumed. Every machine fixes its own copies:
+/// the exit code says the same thing on each.
+const V20: &str = r#"
+UPDATE sessions SET status = 'detached'
+ WHERE status = 'failed' AND exit_code = 1073807364;
 "#;
 
 #[derive(Debug, thiserror::Error)]

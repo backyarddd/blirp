@@ -76,7 +76,7 @@ It is on by default for the hub and off for other machines ([configuration](conf
 ## Limits
 
 - The hub must be on and online. If it is unreachable the session cannot be attached (`machine_unreachable`), but it keeps running there.
-- Restarting the hub's daemon (or the hub) ends its running sessions; they become **Detached**. **Resume** continues the agent's conversation (`claude --resume` and the equivalents), in a new process.
+- Restarting the hub's daemon (or the hub) ends its running sessions; they become **Interrupted**. **Resume** continues the agent's conversation (`claude --resume` and the equivalents), in a new process.
 - Terminal history lives in the hub daemon's RAM, not on disk: 10 000 lines per session, gone when the session ends. The agent's transcript is ingested as usual, so search and project memory keep it.
 - Sessions run as the hub's user with the hub's files, credentials and tools. The dialog never transfers secrets from the PC; clone only passes a URL, and a hub copy holds only what project file sync uploaded (secrets are left out).
 - The folder browser is limited to the home folder of the hub user.
