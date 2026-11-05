@@ -4,7 +4,7 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { isSeparator, tidy, type MenuAction, type MenuItem } from '../menu';
+  import { anchorMoved, isSeparator, tidy, type MenuAction, type MenuItem } from '../menu';
 
   interface Props {
     items: MenuItem[];
@@ -91,7 +91,7 @@
       const active = document.activeElement;
       const target = returnTo;
       returnTo = null;
-      if (target?.isConnected && (active === null || active === document.body || m.contains(active))) target.focus();
+      if (target?.isConnected && (active === null || active === document.body || m.contains(active))) target.focus({ preventScroll: true });
     };
     m.addEventListener('beforetoggle', onBefore);
     m.addEventListener('toggle', onToggle);
@@ -99,6 +99,28 @@
       m.removeEventListener('beforetoggle', onBefore);
       m.removeEventListener('toggle', onToggle);
     };
+  });
+
+  // Lists re-sort live: a menu left over a row that moved would act on a row it no longer sits on.
+  $effect(() => {
+    if (!open) return;
+    const el = trigger ?? returnTo;
+    if (!el) return;
+    const start = el.getBoundingClientRect();
+    let raf = requestAnimationFrame(function check() {
+      // Moving a showing popover in the DOM hides it without a toggle event: record that it closed,
+      // or the next open would not set `open` anew and would run unguarded.
+      if (!menu?.matches(':popover-open')) {
+        open = false;
+        return;
+      }
+      if (!el.isConnected || anchorMoved(start, el.getBoundingClientRect())) {
+        if (menu?.matches(':popover-open')) menu.hidePopover();
+        return;
+      }
+      raf = requestAnimationFrame(check);
+    });
+    return () => cancelAnimationFrame(raf);
   });
 
   function onKey(e: KeyboardEvent): void {

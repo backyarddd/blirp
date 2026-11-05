@@ -99,6 +99,25 @@ test('right-click on a session card opens its menu; Rename renames it, Undo take
   await expect(openMenu()).toHaveCount(0);
 });
 
+test("a session's open menu closes when a new session moves its card", async () => {
+  const p = await project('Menu move project');
+  const s = await endedShell(p.id, 'Moved card');
+  await page.goto(`${env.url}/sessions/${s.id}`);
+  await card(s.id).hover();
+  await sidebar().getByRole('button', { name: 'Actions for Moved card' }).click();
+  await expect(page.getByRole('menu', { name: 'Actions for Moved card', exact: true })).toBeVisible();
+  // A running session sorts above ended ones, so the ended card moves down under its open menu.
+  const live = await apiCall<SessionRow>('POST', '/api/sessions', { agent: 'shell', project_id: p.id });
+  await expect(card(live.id)).toBeVisible();
+  await expect(openMenu()).toHaveCount(0);
+  // Opening it again after the move is guarded as well.
+  await card(s.id).hover();
+  await sidebar().getByRole('button', { name: 'Actions for Moved card' }).click();
+  await expect(page.getByRole('menu', { name: 'Actions for Moved card', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await apiCall('POST', `/api/sessions/${live.id}/stop`);
+});
+
 test('F2 on a focused session card renames it; Shift+F10 opens its menu', async () => {
   const p = await apiCall<ProjectRow[]>('GET', '/api/projects').then((all) => all.find((x) => x.name === 'Menu project'));
   if (!p) throw new Error('Menu project is missing');

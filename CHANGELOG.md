@@ -10,6 +10,14 @@ so every tag needs one.
 
 ## [Unreleased]
 
+### Fixed
+
+- Sidebar: sessions no longer jump around when their status changes or a new
+  one starts. Running sessions are listed oldest started first, ended ones
+  below by most recent activity.
+- Sidebar: an open "⋯" menu closes when its session moves, so it can no longer
+  act on a different session than the one it sits on.
+
 ## [0.4.1] - 2026-10-14
 
 ### Changed

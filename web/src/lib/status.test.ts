@@ -127,7 +127,7 @@ describe('groupSessions', () => {
       ['Alpha', ['2']],
     ]);
   });
-  it('orders working, then waiting, then other live sessions, then ended by last activity, then id', () => {
+  it('orders live sessions oldest started first, then ended by last activity, then id', () => {
     const at = (id: string, status: SessionStatus, last: number, started = 0): Session => ({
       ...mk(id, 'a'),
       status,
@@ -137,21 +137,20 @@ describe('groupSessions', () => {
     const list = [
       at('old', 'completed', 5),
       at('tie-a', 'failed', 50),
-      at('idle-live', 'idle', 1),
+      at('idle-live', 'idle', 1, 30),
       at('long-running', 'completed', 100, -1000),
       at('tie-b', 'completed', 50),
-      at('working', 'working', 2),
-      at('waiting', 'waiting', 3),
+      at('working', 'working', 2, 10),
+      at('waiting', 'waiting', 3, 20),
     ];
-    expect([...list].sort(sessionOrder({ selfId: 'm', machines: new Map(), now: 100 })).map((s) => s.id)).toEqual([
-      'working',
-      'waiting',
-      'idle-live',
-      'long-running',
-      'tie-b',
-      'tie-a',
-      'old',
-    ]);
+    const ctx: LiveContext = { selfId: 'm', machines: new Map(), now: 100 };
+    const expected = ['working', 'waiting', 'idle-live', 'long-running', 'tie-b', 'tie-a', 'old'];
+    expect([...list].sort(sessionOrder(ctx)).map((s) => s.id)).toEqual(expected);
+    // A status change among live sessions never reorders them.
+    const flipped = list.map((s) => (s.id === 'working' ? { ...s, status: 'idle' as const } : s.id === 'idle-live' ? { ...s, status: 'working' as const } : s));
+    expect(flipped.sort(sessionOrder(ctx)).map((s) => s.id)).toEqual(expected);
+    // Equal start: id ascending.
+    expect([at('b', 'idle', 1, 5), at('a', 'working', 9, 5)].sort(sessionOrder(ctx)).map((s) => s.id)).toEqual(['a', 'b']);
   });
   it('keeps live and recent sessions in the Recent view', () => {
     const DAY = 24 * 60 * 60_000;
@@ -211,7 +210,7 @@ describe('groupSessions', () => {
     expect(remoteLiveState({ ...quiet, status: 'completed' }, ctx({ other: false }))).toBeNull();
     expect(remoteLiveState(quiet, ctx({ other: false }, null))).toBeNull();
     const order = (c: LiveContext): string[] => [ended, quiet, mineIdle, fresh].sort(sessionOrder(c)).map((x) => x.id);
-    expect(order(ctx({ other: true }))).toEqual(['fresh', 'quiet', 'mine', 'ended']);
+    expect(order(ctx({ other: true }))).toEqual(['fresh', 'mine', 'quiet', 'ended']);
     expect(order(ctx({ other: false }))).toEqual(['mine', 'fresh', 'ended', 'quiet']);
     expect(order(ctx({}))).toEqual(['fresh', 'mine', 'ended', 'quiet']);
   });

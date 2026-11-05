@@ -8,6 +8,7 @@
   import BulkBar from '../../lib/components/BulkBar.svelte';
   import ListChecks from '@lucide/svelte/icons/list-checks';
   import { markedFirst, sessionArchived, sessionKey } from '../../lib/marks';
+  import { sessionOrder } from '../../lib/status';
   import { Selection } from '../../lib/selection.svelte';
 
   let { project }: { project: ProjectSummary } = $props();
@@ -62,7 +63,8 @@
       items
         .filter((s) => !app.deletedSessions.has(s.id))
         .map((s) => app.sessionById.get(s.id) ?? s)
-        .filter((s) => s.project_id === pid && (app.showArchived || !sessionArchived(s, app.archived, app.projectById))),
+        .filter((s) => s.project_id === pid && (app.showArchived || !sessionArchived(s, app.archived, app.projectById)))
+        .sort(sessionOrder(app.liveContext())),
       (s) => app.pinned.has(sessionKey(s.id)),
     ),
   );

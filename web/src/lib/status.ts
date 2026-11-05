@@ -174,23 +174,21 @@ export function isRecent(s: Session, ctx: LiveContext): boolean {
   return isPinned(s, ctx) || ctx.now - s.last_activity_at <= RECENT_MS;
 }
 
-/** Sort rank: working first, then waiting, then other live; ended last. */
-function rank(s: Session, ctx: LiveContext): number {
-  if (!isPinned(s, ctx)) return 0;
-  if (s.status === 'working' || s.status === 'starting') return 3;
-  return s.status === 'waiting' ? 2 : 1;
-}
-
 /**
- * The list order: working sessions first, then waiting, then other live ones, since a process is
- * attached and the user can act on them even after hours of idling; ended ones last. Within a rank,
- * most recent activity first (a long-running session started yesterday but working now is not
- * buried), then id. The daemon's order is only a start: the client re-sorts every list with this.
+ * The list order: live sessions (with a status that can be trusted) first, oldest started first, so a
+ * new session lands below the ones already running and no status change or new output moves a card;
+ * ended ones last, most recent activity first. Ties by id. The daemon's order is only a start: the
+ * client re-sorts every list with this.
  */
 export function sessionOrder(ctx: LiveContext): (a: Session, b: Session) => number {
   return (a, b) => {
-    const byRank = rank(b, ctx) - rank(a, ctx);
-    if (byRank !== 0) return byRank;
+    const liveA = isPinned(a, ctx);
+    const liveB = isPinned(b, ctx);
+    if (liveA !== liveB) return liveA ? -1 : 1;
+    if (liveA) {
+      if (a.started_at !== b.started_at) return a.started_at - b.started_at;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    }
     if (a.last_activity_at !== b.last_activity_at) return b.last_activity_at - a.last_activity_at;
     return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
   };

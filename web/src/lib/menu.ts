@@ -43,3 +43,8 @@ export function tidy(items: readonly MenuItem[]): MenuItem[] {
 export function actionsOf(items: readonly MenuItem[]): MenuAction[] {
   return items.filter((i): i is MenuAction => !isSeparator(i));
 }
+
+/** The element a menu belongs to moved (a list re-sorted under it), so the menu no longer sits on it. */
+export function anchorMoved(from: Pick<DOMRect, 'top' | 'left'>, to: Pick<DOMRect, 'top' | 'left'>): boolean {
+  return Math.abs(to.top - from.top) > 1 || Math.abs(to.left - from.left) > 1;
+}
