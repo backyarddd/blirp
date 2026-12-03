@@ -113,7 +113,45 @@ compacted_at: number | null,
  * (codex `token_count`); set when usage crosses that line, not again
  * until it drops below. Written by the owner's ingest, like tokens.
  */
-context_near_full_at: number | null, };
+context_near_full_at: number | null, 
+/**
+ * Execution engine (`pty` legacy CLI/shell, `native` HTTP/SSE harness, or
+ * `runtime` headless subscription adapter such as Codex/Claude/ACP).
+ */
+engine_kind: EngineKind, 
+/**
+ * Active provider id for native/runtime sessions (e.g. `anthropic`,
+ * `deepseek`, `openrouter`, `codex`, `claude_code`, `opencode`).
+ */
+provider_id: string | null, 
+/**
+ * Active model id for native/runtime sessions.
+ */
+model_id: string | null, 
+/**
+ * Active reasoning effort level for native/runtime sessions.
+ */
+effort: EffortLevel | null, 
+/**
+ * Active permission mode for native/runtime sessions.
+ */
+permission_mode: PermissionMode | null, 
+/**
+ * Latest reported context tokens currently occupying the model window.
+ */
+context_used: number, 
+/**
+ * Context window capacity of the active model (0 when unknown).
+ */
+context_limit: number, 
+/**
+ * Cumulative prompt-cache read tokens across this session.
+ */
+cache_read_tokens: number, 
+/**
+ * Cumulative prompt-cache creation/write tokens across this session.
+ */
+cache_write_tokens: number, };
 
 export type Event = { session_id: string, seq: number, ts: number, kind: EventKind, 
 /**
@@ -506,7 +544,45 @@ compacted_at: number | null,
  * (codex `token_count`); set when usage crosses that line, not again
  * until it drops below. Written by the owner's ingest, like tokens.
  */
-context_near_full_at: number | null, };
+context_near_full_at: number | null, 
+/**
+ * Execution engine (`pty` legacy CLI/shell, `native` HTTP/SSE harness, or
+ * `runtime` headless subscription adapter such as Codex/Claude/ACP).
+ */
+engine_kind: EngineKind, 
+/**
+ * Active provider id for native/runtime sessions (e.g. `anthropic`,
+ * `deepseek`, `openrouter`, `codex`, `claude_code`, `opencode`).
+ */
+provider_id: string | null, 
+/**
+ * Active model id for native/runtime sessions.
+ */
+model_id: string | null, 
+/**
+ * Active reasoning effort level for native/runtime sessions.
+ */
+effort: EffortLevel | null, 
+/**
+ * Active permission mode for native/runtime sessions.
+ */
+permission_mode: PermissionMode | null, 
+/**
+ * Latest reported context tokens currently occupying the model window.
+ */
+context_used: number, 
+/**
+ * Context window capacity of the active model (0 when unknown).
+ */
+context_limit: number, 
+/**
+ * Cumulative prompt-cache read tokens across this session.
+ */
+cache_read_tokens: number, 
+/**
+ * Cumulative prompt-cache creation/write tokens across this session.
+ */
+cache_write_tokens: number, };
 
 export type LaunchSession = { 
 /**
@@ -526,9 +602,33 @@ cwd?: string,
  */
 add_folder?: boolean, 
 /**
- * Agent id, e.g. `claude` or `custom:<name>`.
+ * Agent id, e.g. `claude` or `custom:<name>`. Optional when
+ * `engine_kind` is `native` or `runtime`.
  */
 agent: string, 
+/**
+ * Execution engine: defaults to `pty` when `agent` is supplied without
+ * `provider_id`, else `native` or `runtime`.
+ */
+engine_kind?: EngineKind, 
+/**
+ * Provider id for native/runtime sessions (`anthropic`, `openai`,
+ * `deepseek`, `openrouter`, `gemini`, `ollama`, `codex`, `claude_code`,
+ * `opencode`, `copilot`, `gemini_cli`).
+ */
+provider_id?: string, 
+/**
+ * Model id within `provider_id`.
+ */
+model_id?: string, 
+/**
+ * Reasoning effort level for native/runtime sessions.
+ */
+effort?: EffortLevel, 
+/**
+ * Initial permission mode for native/runtime sessions.
+ */
+permission_mode?: PermissionMode, 
 /**
  * Typed into the agent once its output settles, followed by Enter.
  */
@@ -1111,9 +1211,144 @@ windows_pty?: WindowsPty, } | { "type": "readonly" } | { "type": "resize", cols:
 export type TerminalClientMessage = { "type": "input", data: string, } | { "type": "resize", cols: number, rows: number, };
 
 /**
+ * Which execution engine runs a session.
+ */
+export type EngineKind = "pty" | "native" | "runtime";
+
+/**
+ * Reasoning / thinking effort level for harness turns.
+ */
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+
+/**
+ * Tool approval posture cycled with Shift+Tab in the harness UI.
+ */
+export type PermissionMode = "ask" | "auto_edit" | "plan" | "bypass";
+
+export type ProviderKind = "native_api" | "runtime_subscription" | "acp_runtime";
+
+export type ProviderAuthSource = "none" | "secret" | "env" | "oauth" | "cli";
+
+export type ToolCategory = "read" | "edit" | "shell" | "search" | "mcp" | "agent" | "plan";
+
+export type OutputStream = "stdout" | "stderr";
+
+export type RiskLevel = "low" | "medium" | "high";
+
+export type ApprovalDecision = "allow_once" | "allow_session" | "allow_project" | "deny";
+
+export type SwitchMode = "native_ir" | "handoff_bridge";
+
+export type StopReason = "end_turn" | "max_tokens" | "cancelled" | "error";
+
+export type DiffLineKind = "context" | "added" | "removed";
+
+export type BoardStatus = "pending" | "in_progress" | "done" | "blocked";
+
+export type PromptQueueMode = "queue" | "steer";
+
+export type ModelPricing = { input_per_million: number, output_per_million: number, cache_read_per_million: number, cache_write_per_million: number, };
+
+export type ModelSpec = { provider_id: string, model_id: string, display_name: string, engine_kind: EngineKind, context_limit: number, max_output_tokens: number, pricing: ModelPricing, supports_tools: boolean, supports_vision: boolean, supports_cache: boolean, effort_levels: Array<EffortLevel>, };
+
+export type ProviderInfo = { id: string, display_name: string, kind: ProviderKind, engine_kind: EngineKind, enabled: boolean, configured: boolean, auth_source: ProviderAuthSource, 
+/**
+ * Masked secret hint (e.g. `sk-a…4f9a`) or CLI login account note.
+ */
+auth_hint: string | null, base_url: string | null, supports_oauth: boolean, version: string | null, detail: string | null, models: Array<ModelSpec>, };
+
+export type McpServerStatus = { name: string, enabled: boolean, transport: McpTransport, connected: boolean, tool_count: number, error: string | null, };
+
+/**
+ * `GET /api/providers`: configured providers, detected subscription runtimes,
+ * unified model catalog, and MCP servers.
+ */
+export type ProvidersOverview = { default_provider: string, default_model: string, providers: Array<ProviderInfo>, mcp_servers: Array<McpServerStatus>, };
+
+/**
+ * `PUT /api/providers/:id/secret`: store a local-only API key / base URL.
+ */
+export type SetProviderSecret = { api_key?: string, base_url?: string, };
+
+/**
+ * `POST /api/providers/openrouter/oauth/start`.
+ */
+export type OAuthStartResponse = { authorize_url: string, state: string, };
+
+export type DiffLine = { kind: DiffLineKind, old_line: number | null, new_line: number | null, text: string, };
+
+export type DiffHunk = { old_start: number, old_lines: number, new_start: number, new_lines: number, lines: Array<DiffLine>, };
+
+export type BoardItem = { id: string, title: string, status: BoardStatus, };
+
+export type PendingApproval = { request_id: string, call_id: string, tool: string, summary: string, command_or_path: string | null, risk: RiskLevel, created_at: number, };
+
+export type HarnessCheckpoint = { id: string, session_id: string, turn_seq: number, path: string, created_at: number, existed_before: boolean, };
+
+export type SessionDiffFile = { path: string, checkpoint_id: string | null, lines_added: number, lines_removed: number, hunks: Array<DiffHunk>, };
+
+export type SessionDiff = { session_id: string, files: Array<SessionDiffFile>, total_added: number, total_removed: number, };
+
+export type RevertCheckpointRequest = { checkpoint_id: string, };
+
+export type RevertCheckpointResponse = { checkpoint_id: string, path: string, restored: boolean, };
+
+/**
+ * Structured live event emitted by both `NativeEngine` and `RuntimeEngine`.
+ */
+export type HarnessEvent = { "type": "user_message", turn_id: string, turn_seq: number | null, text: string, attachments: Array<string>, } | { "type": "turn_started", turn_id: string, provider_id: string, model_id: string, effort: EffortLevel, } | { "type": "thinking_delta", turn_id: string, text: string, } | { "type": "thinking_done", turn_id: string, duration_ms: number, } | { "type": "text_delta", turn_id: string, text: string, } | { "type": "tool_call_started", turn_id: string, call_id: string, name: string, category: ToolCategory, input_preview: JsonValue, } | { "type": "tool_output_delta", turn_id: string, call_id: string, stream: OutputStream, chunk: string, } | { "type": "file_diff", turn_id: string, call_id: string, path: string, hunks: Array<DiffHunk>, checkpoint_id: string, lines_added: number, lines_removed: number, } | { "type": "tool_call_finished", turn_id: string, call_id: string, ok: boolean, duration_ms: number, summary: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", request_id: string, decision: ApprovalDecision, } | { "type": "usage_updated", turn_id: string, tokens_in: number, tokens_out: number, cache_read: number, cache_write: number, context_used: number, context_limit: number, cost_usd: number, } | { "type": "board_updated", items: Array<BoardItem>, } | { "type": "subagent_spawned", child_session_id: string, role: string, status: SessionStatus, } | { "type": "model_switched", from_provider: string, from_model: string, to_provider: string, to_model: string, mode: SwitchMode, } | { "type": "permission_mode_changed", mode: PermissionMode, } | { "type": "effort_changed", effort: EffortLevel, } | { "type": "compacted", before_tokens: number, after_tokens: number, summary_preview: string, } | { "type": "turn_rewound", target_turn_seq: number, restored_files: Array<string>, removed_turns: number, } | { "type": "turn_finished", turn_id: string, stop_reason: StopReason, duration_ms: number, } | { "type": "error", code: string, message: string, retryable: boolean, };
+
+/**
+ * Sequenced harness event envelope transmitted on `/api/sessions/:id/ws`.
+ */
+export type SequencedHarnessEvent = { seq: number, ts: number, event: HarnessEvent, };
+
+/**
+ * Frames sent by the server on `/api/sessions/:id/ws`.
+ */
+export type HarnessServerMessage = { "type": "snapshot", session: Session, board: Array<BoardItem>, pending_approvals: Array<PendingApproval>, events: Array<SequencedHarnessEvent>, last_seq: number, queued_prompts: Array<string>, subagent_ids: Array<string>, } | { "type": "replay", events: Array<SequencedHarnessEvent>, last_seq: number, } | { "type": "event", entry: SequencedHarnessEvent, } | { "type": "readonly" } | { "type": "lag_reset" } | { "type": "exit", status: SessionStatus, };
+
+/**
+ * Frames accepted from clients on `/api/sessions/:id/ws`.
+ */
+export type HarnessClientMessage = { "type": "send_prompt", text: string, attachments: Array<string>, mode: PromptQueueMode, } | { "type": "cancel_turn" } | { "type": "approve", request_id: string, decision: ApprovalDecision, message: string | null, } | { "type": "switch_model", provider_id: string, model_id: string, } | { "type": "set_effort", effort: EffortLevel, } | { "type": "set_permission_mode", mode: PermissionMode, } | { "type": "compact", focus: string | null, };
+
+export type HookEvent = "pre_tool_use" | "post_edit" | "post_tool_use" | "pre_compact" | "stop";
+
+export type HarnessHookConfig = { event: HookEvent, matcher?: string, command: string, timeout_secs: number, };
+
+export type SessionPreset = { name: string, provider_id: string, model_id: string, effort: EffortLevel, permission_mode: PermissionMode, worktree: boolean, };
+
+export type RewindRequest = { target_turn_seq: number, restore_code: boolean, restore_chat: boolean, fork: boolean, };
+
+export type RewindResponse = { session_id: string, restored_files: Array<string>, removed_turns: number, forked_session: Session | null, };
+
+export type GitStageRequest = { paths: Array<string>, unstage: boolean, };
+
+export type GitCommitRequest = { message: string, paths: Array<string>, push: boolean, };
+
+export type GitCommitResponse = { commit_sha: string, branch: string | null, pushed: boolean, };
+
+export type GitPrStatus = { installed: boolean, number: number | null, title: string | null, url: string | null, state: string | null, checks_state: string | null, branch: string | null, };
+
+export type GitCreatePrRequest = { title: string, body: string, draft: boolean, base: string | null, };
+
+export type CrossModelReviewRequest = { provider_id: string | null, model_id: string | null, prompt: string | null, };
+
+export type CrossModelReviewResponse = { child_session_id: string, provider_id: string, model_id: string, summary: string, };
+
+export type MentionItem = { kind: string, label: string, value: string, detail: string | null, };
+
+export type CustomCommandItem = { name: string, description: string, source: string, prompt: string, };
+
+export type UsageSummary = { today_usd: number, week_usd: number, total_usd: number, sessions_today: number, openrouter_remaining_usd: number | null, };
+
+export type AttentionItem = { session_id: string, project_id: string, machine_id: string, title: string, status: SessionStatus, pending_approvals: Array<PendingApproval>, updated_at: number, };
+
+/**
  * User configuration. Every section and key is optional; missing values take defaults.
  */
-export type Config = { daemon: DaemonConfig, machine: MachineConfig, agents: AgentsConfig, sessions: SessionsConfig, memory: MemoryConfig, sync: SyncConfig, portal: PortalConfig, update: UpdateConfig, files: FilesConfig, };
+export type Config = { daemon: DaemonConfig, machine: MachineConfig, agents: AgentsConfig, sessions: SessionsConfig, memory: MemoryConfig, sync: SyncConfig, portal: PortalConfig, update: UpdateConfig, files: FilesConfig, harness: HarnessConfig, providers: { [key in string]: ProviderConfig }, mcp: McpConfig, };
 
 export type DaemonConfig = { 
 /**
@@ -1139,6 +1374,53 @@ export type SessionsConfig = { worktree_default: boolean,
  * Unset: on for the hub role (cloud sessions), off otherwise.
  */
 keep_awake?: boolean, };
+
+/**
+ * Native agent harness defaults (`docs/design/native-harness.md`).
+ */
+export type HarnessConfig = { 
+/**
+ * Default provider id for new native/runtime sessions (e.g. `anthropic`,
+ * `openai`, `deepseek`, `openrouter`, `gemini`, `ollama`, `claude_code`,
+ * `codex`, `opencode`, `copilot`, `gemini_cli`).
+ */
+default_provider: string, 
+/**
+ * Default model id within `default_provider`.
+ */
+default_model: string, default_effort: EffortLevel, default_permission_mode: PermissionMode, 
+/**
+ * Automatically compact context when usage crosses this fraction (0.5..=0.98).
+ */
+auto_compact_threshold: number, 
+/**
+ * Maximum concurrent subagent sessions spawned by one parent.
+ */
+max_subagents: number, 
+/**
+ * Show full verbose tool calls/diffs in the stream by default.
+ */
+verbose_stream: boolean, 
+/**
+ * Refresh the `models.dev` catalog cache in the background (at most daily).
+ */
+refresh_catalog: boolean, allow_rules: Array<string>, deny_rules: Array<string>, fallback_providers: Array<string>, max_session_usd: number, distill_provider?: string, distill_model?: string, hooks: Array<HarnessHookConfig>, presets: Array<SessionPreset>, trusted_mcp_projects: Array<string>, webhook_url?: string, };
+
+/**
+ * Per-provider non-secret configuration (`[providers.<id>]`). API keys and
+ * OAuth tokens live strictly in `BLIRP_HOME/secrets/providers/<id>.json`.
+ */
+export type ProviderConfig = { enabled: boolean, base_url?: string, default_model?: string, 
+/**
+ * Optional extra command/args for custom ACP runtime providers.
+ */
+command?: string, args: Array<string>, };
+
+export type McpTransport = "stdio" | "streamable_http";
+
+export type McpServerConfig = { name: string, enabled: boolean, transport: McpTransport, command?: string, args: Array<string>, url?: string, env: { [key in string]: string }, };
+
+export type McpConfig = { servers: Array<McpServerConfig>, };
 
 /**
  * State of the last scan of a folder: `busy` while a git operation
@@ -1440,7 +1722,7 @@ export type PrunedWorktree = { path: string, session_id: string, removed: boolea
  */
 reason: string | null, };
 
-export type Summarizer = "auto" | "claude" | "codex" | "ollama" | "none";
+export type Summarizer = "auto" | "native" | "claude" | "codex" | "ollama" | "none";
 
 export type BriefMode = "auto" | "review";
 

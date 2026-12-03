@@ -1,0 +1,1699 @@
+//! `NativeEngine`: streaming multi-provider ReAct agent loop with parallel
+//! read-only tool execution, serial mutating execution, policy/approval gates,
+//! exponential backoff retry, usage/cost persistence, and auto-compaction.
+
+use crate::catalog::{estimate_cost, is_native_provider, lookup_model};
+use crate::compact::{self, estimate_messages_tokens};
+use crate::hooks::{HookOutcome, run_hooks};
+use crate::ir::{
+    CanonicalMessage, CanonicalRole, CompletionRequest, ContentPart, ProviderDelta, UsageReport,
+};
+use crate::policy::{
+    ApprovalGate, PolicyCheck, PolicyDecision, PolicyEngine, is_safe_local_target,
+    resolve_against_cwd,
+};
+use crate::providers::{self, ProviderError};
+use crate::skills::{discover_instruction_files, discover_skills};
+use crate::tools::{SubagentSpawner, ToolContext, ToolOutput, ToolRegistry};
+use blirp_core::config::{Config, HookEvent};
+use blirp_core::model::{
+    ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, PendingApproval, PermissionMode,
+    RecordStatus, Session, StopReason, SwitchMode,
+};
+use blirp_core::paths::Paths;
+use blirp_core::redact::{redact, redact_json};
+use blirp_core::secrets::resolve_provider_secret;
+use blirp_core::store::{RecordFilter, Store, StoredTurn};
+use data_encoding::BASE64;
+use serde_json::{Value as JsonValue, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+const MAX_REACT_STEPS: usize = 40;
+const MAX_PARALLEL_READ_TOOLS: usize = 8;
+const MAX_RETRY_ATTEMPTS: usize = 3;
+const STATIC_SYSTEM_PROMPT: &str = "\
+You are blirp's native coding agent running directly inside the user's workspace.\n\
+Be concise, accurate, and grounded in actual files and command output.\n\
+Always read relevant files before editing them. Prefer targeted `edit_file` changes over rewriting whole files.\n\
+Use `update_board` to track multi-step tasks and `mem_record` to capture durable decisions or gotchas.\n\
+Verify changes with tests or build commands when appropriate, and never fabricate outputs.";
+
+/// Parameters for executing one turn in [`NativeEngine`].
+pub struct NativeTurnParams {
+    pub session_id: String,
+    pub project_id: String,
+    pub turn_id: String,
+    pub cwd: PathBuf,
+    pub provider_id: String,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub permission_mode: PermissionMode,
+    pub prompt: String,
+    pub attachments: Vec<String>,
+    pub inject_memory: bool,
+    pub handoff_prefix: Option<String>,
+    pub steering_queue: Arc<Mutex<Vec<String>>>,
+    pub subagent_spawner: Option<SubagentSpawner>,
+}
+
+/// Result of one completed turn in [`NativeEngine`].
+#[derive(Debug, Clone)]
+pub struct NativeTurnResult {
+    pub final_text: String,
+    pub stop_reason: StopReason,
+}
+
+/// Core ReAct execution engine for native API providers.
+pub struct NativeEngine {
+    pub paths: Paths,
+    pub store: Arc<Store>,
+    pub http: reqwest::Client,
+    pub tools: ToolRegistry,
+    pub policy: PolicyEngine,
+}
+
+const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+
+fn image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn load_image_attachment(cwd: &Path, raw: &str) -> Option<ContentPart> {
+    let p = Path::new(raw);
+    if !is_safe_local_target(p) {
+        return None;
+    }
+    let resolved = resolve_against_cwd(cwd, p);
+    let media_type = image_media_type(&resolved)?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&resolved).ok()?;
+    Some(ContentPart::Image {
+        media_type: media_type.to_string(),
+        base64: BASE64.encode(&bytes),
+    })
+}
+
+/// Render the project's brief and active records into a single memory block
+/// capped at `config.memory.inject_max_chars`. Returns `None` for chat buckets
+/// or projects with no memory yet.
+pub fn render_project_memory_block(
+    store: &Store,
+    config: &Config,
+    project_id: &str,
+) -> Option<String> {
+    if let Ok(Some(proj)) = store.get_project(project_id)
+        && proj.chats
+    {
+        return None;
+    }
+    let max_chars = config.memory.inject_max_chars as usize;
+    let mut mem = String::new();
+    if let Ok(Some(brief)) = store.get_brief(project_id)
+        && !brief.body_md.trim().is_empty()
+    {
+        mem.push_str(brief.body_md.trim());
+        mem.push_str("\n\n");
+    }
+    if let Ok(records) = store.list_records(
+        project_id,
+        &RecordFilter {
+            status: Some(RecordStatus::Active),
+            kind: None,
+        },
+    ) && !records.is_empty()
+    {
+        mem.push_str("## Active records\n");
+        for r in records.iter().take(20) {
+            mem.push_str(&format!("- [{}] {}: {}\n", r.kind, r.title, r.body));
+        }
+    }
+    let trimmed = mem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(max_chars).collect();
+    Some(format!("# blirp memory\n\n{clipped}"))
+}
+
+impl NativeEngine {
+    pub fn new(
+        paths: Paths,
+        store: Arc<Store>,
+        http: reqwest::Client,
+        tools: ToolRegistry,
+    ) -> Self {
+        let policy = PolicyEngine::new(&paths);
+        Self {
+            paths,
+            store,
+            http,
+            tools,
+            policy,
+        }
+    }
+
+    /// Execute one full user turn (potentially spanning multiple ReAct tool steps).
+    pub async fn run_turn(
+        &self,
+        config: &Config,
+        params: NativeTurnParams,
+        gate: Arc<ApprovalGate>,
+        tx: mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> NativeTurnResult {
+        let turn_started = Instant::now();
+        let _ = tx.send(HarnessEvent::TurnStarted {
+            turn_id: params.turn_id.clone(),
+            provider_id: params.provider_id.clone(),
+            model_id: params.model_id.clone(),
+            effort: params.effort,
+        });
+
+        // Build and persist the user turn.
+        let mut user_parts = Vec::new();
+        let mut prompt_text = String::new();
+        if let Some(ref handoff) = params.handoff_prefix
+            && !handoff.trim().is_empty()
+        {
+            prompt_text.push_str(handoff.trim());
+            prompt_text.push_str("\n\n");
+        }
+        prompt_text.push_str(&params.prompt);
+        let mut attached_images = Vec::new();
+        if !params.attachments.is_empty() {
+            prompt_text.push_str("\n\nAttached files:\n");
+            for att in &params.attachments {
+                prompt_text.push_str(&format!("- {att}\n"));
+                if let Some(img) = load_image_attachment(&params.cwd, att) {
+                    attached_images.push(img);
+                }
+            }
+        }
+        user_parts.push(ContentPart::Text { text: prompt_text });
+        user_parts.extend(attached_images);
+        let user_msg = CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: user_parts,
+        };
+
+        let mut messages = self.load_messages(&params.session_id);
+        let segment_id = blirp_core::new_id();
+        let mut last_turn_seq = self.persist_turn(
+            &params.session_id,
+            &segment_id,
+            &params.provider_id,
+            &params.model_id,
+            &user_msg,
+        );
+        messages.push(user_msg);
+
+        self.persist_event(
+            &params.session_id,
+            EventKind::User,
+            &params.prompt,
+            Some(json!({
+                "turn_id": params.turn_id,
+                "attachments": params.attachments,
+            })),
+        );
+
+        let system_dynamic = self.build_dynamic_system_prompt(
+            config,
+            &params.project_id,
+            &params.cwd,
+            params.inject_memory,
+        );
+        let tool_specs = self.tools.specs_for_cwd(Some(&params.cwd)).await;
+        let mut active_provider = params.provider_id.clone();
+        let mut active_model = params.model_id.clone();
+        let mut model_spec = lookup_model(&active_provider, &active_model);
+        let mut context_limit = model_spec.as_ref().map_or(128_000, |m| m.context_limit);
+        let mut max_output_tokens = model_spec
+            .as_ref()
+            .and_then(|m| u32::try_from(m.max_output_tokens).ok())
+            .unwrap_or(16_384);
+
+        let (mut secret, _, _) = resolve_provider_secret(&self.paths, &active_provider);
+        let mut final_text = String::new();
+        let mut stop_reason = StopReason::EndTurn;
+
+        for _step in 0..MAX_REACT_STEPS {
+            if cancel.is_cancelled() {
+                stop_reason = StopReason::Cancelled;
+                break;
+            }
+
+            // Enforce per-session spend cap before each model call.
+            if config.harness.max_session_usd > 0.0
+                && let Ok(Some(sess)) = self.store.get_session(&params.session_id)
+                && sess.cost_usd >= config.harness.max_session_usd
+            {
+                let _ = tx.send(HarnessEvent::Error {
+                    code: "budget_exceeded".into(),
+                    message: format!(
+                        "Session spend (${:.4}) reached configured max_session_usd (${:.4}).",
+                        sess.cost_usd, config.harness.max_session_usd
+                    ),
+                    retryable: false,
+                });
+                stop_reason = StopReason::Error;
+                break;
+            }
+
+            // Inject any user steering messages queued mid-turn before calling the model.
+            let steered: Vec<String> = {
+                let mut q = params
+                    .steering_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *q)
+            };
+            for s in steered {
+                let steer_msg = CanonicalMessage::user_text(s.clone());
+                last_turn_seq = self.persist_turn(
+                    &params.session_id,
+                    &segment_id,
+                    &active_provider,
+                    &active_model,
+                    &steer_msg,
+                );
+                messages.push(steer_msg);
+                self.persist_event(&params.session_id, EventKind::User, &s, None);
+            }
+
+            let req = CompletionRequest {
+                model_id: active_model.clone(),
+                system_static: STATIC_SYSTEM_PROMPT.to_string(),
+                system_dynamic: system_dynamic.clone(),
+                messages: messages.clone(),
+                tools: tool_specs.clone(),
+                max_tokens: max_output_tokens,
+                effort: params.effort,
+                temperature: None,
+            };
+
+            let step_outcome = self
+                .stream_with_retry(
+                    config,
+                    &active_provider,
+                    secret.as_deref(),
+                    &req,
+                    &params.turn_id,
+                    &tx,
+                    cancel.clone(),
+                )
+                .await;
+
+            let (step, used_provider, used_model) = match step_outcome {
+                Ok(s) => s,
+                Err(ProviderError::Cancelled) => {
+                    stop_reason = StopReason::Cancelled;
+                    break;
+                }
+                Err(err) => {
+                    let _ = tx.send(HarnessEvent::Error {
+                        code: err.code().into(),
+                        message: err.to_string(),
+                        retryable: err.is_retryable(),
+                    });
+                    stop_reason = StopReason::Error;
+                    break;
+                }
+            };
+
+            if used_provider != active_provider || used_model != active_model {
+                active_provider = used_provider;
+                active_model = used_model;
+                model_spec = lookup_model(&active_provider, &active_model);
+                context_limit = model_spec.as_ref().map_or(128_000, |m| m.context_limit);
+                max_output_tokens = model_spec
+                    .as_ref()
+                    .and_then(|m| u32::try_from(m.max_output_tokens).ok())
+                    .unwrap_or(16_384);
+                let (next_secret, _, _) = resolve_provider_secret(&self.paths, &active_provider);
+                secret = next_secret;
+            }
+
+            if !step.text.is_empty() {
+                final_text = step.text.clone();
+            }
+
+            // Update session usage, cost, and context watermark.
+            if let Some(usage) = step.usage {
+                let step_cost = model_spec
+                    .as_ref()
+                    .map_or(0.0, |m| estimate_cost(m, &usage));
+                let reported_ctx = usage.total_context_tokens();
+                let ctx_used = if reported_ctx > 0 {
+                    reported_ctx
+                } else {
+                    estimate_messages_tokens(&messages)
+                };
+                let now = blirp_core::now_ms();
+                let updated = self.store.modify_session(&params.session_id, |s| {
+                    s.tokens_in = s.tokens_in.saturating_add(usage.tokens_in);
+                    s.tokens_out = s.tokens_out.saturating_add(usage.tokens_out);
+                    s.cache_read_tokens = s.cache_read_tokens.saturating_add(usage.cache_read);
+                    s.cache_write_tokens = s.cache_write_tokens.saturating_add(usage.cache_write);
+                    s.cost_usd += step_cost;
+                    s.context_used = ctx_used;
+                    s.context_limit = context_limit;
+                    s.last_activity_at = now;
+                    if context_limit > 0 && (ctx_used as f64 / context_limit as f64) >= 0.90 {
+                        s.context_near_full_at.get_or_insert(now);
+                    }
+                });
+                let (total_in, total_out, total_cache_read, total_cache_write, total_cost) =
+                    match updated.as_ref() {
+                        Ok(s) => (
+                            s.tokens_in,
+                            s.tokens_out,
+                            s.cache_read_tokens,
+                            s.cache_write_tokens,
+                            s.cost_usd,
+                        ),
+                        Err(_) => (
+                            usage.tokens_in,
+                            usage.tokens_out,
+                            usage.cache_read,
+                            usage.cache_write,
+                            step_cost,
+                        ),
+                    };
+                let _ = tx.send(HarnessEvent::UsageUpdated {
+                    turn_id: params.turn_id.clone(),
+                    tokens_in: total_in,
+                    tokens_out: total_out,
+                    cache_read: total_cache_read,
+                    cache_write: total_cache_write,
+                    context_used: ctx_used,
+                    context_limit,
+                    cost_usd: total_cost,
+                });
+            }
+
+            // Persist the canonical assistant message.
+            let mut assistant_parts = Vec::new();
+            if !step.thinking.is_empty()
+                || step.thinking_signature.is_some()
+                || step.encrypted_reasoning.is_some()
+            {
+                assistant_parts.push(ContentPart::Thinking {
+                    text: step.thinking,
+                    signature: step.thinking_signature,
+                    encrypted_blob: step.encrypted_reasoning,
+                    origin_provider: Some(active_provider.clone()),
+                });
+            }
+            if !step.text.is_empty() {
+                assistant_parts.push(ContentPart::Text {
+                    text: step.text.clone(),
+                });
+            }
+            for call in &step.tool_calls {
+                assistant_parts.push(ContentPart::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+            }
+            if !assistant_parts.is_empty() {
+                let assistant_msg = CanonicalMessage {
+                    role: CanonicalRole::Assistant,
+                    parts: assistant_parts,
+                };
+                last_turn_seq = self.persist_turn(
+                    &params.session_id,
+                    &segment_id,
+                    &active_provider,
+                    &active_model,
+                    &assistant_msg,
+                );
+                messages.push(assistant_msg);
+            }
+
+            if !step.text.is_empty() {
+                self.persist_event(
+                    &params.session_id,
+                    EventKind::Assistant,
+                    &step.text,
+                    Some(json!({ "turn_id": params.turn_id })),
+                );
+            }
+
+            if step.tool_calls.is_empty() {
+                stop_reason = step.stop_reason;
+                break;
+            }
+
+            // Execute tool calls: batch read-only calls and subagents in parallel,
+            // and execute other mutating/interactive calls serially with policy/hooks.
+            let results = self
+                .execute_tool_calls(
+                    config,
+                    &params,
+                    last_turn_seq,
+                    &step.tool_calls,
+                    &gate,
+                    &tx,
+                    cancel.clone(),
+                )
+                .await;
+
+            if cancel.is_cancelled() {
+                stop_reason = StopReason::Cancelled;
+                break;
+            }
+
+            let tool_msg = CanonicalMessage {
+                role: CanonicalRole::Tool,
+                parts: results,
+            };
+            last_turn_seq = self.persist_turn(
+                &params.session_id,
+                &segment_id,
+                &active_provider,
+                &active_model,
+                &tool_msg,
+            );
+            messages.push(tool_msg);
+        }
+
+        // Auto-compact if context utilization crossed threshold and turn succeeded.
+        if matches!(stop_reason, StopReason::EndTurn | StopReason::MaxTokens)
+            && !cancel.is_cancelled()
+            && let Ok(Some(sess)) = self.store.get_session(&params.session_id)
+            && compact::should_auto_compact(
+                sess.context_used,
+                sess.context_limit,
+                config.harness.auto_compact_threshold,
+            )
+        {
+            let hook_res = run_hooks(
+                &config.harness.hooks,
+                HookEvent::PreCompact,
+                None,
+                &params.cwd,
+                json!({
+                    "session_id": params.session_id,
+                    "turn_id": params.turn_id,
+                    "context_used": sess.context_used,
+                    "context_limit": sess.context_limit,
+                }),
+            )
+            .await;
+            if hook_res == HookOutcome::Allow {
+                let _ = compact::compact_session(
+                    &self.http,
+                    &self.store,
+                    config,
+                    &params.session_id,
+                    &active_provider,
+                    &active_model,
+                    secret.as_deref(),
+                    None,
+                    &tx,
+                    cancel.clone(),
+                )
+                .await;
+            }
+        }
+
+        let _ = run_hooks(
+            &config.harness.hooks,
+            HookEvent::Stop,
+            None,
+            &params.cwd,
+            json!({
+                "session_id": params.session_id,
+                "turn_id": params.turn_id,
+                "stop_reason": stop_reason.as_str(),
+            }),
+        )
+        .await;
+
+        let duration_ms = i64::try_from(turn_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let _ = tx.send(HarnessEvent::TurnFinished {
+            turn_id: params.turn_id,
+            stop_reason,
+            duration_ms,
+        });
+
+        NativeTurnResult {
+            final_text,
+            stop_reason,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_once(
+        &self,
+        config: &Config,
+        provider_id: &str,
+        secret: Option<&str>,
+        req: &CompletionRequest,
+        turn_id: &str,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<StepOutput, (ProviderError, bool)> {
+        let mut rx = providers::stream_provider_completion(
+            &self.http,
+            provider_id,
+            config,
+            secret,
+            req,
+            cancel,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+
+        let mut out = StepOutput::default();
+        let mut emitted_any = false;
+        let mut thinking_started: Option<Instant> = None;
+        let mut thinking_finished = false;
+        let mut stream_err: Option<ProviderError> = None;
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(ProviderDelta::ThinkingDelta(chunk)) => {
+                    emitted_any = true;
+                    thinking_started.get_or_insert_with(Instant::now);
+                    out.thinking.push_str(&chunk);
+                    let _ = tx.send(HarnessEvent::ThinkingDelta {
+                        turn_id: turn_id.to_string(),
+                        text: chunk,
+                    });
+                }
+                Ok(ProviderDelta::ThinkingSignature(sig)) => {
+                    out.thinking_signature
+                        .get_or_insert_with(String::new)
+                        .push_str(&sig);
+                }
+                Ok(ProviderDelta::EncryptedReasoning(enc)) => {
+                    out.encrypted_reasoning = Some(enc);
+                }
+                Ok(ProviderDelta::TextDelta(chunk)) => {
+                    emitted_any = true;
+                    if let Some(ts) = thinking_started
+                        && !thinking_finished
+                    {
+                        thinking_finished = true;
+                        let ms = i64::try_from(ts.elapsed().as_millis()).unwrap_or(0);
+                        let _ = tx.send(HarnessEvent::ThinkingDone {
+                            turn_id: turn_id.to_string(),
+                            duration_ms: ms,
+                        });
+                    }
+                    out.text.push_str(&chunk);
+                    let _ = tx.send(HarnessEvent::TextDelta {
+                        turn_id: turn_id.to_string(),
+                        text: chunk,
+                    });
+                }
+                Ok(ProviderDelta::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }) => {
+                    emitted_any = true;
+                    if let Some(ts) = thinking_started
+                        && !thinking_finished
+                    {
+                        thinking_finished = true;
+                        let ms = i64::try_from(ts.elapsed().as_millis()).unwrap_or(0);
+                        let _ = tx.send(HarnessEvent::ThinkingDone {
+                            turn_id: turn_id.to_string(),
+                            duration_ms: ms,
+                        });
+                    }
+                    out.tool_calls.push(PendingCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+                Ok(ProviderDelta::Usage(u)) => {
+                    out.usage = Some(u);
+                }
+                Ok(ProviderDelta::Done { stop_reason }) => {
+                    out.stop_reason = stop_reason;
+                    break;
+                }
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(ts) = thinking_started
+            && !thinking_finished
+        {
+            let ms = i64::try_from(ts.elapsed().as_millis()).unwrap_or(0);
+            let _ = tx.send(HarnessEvent::ThinkingDone {
+                turn_id: turn_id.to_string(),
+                duration_ms: ms,
+            });
+        }
+
+        match stream_err {
+            None => Ok(out),
+            Some(err) => Err((err, emitted_any)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_with_retry(
+        &self,
+        config: &Config,
+        provider_id: &str,
+        secret: Option<&str>,
+        req: &CompletionRequest,
+        turn_id: &str,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(StepOutput, String, String), ProviderError> {
+        let mut backoff_ms = 1000u64;
+        let mut last_err: Option<ProviderError> = None;
+
+        for attempt in 0..=MAX_RETRY_ATTEMPTS {
+            match self
+                .stream_once(
+                    config,
+                    provider_id,
+                    secret,
+                    req,
+                    turn_id,
+                    tx,
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(out) => {
+                    return Ok((out, provider_id.to_string(), req.model_id.clone()));
+                }
+                Err((err, false)) if err.is_retryable() && attempt < MAX_RETRY_ATTEMPTS => {
+                    tracing::warn!(
+                        provider = %provider_id,
+                        attempt,
+                        backoff_ms,
+                        error = %err,
+                        "retryable provider error; backing off"
+                    );
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms * 2).min(16_000);
+                }
+                Err((err, false)) if err.is_retryable() => {
+                    last_err = Some(err);
+                    break;
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+
+        // Primary exhausted retries with a retryable error before emitting any output:
+        // try configured fallback providers (`"provider/model"`).
+        if let Some(primary_err) = last_err {
+            let mut prev_provider = provider_id.to_string();
+            let mut prev_model = req.model_id.clone();
+
+            for entry in &config.harness.fallback_providers {
+                let Some((fb_provider, fb_model)) = entry.split_once('/') else {
+                    continue;
+                };
+                let fb_provider = fb_provider.trim();
+                let fb_model = fb_model.trim();
+                if fb_provider.is_empty()
+                    || fb_model.is_empty()
+                    || (fb_provider == provider_id && fb_model == req.model_id)
+                {
+                    continue;
+                }
+                if !is_native_provider(fb_provider, config) {
+                    continue;
+                }
+                let (fb_secret, _, _) = resolve_provider_secret(&self.paths, fb_provider);
+                let has_creds = fb_provider == "ollama"
+                    || fb_secret.as_deref().is_some_and(|s| !s.is_empty())
+                    || config
+                        .providers
+                        .get(fb_provider)
+                        .is_some_and(|p| p.base_url.is_some());
+                if !has_creds {
+                    continue;
+                }
+
+                tracing::warn!(
+                    from_provider = %prev_provider,
+                    from_model = %prev_model,
+                    to_provider = %fb_provider,
+                    to_model = %fb_model,
+                    "falling back to alternate native provider"
+                );
+                let _ = tx.send(HarnessEvent::ModelSwitched {
+                    from_provider: prev_provider.clone(),
+                    from_model: prev_model.clone(),
+                    to_provider: fb_provider.to_string(),
+                    to_model: fb_model.to_string(),
+                    mode: SwitchMode::NativeIr,
+                });
+                prev_provider = fb_provider.to_string();
+                prev_model = fb_model.to_string();
+
+                let mut fb_req = req.clone();
+                fb_req.model_id = fb_model.to_string();
+                match self
+                    .stream_once(
+                        config,
+                        fb_provider,
+                        fb_secret.as_deref(),
+                        &fb_req,
+                        turn_id,
+                        tx,
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(out) => return Ok((out, fb_provider.to_string(), fb_model.to_string())),
+                    Err((ProviderError::Cancelled, _)) => return Err(ProviderError::Cancelled),
+                    Err((err, true)) => return Err(err),
+                    Err((err, false)) => {
+                        tracing::warn!(
+                            provider = %fb_provider,
+                            model = %fb_model,
+                            error = %err,
+                            "fallback provider failed"
+                        );
+                    }
+                }
+            }
+            return Err(primary_err);
+        }
+
+        Err(ProviderError::Transport(
+            "exhausted retry attempts".to_string(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_calls(
+        &self,
+        config: &Config,
+        params: &NativeTurnParams,
+        turn_seq: i64,
+        calls: &[PendingCall],
+        gate: &Arc<ApprovalGate>,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> Vec<ContentPart> {
+        let mut results: Vec<Option<ContentPart>> = vec![None; calls.len()];
+        let mut idx = 0usize;
+
+        while idx < calls.len() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            // Collect a contiguous batch of strictly read-only calls to run in parallel.
+            if ToolRegistry::is_read_only(&calls[idx].name) {
+                let batch_start = idx;
+                while idx < calls.len()
+                    && ToolRegistry::is_read_only(&calls[idx].name)
+                    && (idx - batch_start) < MAX_PARALLEL_READ_TOOLS
+                {
+                    idx += 1;
+                }
+                let mut set: JoinSet<(usize, PendingCall, ToolOutput, i64, bool)> = JoinSet::new();
+                for (offset, call) in calls[batch_start..idx].iter().enumerate() {
+                    let pos = batch_start + offset;
+                    let category = ToolRegistry::category(&call.name);
+                    let _ = tx.send(HarnessEvent::ToolCallStarted {
+                        turn_id: params.turn_id.clone(),
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        category,
+                        input_preview: call.arguments.clone(),
+                    });
+                    self.persist_tool_call_event(&params.session_id, &params.turn_id, call);
+
+                    let target_path = ToolRegistry::target_path(&call.name, &call.arguments);
+                    let decision = self.policy.evaluate_with_rules(
+                        &self.store,
+                        &PolicyCheck {
+                            mode: params.permission_mode,
+                            tool: &call.name,
+                            category,
+                            target_path: target_path.as_deref(),
+                            command: None,
+                            cwd: &params.cwd,
+                            project_id: &params.project_id,
+                            session_id: &params.session_id,
+                        },
+                        &config.harness.allow_rules,
+                        &config.harness.deny_rules,
+                    );
+                    if let PolicyDecision::Deny { reason } = decision {
+                        let out = ToolOutput::err(reason);
+                        self.finish_tool_call(params, call, &out, 0, tx);
+                        results[pos] = Some(ContentPart::ToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: out.content,
+                            is_error: out.is_error,
+                        });
+                        continue;
+                    }
+
+                    let ctx = self.make_tool_context(params, &call.id, turn_seq, gate, tx, &cancel);
+                    let registry = self.tools.clone();
+                    let call_cloned = call.clone();
+                    let hooks_cfg = config.harness.hooks.clone();
+                    let cwd = params.cwd.clone();
+                    let session_id = params.session_id.clone();
+                    let turn_id = params.turn_id.clone();
+                    set.spawn(async move {
+                        let start = Instant::now();
+                        let pre = run_hooks(
+                            &hooks_cfg,
+                            HookEvent::PreToolUse,
+                            Some(&call_cloned.name),
+                            &cwd,
+                            json!({
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "call_id": call_cloned.id,
+                                "tool": call_cloned.name,
+                                "arguments": call_cloned.arguments,
+                            }),
+                        )
+                        .await;
+                        if let HookOutcome::Block(reason) = pre {
+                            let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                            return (pos, call_cloned, ToolOutput::err(reason), ms, false);
+                        }
+                        let out = registry
+                            .execute(&ctx, &call_cloned.name, &call_cloned.arguments)
+                            .await;
+                        let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                        (pos, call_cloned, out, ms, true)
+                    });
+                }
+
+                loop {
+                    let joined = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            set.abort_all();
+                            break;
+                        }
+                        res = set.join_next() => match res {
+                            Some(j) => j,
+                            None => break,
+                        },
+                    };
+                    if let Ok((pos, call, mut out, ms, executed)) = joined {
+                        if executed {
+                            self.run_post_tool_hooks(config, params, &call, &mut out)
+                                .await;
+                        }
+                        self.finish_tool_call(params, &call, &out, ms, tx);
+                        results[pos] = Some(ContentPart::ToolResult {
+                            call_id: call.id,
+                            name: call.name,
+                            content: out.content,
+                            is_error: out.is_error,
+                        });
+                    }
+                }
+            } else if calls[idx].name == "spawn_subagent" {
+                // Batch consecutive `spawn_subagent` calls concurrently via `JoinSet`.
+                let max_sub = (config.harness.max_subagents as usize).clamp(1, 8);
+                let batch_start = idx;
+                while idx < calls.len()
+                    && calls[idx].name == "spawn_subagent"
+                    && (idx - batch_start) < max_sub
+                {
+                    idx += 1;
+                }
+
+                let mut set: JoinSet<(usize, PendingCall, ToolOutput, i64, bool)> = JoinSet::new();
+                for (offset, call) in calls[batch_start..idx].iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let pos = batch_start + offset;
+                    let category = ToolRegistry::category(&call.name);
+                    let _ = tx.send(HarnessEvent::ToolCallStarted {
+                        turn_id: params.turn_id.clone(),
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        category,
+                        input_preview: call.arguments.clone(),
+                    });
+                    self.persist_tool_call_event(&params.session_id, &params.turn_id, call);
+
+                    match self
+                        .authorize_tool_call(config, params, call, category, gate, tx, &cancel)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(out) => {
+                            self.finish_tool_call(params, call, &out, 0, tx);
+                            results[pos] = Some(ContentPart::ToolResult {
+                                call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: out.content,
+                                is_error: out.is_error,
+                            });
+                            continue;
+                        }
+                    }
+
+                    let ctx = self.make_tool_context(params, &call.id, turn_seq, gate, tx, &cancel);
+                    let registry = self.tools.clone();
+                    let call_cloned = call.clone();
+                    let hooks_cfg = config.harness.hooks.clone();
+                    let cwd = params.cwd.clone();
+                    let session_id = params.session_id.clone();
+                    let turn_id = params.turn_id.clone();
+                    set.spawn(async move {
+                        let start = Instant::now();
+                        let pre = run_hooks(
+                            &hooks_cfg,
+                            HookEvent::PreToolUse,
+                            Some(&call_cloned.name),
+                            &cwd,
+                            json!({
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "call_id": call_cloned.id,
+                                "tool": call_cloned.name,
+                                "arguments": call_cloned.arguments,
+                            }),
+                        )
+                        .await;
+                        if let HookOutcome::Block(reason) = pre {
+                            let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                            return (pos, call_cloned, ToolOutput::err(reason), ms, false);
+                        }
+                        let out = registry
+                            .execute(&ctx, &call_cloned.name, &call_cloned.arguments)
+                            .await;
+                        let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                        (pos, call_cloned, out, ms, true)
+                    });
+                }
+
+                loop {
+                    let joined = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            set.abort_all();
+                            break;
+                        }
+                        res = set.join_next() => match res {
+                            Some(j) => j,
+                            None => break,
+                        },
+                    };
+                    if let Ok((pos, call, mut out, ms, executed)) = joined {
+                        if executed {
+                            self.run_post_tool_hooks(config, params, &call, &mut out)
+                                .await;
+                        }
+                        self.finish_tool_call(params, &call, &out, ms, tx);
+                        results[pos] = Some(ContentPart::ToolResult {
+                            call_id: call.id,
+                            name: call.name,
+                            content: out.content,
+                            is_error: out.is_error,
+                        });
+                    }
+                }
+            } else {
+                // Mutating / interactive tool: evaluate policy, run hooks & execute serially.
+                let call = &calls[idx];
+                let category = ToolRegistry::category(&call.name);
+                let _ = tx.send(HarnessEvent::ToolCallStarted {
+                    turn_id: params.turn_id.clone(),
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    category,
+                    input_preview: call.arguments.clone(),
+                });
+                self.persist_tool_call_event(&params.session_id, &params.turn_id, call);
+
+                let start = Instant::now();
+                let mut executed = false;
+                let mut out = match self
+                    .authorize_tool_call(config, params, call, category, gate, tx, &cancel)
+                    .await
+                {
+                    Ok(()) => {
+                        let pre = run_hooks(
+                            &config.harness.hooks,
+                            HookEvent::PreToolUse,
+                            Some(&call.name),
+                            &params.cwd,
+                            json!({
+                                "session_id": params.session_id,
+                                "turn_id": params.turn_id,
+                                "call_id": call.id,
+                                "tool": call.name,
+                                "arguments": call.arguments,
+                            }),
+                        )
+                        .await;
+                        match pre {
+                            HookOutcome::Block(reason) => ToolOutput::err(reason),
+                            HookOutcome::Allow => {
+                                executed = true;
+                                let ctx = self.make_tool_context(
+                                    params, &call.id, turn_seq, gate, tx, &cancel,
+                                );
+                                self.tools.execute(&ctx, &call.name, &call.arguments).await
+                            }
+                        }
+                    }
+                    Err(denied) => denied,
+                };
+
+                if executed {
+                    self.run_post_tool_hooks(config, params, call, &mut out)
+                        .await;
+                }
+
+                let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                self.finish_tool_call(params, call, &out, ms, tx);
+                results[idx] = Some(ContentPart::ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: out.content,
+                    is_error: out.is_error,
+                });
+                idx += 1;
+            }
+        }
+
+        results.into_iter().flatten().collect()
+    }
+
+    fn make_tool_context(
+        &self,
+        params: &NativeTurnParams,
+        call_id: &str,
+        turn_seq: i64,
+        gate: &Arc<ApprovalGate>,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: &CancellationToken,
+    ) -> ToolContext {
+        ToolContext {
+            session_id: params.session_id.clone(),
+            project_id: params.project_id.clone(),
+            turn_id: params.turn_id.clone(),
+            call_id: call_id.to_string(),
+            cwd: params.cwd.clone(),
+            turn_seq,
+            store: self.store.clone(),
+            tx: tx.clone(),
+            cancel: cancel.clone(),
+            subagent_spawner: params.subagent_spawner.clone(),
+            http: self.http.clone(),
+            gate: Some(gate.clone()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_tool_call(
+        &self,
+        config: &Config,
+        params: &NativeTurnParams,
+        call: &PendingCall,
+        category: blirp_core::model::ToolCategory,
+        gate: &Arc<ApprovalGate>,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ToolOutput> {
+        let target_path = ToolRegistry::target_path(&call.name, &call.arguments);
+        let command_str = if call.name == "run_shell" {
+            call.arguments.get("command").and_then(JsonValue::as_str)
+        } else {
+            None
+        };
+
+        let decision = self.policy.evaluate_with_rules(
+            &self.store,
+            &PolicyCheck {
+                mode: params.permission_mode,
+                tool: &call.name,
+                category,
+                target_path: target_path.as_deref(),
+                command: command_str,
+                cwd: &params.cwd,
+                project_id: &params.project_id,
+                session_id: &params.session_id,
+            },
+            &config.harness.allow_rules,
+            &config.harness.deny_rules,
+        );
+
+        match decision {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Deny { reason } => Err(ToolOutput::err(reason)),
+            PolicyDecision::Prompt { risk, reason } => {
+                let cmd_or_path = ToolRegistry::command_preview(&call.name, &call.arguments);
+                let request_id = blirp_core::new_id();
+                let approval = PendingApproval {
+                    request_id: request_id.clone(),
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    summary: reason,
+                    command_or_path: cmd_or_path.clone(),
+                    risk,
+                    created_at: blirp_core::now_ms(),
+                };
+                let rx = gate.register(approval.clone());
+                let _ = tx.send(HarnessEvent::ApprovalRequested { approval });
+
+                let resolved = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        gate.resolve(&request_id, ApprovalDecision::Deny, Some("Turn cancelled".into()));
+                        (ApprovalDecision::Deny, Some("Turn cancelled".into()))
+                    }
+                    res = rx => res.unwrap_or((ApprovalDecision::Deny, Some("Approval channel closed".into()))),
+                };
+
+                let _ = tx.send(HarnessEvent::ApprovalResolved {
+                    request_id,
+                    decision: resolved.0,
+                });
+
+                match resolved.0 {
+                    ApprovalDecision::AllowOnce
+                    | ApprovalDecision::AllowSession
+                    | ApprovalDecision::AllowProject => {
+                        PolicyEngine::record_allow(
+                            &self.store,
+                            resolved.0,
+                            &params.project_id,
+                            &params.session_id,
+                            &call.name,
+                            cmd_or_path.as_deref(),
+                        );
+                        Ok(())
+                    }
+                    ApprovalDecision::Deny => {
+                        let msg = resolved
+                            .1
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| "User denied tool execution.".into());
+                        Err(ToolOutput::err(msg))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_post_tool_hooks(
+        &self,
+        config: &Config,
+        params: &NativeTurnParams,
+        call: &PendingCall,
+        out: &mut ToolOutput,
+    ) {
+        if config.harness.hooks.is_empty() {
+            return;
+        }
+        let payload = json!({
+            "session_id": params.session_id,
+            "turn_id": params.turn_id,
+            "call_id": call.id,
+            "tool": call.name,
+            "arguments": call.arguments,
+            "ok": !out.is_error,
+            "summary": out.summary,
+        });
+
+        if matches!(call.name.as_str(), "edit_file" | "write_file")
+            && !out.is_error
+            && let HookOutcome::Block(feedback) = run_hooks(
+                &config.harness.hooks,
+                HookEvent::PostEdit,
+                Some(&call.name),
+                &params.cwd,
+                payload.clone(),
+            )
+            .await
+        {
+            out.content
+                .push_str(&format!("\n\n[PostEdit hook feedback]:\n{feedback}"));
+        }
+
+        if let HookOutcome::Block(feedback) = run_hooks(
+            &config.harness.hooks,
+            HookEvent::PostToolUse,
+            Some(&call.name),
+            &params.cwd,
+            payload,
+        )
+        .await
+        {
+            out.content
+                .push_str(&format!("\n\n[PostToolUse hook feedback]:\n{feedback}"));
+        }
+    }
+
+    fn finish_tool_call(
+        &self,
+        params: &NativeTurnParams,
+        call: &PendingCall,
+        out: &ToolOutput,
+        duration_ms: i64,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+    ) {
+        let _ = tx.send(HarnessEvent::ToolCallFinished {
+            turn_id: params.turn_id.clone(),
+            call_id: call.id.clone(),
+            ok: !out.is_error,
+            duration_ms,
+            summary: out.summary.clone(),
+        });
+
+        let kind = if matches!(call.name.as_str(), "edit_file" | "write_file") && !out.is_error {
+            EventKind::FileEdit
+        } else {
+            EventKind::ToolResult
+        };
+        let clipped: String = out.content.chars().take(4000).collect();
+        self.persist_event(
+            &params.session_id,
+            kind,
+            &format!("{}: {}", call.name, clipped),
+            Some(json!({
+                "turn_id": params.turn_id,
+                "call_id": call.id,
+                "tool": call.name,
+                "ok": !out.is_error,
+                "summary": out.summary,
+            })),
+        );
+    }
+
+    fn load_messages(&self, session_id: &str) -> Vec<CanonicalMessage> {
+        let Ok(turns) = self.store.list_harness_turns(session_id) else {
+            return Vec::new();
+        };
+        turns
+            .into_iter()
+            .filter_map(|t| serde_json::from_str::<CanonicalMessage>(&t.canonical_json).ok())
+            .collect()
+    }
+
+    fn persist_turn(
+        &self,
+        session_id: &str,
+        segment_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        msg: &CanonicalMessage,
+    ) -> i64 {
+        let role = match msg.role {
+            CanonicalRole::User => "user",
+            CanonicalRole::Assistant => "assistant",
+            CanonicalRole::Tool => "tool",
+        };
+        let canonical_json = serde_json::to_string(msg).unwrap_or_else(|_| "{}".into());
+        let turn = StoredTurn {
+            session_id: session_id.to_string(),
+            turn_seq: -1,
+            segment_id: segment_id.to_string(),
+            engine_kind: "native".into(),
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            role: role.into(),
+            canonical_json,
+            created_at: blirp_core::now_ms(),
+        };
+        self.store.append_harness_turn(&turn).unwrap_or(0)
+    }
+
+    fn persist_tool_call_event(&self, session_id: &str, turn_id: &str, call: &PendingCall) {
+        let preview: String = call.arguments.to_string().chars().take(1000).collect();
+        self.persist_event(
+            session_id,
+            EventKind::ToolCall,
+            &format!("{}({preview})", call.name),
+            Some(json!({
+                "turn_id": turn_id,
+                "call_id": call.id,
+                "tool": call.name,
+                "arguments": call.arguments,
+            })),
+        );
+    }
+
+    fn persist_event(
+        &self,
+        session_id: &str,
+        kind: EventKind,
+        text: &str,
+        mut meta: Option<JsonValue>,
+    ) {
+        let Ok(seq) = self.store.next_event_seq(session_id) else {
+            return;
+        };
+        let redacted_text = redact(text).into_owned();
+        if let Some(ref mut m) = meta {
+            redact_json(m);
+        }
+        let _ = self.store.insert_event(Event {
+            session_id: session_id.to_string(),
+            seq,
+            ts: blirp_core::now_ms(),
+            kind,
+            text: redacted_text,
+            meta,
+        });
+    }
+
+    fn build_dynamic_system_prompt(
+        &self,
+        config: &Config,
+        project_id: &str,
+        cwd: &Path,
+        inject_memory: bool,
+    ) -> String {
+        let mut sections = Vec::new();
+        sections.push(format!("Workspace directory: {}", cwd.display()));
+
+        if inject_memory
+            && let Some(mem_block) = render_project_memory_block(&self.store, config, project_id)
+        {
+            sections.push(mem_block);
+        }
+
+        // Load hierarchical project instructions (`AGENTS.md` / `CLAUDE.md`) from git root down to `cwd`.
+        for (label, content) in discover_instruction_files(cwd) {
+            sections.push(format!("# {label}\n\n{content}"));
+        }
+
+        // Progressive-disclosure index of discovered SKILL.md skills.
+        let skills = discover_skills(cwd);
+        if !skills.is_empty() {
+            let mut block = String::from("## Available Skills (call load_skill to read)\n");
+            for skill in skills {
+                if skill.description.is_empty() {
+                    block.push_str(&format!("- `{}`\n", skill.name));
+                } else {
+                    block.push_str(&format!("- `{}`: {}\n", skill.name, skill.description));
+                }
+            }
+            sections.push(block.trim_end().to_string());
+        }
+
+        sections.join("\n\n")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: JsonValue,
+}
+
+#[derive(Debug)]
+struct StepOutput {
+    text: String,
+    thinking: String,
+    thinking_signature: Option<String>,
+    encrypted_reasoning: Option<String>,
+    tool_calls: Vec<PendingCall>,
+    usage: Option<UsageReport>,
+    stop_reason: StopReason,
+}
+
+impl Default for StepOutput {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            thinking: String::new(),
+            thinking_signature: None,
+            encrypted_reasoning: None,
+            tool_calls: Vec::new(),
+            usage: None,
+            stop_reason: StopReason::EndTurn,
+        }
+    }
+}
+
+/// Build a structured handoff summary markdown from a session's stored turns/events
+/// when switching between Native and Runtime engines.
+pub fn build_handoff_markdown(store: &Store, session: &Session) -> String {
+    let mut out =
+        String::from("[Cross-engine model handoff — continuing the same session seamlessly]\n");
+    if let Some(ref title) = session.title {
+        out.push_str(&format!("Session title: {title}\n"));
+    }
+    if let Ok(board) = store.get_harness_board(&session.id)
+        && !board.is_empty()
+    {
+        out.push_str("\nTask board:\n");
+        for item in board {
+            out.push_str(&format!("- [{}] {}\n", item.status, item.title));
+        }
+    }
+    if let Ok((events, _)) = store.events_page(&session.id, -1, 40)
+        && !events.is_empty()
+    {
+        out.push_str("\nRecent conversation transcript:\n");
+        let start = events.len().saturating_sub(16);
+        for ev in &events[start..] {
+            let snippet: String = ev.text.chars().take(400).collect();
+            out.push_str(&format!("[{}] {}\n", ev.kind, snippet));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::mcp::McpManager;
+    use axum::{Router, extract::State, response::IntoResponse, routing::post};
+    use blirp_core::config::ProviderConfig;
+    use blirp_core::model::{EngineKind, SessionOrigin, SessionStatus};
+    use blirp_core::secrets::{ProviderSecretPayload, store_provider_secret};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn native_engine_executes_tool_loop_against_mock_axum_sse() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(
+                    |State(cnt): State<Arc<AtomicUsize>>, _body: String| async move {
+                        let step = cnt.fetch_add(1, Ordering::SeqCst);
+                        let sse_body = if step == 0 {
+                            concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":25}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            )
+                        } else {
+                            concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":50,\"cache_creation_input_tokens\":0}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The note says: hello world!\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            )
+                        };
+                        ([("content-type", "text/event-stream")], sse_body).into_response()
+                    },
+                ),
+            )
+            .with_state(counter.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), "hello world!\n").unwrap();
+
+        store_provider_secret(
+            &paths,
+            "anthropic",
+            &ProviderSecretPayload {
+                api_key: Some("sk-ant-test-key-12345678".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let now = blirp_core::now_ms();
+        let session = Session {
+            id: blirp_core::new_id(),
+            project_id: project.id.clone(),
+            machine_id: "m1".into(),
+            agent: "native".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: work.to_string_lossy().into_owned(),
+            title: Some("Test native".into()),
+            status: SessionStatus::Working,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: now,
+            ended_at: None,
+            last_activity_at: now,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: -1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Native,
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            effort: Some(EffortLevel::Medium),
+            permission_mode: Some(PermissionMode::Ask),
+            context_used: 0,
+            context_limit: 1_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        store.insert_session(&session).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "anthropic".into(),
+            ProviderConfig {
+                enabled: true,
+                base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        );
+
+        let http = providers::build_http_client().unwrap();
+        let engine = NativeEngine::new(
+            paths,
+            store.clone(),
+            http,
+            ToolRegistry::new(McpManager::new()),
+        );
+        let gate = Arc::new(ApprovalGate::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let res = engine
+            .run_turn(
+                &cfg,
+                NativeTurnParams {
+                    session_id: session.id.clone(),
+                    project_id: project.id.clone(),
+                    turn_id: "turn_1".into(),
+                    cwd: work,
+                    provider_id: "anthropic".into(),
+                    model_id: "claude-sonnet-4-6".into(),
+                    effort: EffortLevel::Medium,
+                    permission_mode: PermissionMode::Ask,
+                    prompt: "Read note.txt and tell me what it says.".into(),
+                    attachments: Vec::new(),
+                    inject_memory: false,
+                    handoff_prefix: None,
+                    steering_queue: Arc::new(Mutex::new(Vec::new())),
+                    subagent_spawner: None,
+                },
+                gate,
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(res.stop_reason, StopReason::EndTurn);
+        assert_eq!(res.final_text, "The note says: hello world!");
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+
+        // Verify persisted turns and usage in SQLite.
+        let turns = store.list_harness_turns(&session.id).unwrap();
+        assert_eq!(turns.len(), 4); // user, assistant(tool_use), tool(result), assistant(text)
+
+        let updated = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(updated.tokens_in, 320);
+        assert_eq!(updated.tokens_out, 37);
+        assert_eq!(updated.cache_read_tokens, 50);
+
+        // Verify streamed HarnessEvents include ToolCallStarted, ToolCallFinished, TextDelta, TurnFinished.
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(
+            |e| matches!(e, HarnessEvent::ToolCallStarted { name, .. } if name == "read_file")
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::ToolCallFinished { ok: true, .. }))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        )));
+
+        server_task.abort();
+    }
+}

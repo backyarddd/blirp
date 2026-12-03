@@ -315,9 +315,24 @@ pub trait Summarize: Send + Sync {
 /// login token.
 #[derive(Debug, Clone)]
 pub enum Backend {
-    Claude { exe: PathBuf, paths: Paths },
-    Codex { exe: PathBuf, scratch: PathBuf },
-    Ollama { base: String, model: String },
+    Claude {
+        exe: PathBuf,
+        paths: Paths,
+    },
+    Codex {
+        exe: PathBuf,
+        scratch: PathBuf,
+    },
+    Ollama {
+        base: String,
+        model: String,
+    },
+    Native {
+        provider_id: String,
+        model_id: String,
+        config: Box<blirp_core::config::Config>,
+        paths: Paths,
+    },
 }
 
 fn ollama_base() -> String {
@@ -488,23 +503,168 @@ fn claude_args() -> Vec<OsString> {
     .collect()
 }
 
+/// Resolve a configured native API provider + model for `Summarizer::Native`
+/// (and as a fallback for `Summarizer::Auto`). Prefers `harness.distill_provider`
+/// if configured, then `harness.default_provider` if it is a configured native
+/// API provider, else the first built-in or custom native API provider that has
+/// credentials or a custom `base_url`.
+fn resolve_native_provider(
+    config: &blirp_core::config::Config,
+    paths: &Paths,
+) -> Option<(String, String)> {
+    if let Some(distill_pid) = config
+        .harness
+        .distill_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && distill_pid != "ollama"
+        && blirp_agent::catalog::is_native_provider(distill_pid, config)
+        && config.providers.get(distill_pid).is_none_or(|c| c.enabled)
+    {
+        let has_secret = blirp_core::secrets::resolve_provider_secret(paths, distill_pid)
+            .0
+            .is_some();
+        let is_custom_endpoint = !matches!(
+            distill_pid,
+            "anthropic" | "openai" | "deepseek" | "openrouter" | "gemini"
+        ) && config
+            .providers
+            .get(distill_pid)
+            .is_some_and(|c| c.base_url.is_some());
+        if has_secret || is_custom_endpoint {
+            let model = config
+                .harness
+                .distill_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    config
+                        .providers
+                        .get(distill_pid)
+                        .and_then(|c| c.default_model.clone())
+                        .filter(|m| !m.trim().is_empty())
+                })
+                .or_else(|| {
+                    blirp_agent::catalog::builtin_models_for_provider(distill_pid)
+                        .into_iter()
+                        .next()
+                        .map(|m| m.model_id)
+                });
+            if let Some(model) = model {
+                return Some((distill_pid.to_string(), model));
+            }
+        }
+    }
+
+    let default_pid = config.harness.default_provider.as_str();
+    if default_pid != "ollama"
+        && blirp_agent::catalog::is_native_provider(default_pid, config)
+        && config.providers.get(default_pid).is_none_or(|c| c.enabled)
+    {
+        let has_secret = blirp_core::secrets::resolve_provider_secret(paths, default_pid)
+            .0
+            .is_some();
+        let is_custom_endpoint = !matches!(
+            default_pid,
+            "anthropic" | "openai" | "deepseek" | "openrouter" | "gemini"
+        ) && config
+            .providers
+            .get(default_pid)
+            .is_some_and(|c| c.base_url.is_some());
+        if (has_secret || is_custom_endpoint) && !config.harness.default_model.trim().is_empty() {
+            return Some((
+                default_pid.to_string(),
+                config.harness.default_model.clone(),
+            ));
+        }
+    }
+
+    for id in ["anthropic", "openai", "deepseek", "openrouter", "gemini"] {
+        if config.providers.get(id).is_some_and(|c| !c.enabled) {
+            continue;
+        }
+        if blirp_core::secrets::resolve_provider_secret(paths, id)
+            .0
+            .is_some()
+        {
+            let model = config
+                .providers
+                .get(id)
+                .and_then(|c| c.default_model.clone())
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| {
+                    blirp_agent::catalog::builtin_models_for_provider(id)
+                        .into_iter()
+                        .next()
+                        .map(|m| m.model_id)
+                })?;
+            return Some((id.to_string(), model));
+        }
+    }
+
+    for (id, pcfg) in &config.providers {
+        if matches!(
+            id.as_str(),
+            "anthropic" | "openai" | "deepseek" | "openrouter" | "gemini" | "ollama"
+        ) || !pcfg.enabled
+            || pcfg.command.is_some()
+            || pcfg.base_url.is_none()
+        {
+            continue;
+        }
+        if let Some(model) = pcfg.default_model.clone().filter(|m| !m.trim().is_empty()) {
+            return Some((id.clone(), model));
+        }
+    }
+
+    None
+}
+
 /// Resolve `memory.summarizer` to a runnable backend (`auto`: see
 /// [`pick_auto`]). `Ok(None)` for `none`. CLI summarizers run in a fresh
 /// dir under `paths.distill_dir()`.
 pub async fn select_backend(
-    cfg: &MemoryConfig,
-    default_agent: &str,
+    config: &blirp_core::config::Config,
     paths: &Paths,
 ) -> Result<Option<Backend>, String> {
-    let (claude_exe, codex_exe) = which_summarizers().await?;
+    let cfg = &config.memory;
+    let default_agent = config.agents.default.as_str();
     match cfg.summarizer {
         Summarizer::None => Ok(None),
-        Summarizer::Claude => claude_exe
-            .map(|exe| Some(backend_claude(exe, paths)))
-            .ok_or_else(|| "claude is not on PATH".into()),
-        Summarizer::Codex => codex_exe
-            .map(|exe| Some(backend_codex(exe, paths)))
-            .ok_or_else(|| "codex is not on PATH".into()),
+        Summarizer::Native => {
+            let (c, p) = (config.clone(), paths.clone());
+            let found = tokio::task::spawn_blocking(move || resolve_native_provider(&c, &p))
+                .await
+                .map_err(|e| format!("checking native API providers: {e}"))?;
+            found
+                .map(|(provider_id, model_id)| {
+                    Some(Backend::Native {
+                        provider_id,
+                        model_id,
+                        config: Box::new(config.clone()),
+                        paths: paths.clone(),
+                    })
+                })
+                .ok_or_else(|| {
+                    "no native API provider is configured (add an API key in Settings > Providers)"
+                        .into()
+                })
+        }
+        Summarizer::Claude => {
+            let (claude_exe, _) = which_summarizers().await?;
+            claude_exe
+                .map(|exe| Some(backend_claude(exe, paths)))
+                .ok_or_else(|| "claude is not on PATH".into())
+        }
+        Summarizer::Codex => {
+            let (_, codex_exe) = which_summarizers().await?;
+            codex_exe
+                .map(|exe| Some(backend_codex(exe, paths)))
+                .ok_or_else(|| "codex is not on PATH".into())
+        }
         Summarizer::Ollama => {
             let base = ollama_base();
             if ollama_up(&base).await {
@@ -514,10 +674,11 @@ pub async fn select_backend(
             }
         }
         Summarizer::Auto => {
-            let (backend, _) = resolve(cfg, default_agent, paths, claude_exe, codex_exe).await?;
+            let (claude_exe, codex_exe) = which_summarizers().await?;
+            let (backend, _) = resolve(config, paths, claude_exe, codex_exe).await?;
             backend.map(Some).ok_or_else(|| {
                 format!(
-                    "claude is not on PATH, ollama is not reachable at {}{}",
+                    "claude is not on PATH, ollama is not reachable at {}, no native API provider configured{}",
                     ollama_base(),
                     if default_agent == "codex" {
                         ", codex is not on PATH"
@@ -534,8 +695,17 @@ pub async fn select_backend(
 const PICK_TTL: Duration = Duration::from_secs(30);
 
 /// What the cached pick depends on besides PATH and logins, which the TTL
-/// covers: `agents.default`, `memory.ollama_model` and claude's stored token.
-type PickKey = (String, String, blirp_core::claude_token::Stamp);
+/// covers: `agents.default`, `memory.ollama_model`, default/distill native
+/// provider/model, and claude's stored token.
+type PickKey = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    blirp_core::claude_token::Stamp,
+);
 
 /// What `auto` resolves to now, for Settings (`GET /api/settings/summarizer`).
 /// Cached for [`PICK_TTL`]: every miss runs the login probes.
@@ -548,6 +718,10 @@ pub async fn resolve_auto(state: &SharedState) -> Result<SummarizerPick, String>
     let key: PickKey = (
         config.agents.default.clone(),
         config.memory.ollama_model.clone(),
+        config.harness.default_provider.clone(),
+        config.harness.default_model.clone(),
+        config.harness.distill_provider.clone(),
+        config.harness.distill_model.clone(),
         stamp,
     );
     if let Some((at, seen, pick)) = lock(&state.distiller.pick_cache).as_ref()
@@ -557,24 +731,23 @@ pub async fn resolve_auto(state: &SharedState) -> Result<SummarizerPick, String>
         return Ok(pick.clone());
     }
     let (claude_exe, codex_exe) = which_summarizers().await?;
-    let pick = resolve(
-        &config.memory,
-        &config.agents.default,
-        &state.paths,
-        claude_exe,
-        codex_exe,
-    )
-    .await?
-    .1;
+    let pick = resolve(&config, &state.paths, claude_exe, codex_exe)
+        .await?
+        .1;
     *lock(&state.distiller.pick_cache) = Some((std::time::Instant::now(), key, pick.clone()));
     Ok(pick)
 }
 
 /// PATH scans touch the filesystem: off the async runtime.
 async fn which_summarizers() -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
-    tokio::task::spawn_blocking(|| (process::which("claude"), process::which("codex")))
-        .await
-        .map_err(|e| format!("looking up summarizers: {e}"))
+    tokio::task::spawn_blocking(|| {
+        (
+            blirp_agent::runtimes::resolve_runtime_binary("claude"),
+            blirp_agent::runtimes::resolve_runtime_binary("codex"),
+        )
+    })
+    .await
+    .map_err(|e| format!("looking up summarizers: {e}"))
 }
 
 fn backend_claude(exe: PathBuf, paths: &Paths) -> Backend {
@@ -600,14 +773,16 @@ fn backend_ollama(base: String, cfg: &MemoryConfig) -> Backend {
 
 /// [`pick_auto`] with the probes it needs, all local (no model call):
 /// codex's login only when it is the default agent, claude's only when
-/// that one is not ready, ollama only when no CLI is.
+/// that one is not ready, ollama only when no CLI is, and a configured
+/// native API provider when neither a ready CLI nor ollama is available.
 async fn resolve(
-    cfg: &MemoryConfig,
-    default_agent: &str,
+    config: &blirp_core::config::Config,
     paths: &Paths,
     claude_exe: Option<PathBuf>,
     codex_exe: Option<PathBuf>,
 ) -> Result<(Option<Backend>, SummarizerPick), String> {
+    let cfg = &config.memory;
+    let default_agent = config.agents.default.as_str();
     // Unknown login state (older CLI, unparsable output) counts as ready.
     let cli = |logged_in: Option<bool>| {
         if logged_in == Some(false) {
@@ -650,16 +825,68 @@ async fn resolve(
     };
     let base = ollama_base();
     let ollama = claude != Cli::Ready && codex != Cli::Ready && ollama_up(&base).await;
-    let (pick, fallback) = pick_auto(default_agent, claude, codex, ollama);
+    let (mut pick, fallback) = pick_auto(default_agent, claude, codex, ollama);
+    // If Claude/Ollama weren't ready and codex wasn't probed yet (because default_agent != "codex"),
+    // still auto-detect a ready Codex CLI login before falling back to native API providers.
+    let mut codex_ready = codex == Cli::Ready;
+    let ready_so_far = pick == Some(Summarizer::Ollama)
+        || (pick == Some(Summarizer::Claude) && claude == Cli::Ready)
+        || (pick == Some(Summarizer::Codex) && codex_ready);
+    if !ready_so_far
+        && default_agent != "codex"
+        && let Some(exe) = codex_exe.clone()
+    {
+        let probed = tokio::task::spawn_blocking(move || {
+            let version = crate::agents::probe_version(&exe)
+                .as_deref()
+                .and_then(parse_codex_version);
+            if version.is_none_or(|v| v < CODEX_MIN_VERSION) {
+                Cli::Outdated
+            } else {
+                cli(crate::agents::probe_codex_auth(&exe))
+            }
+        })
+        .await
+        .map_err(|e| format!("checking codex summarizer fallback: {e}"))?;
+        if probed == Cli::Ready {
+            codex_ready = true;
+            pick = Some(Summarizer::Codex);
+        }
+    }
+    let ready_cli_or_ollama = pick == Some(Summarizer::Ollama)
+        || (pick == Some(Summarizer::Claude) && claude == Cli::Ready)
+        || (pick == Some(Summarizer::Codex) && codex_ready);
+    let native = if !ready_cli_or_ollama {
+        let (c, p) = (config.clone(), paths.clone());
+        tokio::task::spawn_blocking(move || resolve_native_provider(&c, &p))
+            .await
+            .map_err(|e| format!("checking native API providers: {e}"))?
+    } else {
+        None
+    };
+    if native.is_some() {
+        pick = Some(Summarizer::Native);
+    }
     let backend = match pick {
         Some(Summarizer::Claude) => claude_exe.map(|exe| backend_claude(exe, paths)),
         Some(Summarizer::Codex) => codex_exe.map(|exe| backend_codex(exe, paths)),
         Some(Summarizer::Ollama) => Some(backend_ollama(base, cfg)),
+        Some(Summarizer::Native) => {
+            native
+                .as_ref()
+                .map(|(provider_id, model_id)| Backend::Native {
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    config: Box::new(config.clone()),
+                    paths: paths.clone(),
+                })
+        }
         _ => None,
     };
     let model = match pick {
         Some(Summarizer::Claude) => Some(CLAUDE_MODEL.to_string()),
         Some(Summarizer::Ollama) => Some(cfg.ollama_model.clone()),
+        Some(Summarizer::Native) => native.map(|(p, m)| format!("{p}/{m}")),
         _ => None,
     };
     Ok((
@@ -852,6 +1079,42 @@ impl Backend {
                     .map(str::to_string)
                     .ok_or_else(|| "ollama reply has no message content".into())
             }
+            Backend::Native {
+                provider_id,
+                model_id,
+                config,
+                paths,
+            } => {
+                let client = blirp_agent::providers::build_http_client()
+                    .map_err(|e| format!("native summarizer HTTP client: {e}"))?;
+                let p = paths.clone();
+                let pid = provider_id.clone();
+                let secret = tokio::task::spawn_blocking(move || {
+                    blirp_core::secrets::resolve_provider_secret(&p, &pid).0
+                })
+                .await
+                .map_err(|e| format!("reading provider credentials: {e}"))?;
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let fut = blirp_agent::providers::complete_text(
+                    &client,
+                    provider_id,
+                    model_id,
+                    config,
+                    secret.as_deref(),
+                    "You are the memory distiller of blirp. Follow the instructions and reply with ONLY one JSON object.",
+                    &prompt,
+                    4096,
+                    cancel.clone(),
+                );
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(Ok(text)) => Ok(text),
+                    Ok(Err(e)) => Err(format!("native provider {provider_id} failed: {e}")),
+                    Err(_) => {
+                        cancel.cancel();
+                        Err(format!("timed out after {}s", timeout.as_secs()))
+                    }
+                }
+            }
         }
     }
 }
@@ -862,6 +1125,7 @@ impl Summarize for Backend {
             Backend::Claude { .. } => "claude",
             Backend::Codex { .. } => "codex",
             Backend::Ollama { .. } => "ollama",
+            Backend::Native { .. } => "native",
         }
     }
 
@@ -1559,7 +1823,7 @@ pub fn skip_reason(s: &Session, local_machine: &str, manual: bool) -> Option<&'s
 
 async fn process(state: &SharedState, job: &Job) {
     let config = state.config();
-    let cfg = config.memory;
+    let cfg = config.memory.clone();
     if cfg.summarizer == Summarizer::None && !job.manual {
         return;
     }
@@ -1626,7 +1890,7 @@ async fn process(state: &SharedState, job: &Job) {
             return;
         }
     }
-    let result = match select_backend(&cfg, &config.agents.default, &state.paths).await {
+    let result = match select_backend(&config, &state.paths).await {
         Ok(Some(b)) => run_distill(state.store.clone(), &job.session_id, &b, &cfg).await,
         Ok(None) => Err(DistillError::NoBackend(
             "memory.summarizer = \"none\"".into(),
@@ -2844,5 +3108,51 @@ cat '{}'
         assert!(d.next(blirp_core::now_ms()).is_err());
         d.finished("b");
         assert!(!d.is_queued("b") && d.is_queued("a"));
+    }
+
+    #[test]
+    fn resolve_native_provider_prefers_distill_provider_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = blirp_core::config::Config::default();
+        cfg.harness.default_provider = "default_custom".into();
+        cfg.harness.default_model = "default-model".into();
+        cfg.harness.distill_provider = Some("cheap_distill".into());
+        cfg.harness.distill_model = Some("cheap-mini".into());
+
+        cfg.providers.insert(
+            "default_custom".into(),
+            blirp_core::config::ProviderConfig {
+                enabled: true,
+                base_url: Some("http://127.0.0.1:9001/v1".into()),
+                default_model: Some("default-model".into()),
+                ..Default::default()
+            },
+        );
+        cfg.providers.insert(
+            "cheap_distill".into(),
+            blirp_core::config::ProviderConfig {
+                enabled: true,
+                base_url: Some("http://127.0.0.1:9002/v1".into()),
+                default_model: Some("fallback-cheap".into()),
+                ..Default::default()
+            },
+        );
+
+        let picked = resolve_native_provider(&cfg, &paths);
+        assert_eq!(
+            picked,
+            Some(("cheap_distill".to_string(), "cheap-mini".to_string()))
+        );
+
+        // Without explicit distill_model, falls back to provider's default_model.
+        cfg.harness.distill_model = None;
+        let picked_fallback_model = resolve_native_provider(&cfg, &paths);
+        assert_eq!(
+            picked_fallback_model,
+            Some(("cheap_distill".to_string(), "fallback-cheap".to_string()))
+        );
     }
 }

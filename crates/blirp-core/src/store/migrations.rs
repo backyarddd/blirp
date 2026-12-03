@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 /// Index `i` holds the migration that moves the schema from version `i` to `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
 ];
 
 /// Schema of §5. Note on the FTS tables: they are external-content tables keyed
@@ -539,6 +539,87 @@ UPDATE sessions SET status = 'detached'
  WHERE status = 'failed' AND exit_code = 1073807364;
 "#;
 
+/// Native agent harness metadata on `sessions` plus local-only (non-replicated)
+/// tables for exact provider-replayable turns, file checkpoints, task board, and
+/// project/session permission allowlists (`docs/design/native-harness.md`).
+/// Column additions are checked via `PRAGMA table_info(sessions)` in [`migrate`]
+/// so tests that replay earlier migrations on an existing DB remain idempotent.
+const V21: &str = r#"
+CREATE TABLE IF NOT EXISTS harness_turns(
+    session_id     TEXT NOT NULL,
+    turn_seq       INTEGER NOT NULL,
+    segment_id     TEXT NOT NULL,
+    engine_kind    TEXT NOT NULL,
+    provider_id    TEXT NOT NULL,
+    model_id       TEXT NOT NULL,
+    role           TEXT NOT NULL,
+    canonical_json TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    PRIMARY KEY(session_id, turn_seq)
+);
+
+CREATE TABLE IF NOT EXISTS harness_checkpoints(
+    id         TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_seq   INTEGER NOT NULL,
+    path       TEXT NOT NULL,
+    pre_hash   TEXT NULL,
+    pre_blob   BLOB NULL,
+    post_hash  TEXT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS harness_checkpoints_session ON harness_checkpoints(session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS harness_board(
+    session_id TEXT PRIMARY KEY,
+    items_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS harness_allowlist(
+    scope      TEXT NOT NULL,
+    pattern    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(scope, pattern)
+);
+"#;
+
+const V21_SESSION_COLS: &[(&str, &str)] = &[
+    (
+        "engine_kind",
+        "TEXT NOT NULL DEFAULT 'pty' CHECK(engine_kind IN ('pty','native','runtime'))",
+    ),
+    ("provider_id", "TEXT NULL"),
+    ("model_id", "TEXT NULL"),
+    ("effort", "TEXT NULL"),
+    ("permission_mode", "TEXT NULL"),
+    ("context_used", "INTEGER NOT NULL DEFAULT 0"),
+    ("context_limit", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn add_missing_columns(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    cols: &[(&str, &str)],
+) -> rusqlite::Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut st = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = st.query_map([], |r| r.get::<_, String>(1))?;
+        for n in names {
+            existing.insert(n?);
+        }
+    }
+    for (name, def) in cols {
+        if !existing.contains(*name) {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {def};"))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MigrationError {
     #[error(
@@ -570,6 +651,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<i64, MigrationError> {
         let version = i as i64 + 1;
         let fail = |source| MigrationError::Failed { version, source };
         let tx = conn.transaction().map_err(fail)?;
+        if version == 21 {
+            add_missing_columns(&tx, "sessions", V21_SESSION_COLS).map_err(fail)?;
+        }
         tx.execute_batch(sql).map_err(fail)?;
         tx.pragma_update(None, "user_version", version)
             .map_err(fail)?;

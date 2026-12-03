@@ -1,12 +1,14 @@
 //! git via the `git` CLI (optional dependency: every caller handles git being
 //! absent). All calls have timeouts and never prompt.
 
-use crate::model::{GitStatus, GitStatusEntry};
+use crate::model::{GitCreatePrRequest, GitPrStatus, GitStatus, GitStatusEntry};
 use crate::process::{self, RunError};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Output cap for regular commands; diffs pass their own cap.
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 
@@ -405,6 +407,391 @@ pub fn worktree_prune(repo: &Path) -> Result<(), GitError> {
     git(repo, &["worktree", "prune"], MAX_OUTPUT).map(|_| ())
 }
 
+/// Run a git write command (omits `GIT_OPTIONAL_LOCKS=0` so index writes succeed).
+fn git_write(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, GitError> {
+    let mut cmd = process::command("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("LC_ALL", "C");
+    let mut count = 0usize;
+    for (i, (k, v)) in SAFE_CONFIG.iter().copied().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), v);
+        count = i + 1;
+    }
+    cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    let out = process::run(cmd, timeout, MAX_OUTPUT).map_err(|e| match e {
+        RunError::NotFound(_) => GitError::NotInstalled,
+        other => GitError::Run(other),
+    })?;
+    if out.success() {
+        Ok(out.stdout)
+    } else {
+        Err(GitError::Failed {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        })
+    }
+}
+
+fn validate_rel_path(p: &str) -> Result<(), GitError> {
+    let bad = |msg: &str| {
+        Err(GitError::Failed {
+            args: "path".into(),
+            stderr: msg.into(),
+        })
+    };
+    if p.is_empty() {
+        return bad("path must not be empty");
+    }
+    if p.contains('\0') {
+        return bad("path must not contain NUL bytes");
+    }
+    if p.starts_with('-') {
+        return bad("path must not start with '-'");
+    }
+    if p.starts_with('/') || p.starts_with('\\') || Path::new(p).is_absolute() {
+        return bad("path must be relative");
+    }
+    if p.split(['/', '\\']).any(|seg| seg == "..") {
+        return bad("path must not contain '..'");
+    }
+    for comp in Path::new(p).components() {
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir
+        ) {
+            return bad("path must be relative without '..'");
+        }
+    }
+    Ok(())
+}
+
+fn validate_ref_name(r: &str) -> Result<(), GitError> {
+    let bad = |msg: &str| {
+        Err(GitError::Failed {
+            args: "ref".into(),
+            stderr: msg.into(),
+        })
+    };
+    if r.is_empty() {
+        return bad("ref name must not be empty");
+    }
+    if r.contains('\0') {
+        return bad("ref name must not contain NUL bytes");
+    }
+    if r.chars().any(char::is_control) {
+        return bad("ref name must not contain control characters");
+    }
+    if r.chars().any(char::is_whitespace) {
+        return bad("ref name must not contain whitespace");
+    }
+    if r.starts_with('-') {
+        return bad("ref name must not start with '-'");
+    }
+    if r.starts_with('+') {
+        return bad("ref name must not start with '+'");
+    }
+    if r.contains(':') {
+        return bad("ref name must not contain ':'");
+    }
+    if r.contains("@{") {
+        return bad("ref name must not contain '@{'");
+    }
+    if r.contains("..") {
+        return bad("ref name must not contain '..'");
+    }
+    Ok(())
+}
+
+fn validate_remote_name(remote: &str) -> Result<(), GitError> {
+    let bad = |msg: &str| {
+        Err(GitError::Failed {
+            args: "remote".into(),
+            stderr: msg.into(),
+        })
+    };
+    if remote.is_empty() {
+        return bad("remote name must not be empty");
+    }
+    if remote.starts_with('-') {
+        return bad("remote name must not start with '-'");
+    }
+    if remote.contains("..") {
+        return bad("remote name must not contain '..'");
+    }
+    if !remote
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return bad("remote name may only contain [A-Za-z0-9._-]");
+    }
+    Ok(())
+}
+
+pub fn stage_files(dir: &Path, paths: &[String]) -> Result<(), GitError> {
+    for p in paths {
+        validate_rel_path(p)?;
+    }
+    if paths.is_empty() {
+        git_write(dir, &["add", "-A"], WRITE_TIMEOUT)?;
+    } else {
+        let mut args = Vec::with_capacity(paths.len() + 2);
+        args.push("add");
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+        git_write(dir, &args, WRITE_TIMEOUT)?;
+    }
+    Ok(())
+}
+
+pub fn unstage_files(dir: &Path, paths: &[String]) -> Result<(), GitError> {
+    for p in paths {
+        validate_rel_path(p)?;
+    }
+    let has_head = match git(
+        dir,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        MAX_OUTPUT,
+    ) {
+        Ok(_) => true,
+        Err(GitError::Failed { .. }) => false,
+        Err(e) => return Err(e),
+    };
+    if !has_head {
+        if paths.is_empty() {
+            git_write(dir, &["rm", "--cached", "-r", "."], WRITE_TIMEOUT)?;
+        } else {
+            let mut args = Vec::with_capacity(paths.len() + 4);
+            args.push("rm");
+            args.push("--cached");
+            args.push("-r");
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+            git_write(dir, &args, WRITE_TIMEOUT)?;
+        }
+        return Ok(());
+    }
+    if paths.is_empty() {
+        git_write(dir, &["reset", "HEAD"], WRITE_TIMEOUT)?;
+    } else {
+        let mut args = Vec::with_capacity(paths.len() + 3);
+        args.push("reset");
+        args.push("HEAD");
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+        git_write(dir, &args, WRITE_TIMEOUT)?;
+    }
+    Ok(())
+}
+
+pub fn commit(dir: &Path, message: &str) -> Result<String, GitError> {
+    if message.trim().is_empty() {
+        return Err(GitError::Failed {
+            args: "commit".into(),
+            stderr: "commit message must not be empty".into(),
+        });
+    }
+    git_write(dir, &["commit", "-m", message], WRITE_TIMEOUT)?;
+    git_line(dir, &["rev-parse", "--short", "HEAD"])
+}
+
+pub fn push(dir: &Path, remote: Option<&str>, branch: Option<&str>) -> Result<(), GitError> {
+    let remote = remote.unwrap_or("origin");
+    validate_remote_name(remote)?;
+    let branch = match branch {
+        Some(b) => b.to_string(),
+        None => current_branch(dir).ok_or_else(|| GitError::Failed {
+            args: "push".into(),
+            stderr: "HEAD is detached or not a git repository".into(),
+        })?,
+    };
+    validate_ref_name(&branch)?;
+    let configured_remotes = git_line(dir, &["remote"])?;
+    if !configured_remotes.lines().any(|line| line.trim() == remote) {
+        return Err(GitError::Failed {
+            args: "push".into(),
+            stderr: format!("remote `{remote}` is not configured"),
+        });
+    }
+    git_write(dir, &["push", "-u", remote, &branch], PUSH_TIMEOUT)?;
+    Ok(())
+}
+
+fn summarize_checks(rollup: Option<&serde_json::Value>) -> Option<String> {
+    let items = rollup.and_then(serde_json::Value::as_array)?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut any_pending = false;
+    let mut any_passing = false;
+    for item in items {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let state = item
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let status = item
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_uppercase);
+
+        let failed = matches!(
+            conclusion.as_deref(),
+            Some(
+                "FAILURE"
+                    | "TIMED_OUT"
+                    | "CANCELLED"
+                    | "ACTION_REQUIRED"
+                    | "STARTUP_FAILURE"
+                    | "ERROR"
+            )
+        ) || matches!(state.as_deref(), Some("FAILURE" | "ERROR"));
+        if failed {
+            return Some("failing".to_string());
+        }
+
+        let pending = matches!(
+            status.as_deref(),
+            Some("QUEUED" | "IN_PROGRESS" | "PENDING" | "WAITING" | "REQUESTED")
+        ) || matches!(state.as_deref(), Some("PENDING" | "EXPECTED"))
+            || (conclusion.as_deref().is_none_or(str::is_empty)
+                && state.as_deref().is_none_or(str::is_empty));
+        if pending {
+            any_pending = true;
+            continue;
+        }
+
+        let passed = matches!(
+            conclusion.as_deref(),
+            Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
+        ) || matches!(state.as_deref(), Some("SUCCESS"));
+        if passed {
+            any_passing = true;
+        }
+    }
+    if any_pending {
+        Some("pending".to_string())
+    } else if any_passing {
+        Some("passing".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn pr_status(dir: &Path) -> GitPrStatus {
+    let branch = current_branch(dir);
+    if process::which("gh").is_none() {
+        return GitPrStatus {
+            installed: false,
+            number: None,
+            title: None,
+            url: None,
+            state: None,
+            checks_state: None,
+            branch,
+        };
+    }
+    let mut cmd = process::command("gh");
+    cmd.current_dir(dir).args([
+        "pr",
+        "view",
+        "--json",
+        "number,title,url,state,statusCheckRollup",
+    ]);
+    let out = match process::run(cmd, TIMEOUT, MAX_OUTPUT) {
+        Ok(o) if o.success() => o,
+        _ => {
+            return GitPrStatus {
+                installed: true,
+                number: None,
+                title: None,
+                url: None,
+                state: None,
+                checks_state: None,
+                branch,
+            };
+        }
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return GitPrStatus {
+            installed: true,
+            number: None,
+            title: None,
+            url: None,
+            state: None,
+            checks_state: None,
+            branch,
+        };
+    };
+    GitPrStatus {
+        installed: true,
+        number: val.get("number").and_then(serde_json::Value::as_u64),
+        title: val
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        url: val
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        state: val
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        checks_state: summarize_checks(val.get("statusCheckRollup")),
+        branch,
+    }
+}
+
+pub fn create_pr(dir: &Path, req: &GitCreatePrRequest) -> Result<GitPrStatus, GitError> {
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(GitError::Failed {
+            args: "gh pr create".into(),
+            stderr: "PR title must not be empty".into(),
+        });
+    }
+    if let Some(base) = req.base.as_deref() {
+        validate_ref_name(base)?;
+    }
+    if process::which("gh").is_none() {
+        return Err(GitError::Failed {
+            args: "gh pr create".into(),
+            stderr: "gh CLI is not installed or not on PATH".into(),
+        });
+    }
+    let mut cmd = process::command("gh");
+    cmd.current_dir(dir)
+        .args(["pr", "create", "--title", title, "--body", &req.body]);
+    if req.draft {
+        cmd.arg("--draft");
+    }
+    if let Some(base) = req.base.as_deref() {
+        cmd.args(["--base", base]);
+    }
+    let out = process::run(cmd, PUSH_TIMEOUT, MAX_OUTPUT).map_err(|e| match e {
+        RunError::NotFound(_) => GitError::Failed {
+            args: "gh pr create".into(),
+            stderr: "gh CLI is not installed or not on PATH".into(),
+        },
+        other => GitError::Run(other),
+    })?;
+    if !out.success() {
+        return Err(GitError::Failed {
+            args: "gh pr create".into(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(pr_status(dir))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -623,6 +1010,229 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
         current_branch(&repo);
         for m in all {
             assert!(!dir.path().join(m).exists(), "{m} ran");
+        }
+    }
+
+    #[test]
+    fn stage_unstage_and_commit_on_temp_repo() {
+        if !is_installed() {
+            eprintln!("git missing; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.name", "tester"]);
+        run_git(&repo, &["config", "user.email", "tester@example.com"]);
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        stage_files(&repo, &["a.txt".into()]).unwrap();
+        let sha1 = commit(&repo, "initial commit").unwrap();
+        assert!(!sha1.is_empty());
+
+        // Modify a.txt and create b.txt; stage both, unstage a.txt, commit b.txt.
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "bee\n").unwrap();
+        stage_files(&repo, &[]).unwrap();
+        let st = status(&repo).unwrap();
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "a.txt" && e.index == "M")
+        );
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "b.txt" && e.index == "A")
+        );
+
+        unstage_files(&repo, &["a.txt".into()]).unwrap();
+        let st = status(&repo).unwrap();
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "a.txt" && e.index == "." && e.worktree == "M")
+        );
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "b.txt" && e.index == "A")
+        );
+
+        let sha2 = commit(&repo, "add b").unwrap();
+        assert!(!sha2.is_empty());
+        assert_ne!(sha1, sha2);
+
+        // Unstage all resets staged changes back to unstaged.
+        stage_files(&repo, &["a.txt".into()]).unwrap();
+        unstage_files(&repo, &[]).unwrap();
+        let st = status(&repo).unwrap();
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(st.entries[0].path, "a.txt");
+        assert_eq!(st.entries[0].index, ".");
+        assert_eq!(st.entries[0].worktree, "M");
+    }
+
+    #[test]
+    fn rejects_invalid_paths_refs_and_empty_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_path in [
+            "",
+            "../escape",
+            "a/../b",
+            "-flag",
+            "--all",
+            "/abs/path",
+            "\\abs\\path",
+            "nul\0byte",
+        ] {
+            assert!(
+                stage_files(dir.path(), &[bad_path.into()]).is_err(),
+                "stage accepted {bad_path:?}"
+            );
+            assert!(
+                unstage_files(dir.path(), &[bad_path.into()]).is_err(),
+                "unstage accepted {bad_path:?}"
+            );
+        }
+        for bad_ref in [
+            "",
+            "-flag",
+            "--delete",
+            "a..b",
+            "has space",
+            "nul\0byte",
+            ":main",
+            "HEAD:main",
+            "+main",
+            "main@{0}",
+            "bad\x07ctrl",
+        ] {
+            assert!(
+                push(dir.path(), Some(bad_ref), Some("main")).is_err(),
+                "push accepted remote {bad_ref:?}"
+            );
+            assert!(
+                push(dir.path(), Some("origin"), Some(bad_ref)).is_err(),
+                "push accepted branch {bad_ref:?}"
+            );
+            assert!(
+                create_pr(
+                    dir.path(),
+                    &GitCreatePrRequest {
+                        title: "valid".into(),
+                        body: String::new(),
+                        draft: false,
+                        base: Some(bad_ref.into()),
+                    }
+                )
+                .is_err(),
+                "create_pr accepted base {bad_ref:?}"
+            );
+        }
+        assert!(commit(dir.path(), "   ").is_err());
+        assert!(
+            create_pr(
+                dir.path(),
+                &GitCreatePrRequest {
+                    title: "   ".into(),
+                    body: String::new(),
+                    draft: false,
+                    base: None,
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unstage_files_works_on_unborn_head() {
+        if !is_installed() {
+            eprintln!("git missing; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init"]);
+
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        stage_files(&repo, &[]).unwrap();
+
+        // Unstage a single file on unborn HEAD.
+        unstage_files(&repo, &["a.txt".into()]).unwrap();
+        let st = status(&repo).unwrap();
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "a.txt" && e.index == "?" && e.worktree == "?"),
+            "expected a.txt untracked: {st:?}"
+        );
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "b.txt" && e.index == "A"),
+            "expected b.txt still staged: {st:?}"
+        );
+
+        // Unstage all remaining files on unborn HEAD.
+        unstage_files(&repo, &[]).unwrap();
+        let st = status(&repo).unwrap();
+        assert!(
+            st.entries
+                .iter()
+                .all(|e| e.index == "?" && e.worktree == "?"),
+            "expected all files untracked after unstage all: {st:?}"
+        );
+        // Working tree files remain intact.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn push_rejects_url_remotes_unknown_remotes_and_refspec_injection() {
+        if !is_installed() {
+            eprintln!("git missing; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(repo.join("f.txt"), "hi\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(
+            &repo,
+            &["remote", "add", "origin", "https://example.invalid/o/r.git"],
+        );
+
+        for bad_remote in [
+            "https://evil.example/repo.git",
+            "file:///tmp/repo",
+            "git@github.com:o/r.git",
+            "../other",
+            "nonexistent",
+        ] {
+            assert!(
+                push(&repo, Some(bad_remote), Some("main")).is_err(),
+                "push unexpectedly accepted remote {bad_remote:?}"
+            );
+        }
+        for bad_branch in [":main", "+main", "HEAD:refs/heads/main", "main@{1}"] {
+            assert!(
+                push(&repo, Some("origin"), Some(bad_branch)).is_err(),
+                "push unexpectedly accepted branch {bad_branch:?}"
+            );
         }
     }
 }

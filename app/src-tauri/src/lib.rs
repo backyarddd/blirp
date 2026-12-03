@@ -338,10 +338,44 @@ fn join_route(url: &Url) -> Option<String> {
     ))
 }
 
+fn is_valid_entity_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Supported `blirp://` deep links mapped to SPA routes:
+/// - `blirp://join/<ticket>#<code>` -> `/settings/sync?join=...&code=...`
+/// - `blirp://session/<id>` -> `/sessions/<id>`
+/// - `blirp://project/<id>` -> `/projects/<id>`
+/// - `blirp://new` -> `/sessions?new=1`
+fn deep_link_route(url: &Url) -> Option<String> {
+    if url.scheme() != "blirp" {
+        return None;
+    }
+    match url.host_str() {
+        Some("join") => join_route(url),
+        Some("session") => {
+            let id = url.path().strip_prefix('/')?;
+            is_valid_entity_id(id).then(|| format!("/sessions/{id}"))
+        }
+        Some("project") => {
+            let id = url.path().strip_prefix('/')?;
+            is_valid_entity_id(id).then(|| format!("/projects/{id}"))
+        }
+        Some("new") => {
+            let path = url.path();
+            (path.is_empty() || path == "/").then(|| "/sessions?new=1".to_string())
+        }
+        _ => None,
+    }
+}
+
 fn handle_deep_links(app: &AppHandle, urls: Vec<Url>) {
     let shell = app.state::<Arc<Shell>>().inner().clone();
     for url in urls {
-        let Some(route) = join_route(&url) else {
+        let Some(route) = deep_link_route(&url) else {
             tracing::warn!(scheme = url.scheme(), "ignoring unsupported deep link");
             continue;
         };
@@ -687,6 +721,50 @@ mod tests {
         assert_eq!(join_route(&u("blirp://join/a/b")), None);
         assert_eq!(join_route(&u("blirp://evil/x")), None);
         assert_eq!(join_route(&u("https://join/x")), None);
+    }
+
+    #[test]
+    fn deep_link_routes() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert_eq!(
+            deep_link_route(&u("blirp://join/blirp1-abc#K7QD")).as_deref(),
+            Some("/settings/sync?join=blirp1-abc&code=K7QD")
+        );
+        assert_eq!(
+            deep_link_route(&u("blirp://session/sess_01-ABC")).as_deref(),
+            Some("/sessions/sess_01-ABC")
+        );
+        assert_eq!(
+            deep_link_route(&u("blirp://project/proj_42-xyz")).as_deref(),
+            Some("/projects/proj_42-xyz")
+        );
+        assert_eq!(
+            deep_link_route(&u("blirp://new")).as_deref(),
+            Some("/sessions?new=1")
+        );
+        assert_eq!(
+            deep_link_route(&u("blirp://new/")).as_deref(),
+            Some("/sessions?new=1")
+        );
+        // Reject empty, extra segments, traversal, oversized ids, and unknown hosts/schemes.
+        assert_eq!(deep_link_route(&u("blirp://session/")), None);
+        assert_eq!(deep_link_route(&u("blirp://session/a/b")), None);
+        assert_eq!(deep_link_route(&u("blirp://session/..")), None);
+        assert_eq!(deep_link_route(&u("blirp://session/foo.bar")), None);
+        assert_eq!(deep_link_route(&u("blirp://session/%2e%2e%2fetc")), None);
+        assert_eq!(deep_link_route(&u("blirp://session/..%2F..%2Fetc")), None);
+        assert_eq!(
+            deep_link_route(&u("blirp://session/../../etc/passwd")),
+            None
+        );
+        assert_eq!(deep_link_route(&u("blirp://project/")), None);
+        assert_eq!(deep_link_route(&u("blirp://project/a/b")), None);
+        assert_eq!(deep_link_route(&u("blirp://new/extra")), None);
+        assert_eq!(
+            deep_link_route(&u(&format!("blirp://session/{}", "a".repeat(129)))),
+            None
+        );
+        assert_eq!(deep_link_route(&u("https://session/abc")), None);
     }
 
     fn runtime(port: u16, token: &str) -> RuntimeInfo {

@@ -1,10 +1,12 @@
 //! Command line (§4).
 
+mod acp;
 mod agents;
 mod install;
 mod lifecycle;
 mod manage;
 mod mem;
+mod run;
 mod server;
 pub mod service;
 mod skills;
@@ -93,6 +95,10 @@ enum Command {
     },
     /// MCP server over stdio (spawned by agents).
     Mcp,
+    /// Run a headless one-shot agent harness prompt in a directory.
+    Run(run::RunArgs),
+    /// Run an ACP v1 JSON-RPC 2.0 server over stdio.
+    Acp(acp::AcpArgs),
     /// Install or remove global agent hooks and MCP registration.
     #[command(subcommand)]
     Hooks(mem::HooksCommand),
@@ -309,6 +315,8 @@ async fn run(cmd: Command, paths: Paths) -> anyhow::Result<ExitCode> {
             crate::mcp::serve_stdio(paths).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Run(args) => run::run(&paths, args).await,
+        Command::Acp(args) => acp::run(&paths, args).await,
         Command::Pair { first, code } => {
             sync::pair(&Client::connect(&paths).await?, first, code).await
         }

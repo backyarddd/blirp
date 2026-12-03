@@ -58,6 +58,12 @@ const BUILTINS: &[Builtin] = &[
         resume: Resume::Args(&["--resume"]),
     },
     Builtin {
+        id: "antigravity",
+        display_name: "Antigravity CLI",
+        binaries: &["agy"],
+        resume: Resume::Args(&["--resume"]),
+    },
+    Builtin {
         id: "cursor",
         display_name: "Cursor CLI",
         binaries: &["cursor-agent", "agent"],
@@ -158,7 +164,7 @@ impl Agent {
                 id: id.into(),
                 display_name: c.name.clone(),
                 builtin: false,
-                path: process::which(&c.command),
+                path: blirp_agent::runtimes::resolve_runtime_binary(&c.command),
                 extra_args: c.args.clone(),
                 resume: Resume::None,
             });
@@ -171,7 +177,10 @@ impl Agent {
             id: id.into(),
             display_name: b.display_name.into(),
             builtin: true,
-            path: b.binaries.iter().find_map(|n| process::which(n)),
+            path: b
+                .binaries
+                .iter()
+                .find_map(|n| blirp_agent::runtimes::resolve_runtime_binary(n)),
             extra_args: Vec::new(),
             resume: b.resume,
         })
@@ -593,6 +602,12 @@ pub fn detect_all(config: &Config, paths: &Paths) -> Vec<AgentInfo> {
                         Some(p) if a.id == "claude" => {
                             probe_claude_auth(p, claude_token::launch_env(paths))
                         }
+                        Some(p) if a.id == "codex" => {
+                            probe_codex_auth(p).map(|logged_in| AgentAuth {
+                                logged_in,
+                                method: None,
+                            })
+                        }
                         _ => None,
                     };
                     AgentInfo {
@@ -710,6 +725,10 @@ mod tests {
             ["agent", "--resume"]
         );
         assert_eq!(cmd("amp", None).unwrap(), ["amp", "threads", "continue"]);
+        assert_eq!(
+            cmd("antigravity", None),
+            Some(vec!["agy".into(), "--resume".into()])
+        );
         assert_eq!(cmd("aider", None), None);
         assert_eq!(cmd("shell", None), None);
     }
@@ -741,10 +760,13 @@ mod tests {
         let codex = agent("codex", "/bin/codex");
         assert!(argv(&codex, false, None).is_empty());
         assert_eq!(argv(&codex, true, Some("r1")), ["resume", "r1"]);
+        let agy = agent("antigravity", "/bin/agy");
+        assert!(argv(&agy, false, None).is_empty());
+        assert_eq!(argv(&agy, true, Some("conv-1")), ["--resume", "conv-1"]);
         // An id that would be read as an option (or carries anything but
         // id characters) never reaches argv.
         for bad in ["-cnotify=[\"calc\"]", "--help", "a b", "", "a;b"] {
-            for a in [&codex, &claude] {
+            for a in [&codex, &claude, &agy] {
                 let r = a.command(&LaunchContext {
                     agent_session_id: Some(bad),
                     resume: true,

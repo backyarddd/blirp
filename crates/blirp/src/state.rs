@@ -22,6 +22,8 @@ pub struct AppState {
     pub port: u16,
     pub events: broadcast::Sender<ServerEvent>,
     pub terminals: Registry,
+    /// Native and headless-runtime agent harness supervisor.
+    pub harness: blirp_agent::HarnessManager,
     /// Flips to true when the daemon begins shutting down; long-lived
     /// handlers (WebSockets) exit on it so graceful shutdown can finish.
     pub shutdown: watch::Receiver<bool>,
@@ -59,7 +61,17 @@ impl AppState {
         port: u16,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
+        crate::install_crypto_provider();
         let (events, _) = broadcast::channel(256);
+        let harness = match blirp_agent::HarnessManager::new(
+            paths.clone(),
+            store.clone(),
+            config.clone(),
+            Some(events.clone()),
+        ) {
+            Ok(h) => h,
+            Err(e) => panic!("failed to initialize HarnessManager: {e}"),
+        };
         Self {
             paths,
             store,
@@ -69,6 +81,7 @@ impl AppState {
             port,
             events,
             terminals: Registry::default(),
+            harness,
             shutdown,
             stop_requested: Notify::new(),
             agents_cache: Mutex::new(None),
@@ -93,6 +106,7 @@ impl AppState {
     }
 
     pub fn set_config(&self, c: Config) {
+        self.harness.update_config(c.clone());
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = c;
     }
 

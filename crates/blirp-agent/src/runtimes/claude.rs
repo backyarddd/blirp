@@ -1,0 +1,1034 @@
+//! Claude Code CLI (`claude -p --input-format stream-json --output-format stream-json`)
+//! bidirectional NDJSON runtime adapter.
+//!
+//! Drives the user's official Claude Code CLI subscription (Claude Pro/Max/Ultra
+//! or headless `CLAUDE_CODE_OAUTH_TOKEN`) over structured stdin/stdout streams
+//! with interactive `control_request` / `control_response` tool approvals and
+//! zero PTY allocation.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use blirp_core::config::Config;
+use blirp_core::model::{
+    ApprovalDecision, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
+};
+use serde_json::{Value as JsonValue, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
+    classify_risk, classify_tool_category, spawn_runtime_stdio, spawn_stderr_drain,
+    truncate_summary, write_json_line,
+};
+
+/// Mutable per-turn parser state for Claude Code NDJSON streaming.
+#[derive(Debug, Default)]
+pub struct ClaudeStreamState {
+    pub external_session_id: Option<String>,
+    pub final_text: String,
+    pub streamed_text_in_msg: bool,
+    pub streamed_thinking_in_msg: bool,
+    pub started_tool_calls: HashSet<String>,
+    pub tool_starts: HashMap<String, Instant>,
+    pub thinking_started: Option<Instant>,
+    pub context_limit: i64,
+}
+
+/// Parsed bidirectional `control_request` sent by Claude Code over stdout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeControlRequest {
+    pub request_id: String,
+    pub subtype: String,
+    pub tool_name: String,
+    pub input: JsonValue,
+    pub pending: Option<PendingApproval>,
+}
+
+/// Outcome of parsing a single NDJSON line from Claude Code stdout.
+#[derive(Debug)]
+pub struct ClaudeParsedLine {
+    pub events: Vec<HarnessEvent>,
+    pub control_request: Option<ClaudeControlRequest>,
+    /// `Some(Ok(()))` on normal `result` frame, `Some(Err(msg))` on `is_error: true`.
+    pub turn_completed: Option<Result<(), String>>,
+}
+
+/// Map `PermissionMode` to Claude Code's `--permission-mode` CLI flag value.
+pub fn map_claude_permission_mode(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Bypass => "bypassPermissions",
+        PermissionMode::AutoEdit => "acceptEdits",
+        PermissionMode::Plan => "plan",
+        PermissionMode::Ask => "default",
+    }
+}
+
+/// Map `EffortLevel` to Claude Code's `--effort` CLI flag value.
+/// Claude Code CLI accepts `low`, `medium`, `high`, and `max` (corresponding to `Xhigh`).
+pub fn map_claude_effort(effort: EffortLevel) -> &'static str {
+    match effort {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Xhigh => "max",
+    }
+}
+
+/// Build the CLI argument list for spawning Claude Code in bidirectional stream-json mode.
+pub fn build_claude_args(req: &RuntimeTurnRequest, extra_args: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--permission-mode".to_string(),
+        map_claude_permission_mode(req.permission_mode).to_string(),
+        "--effort".to_string(),
+        map_claude_effort(req.effort).to_string(),
+    ];
+    if let Some(sid) = req
+        .external_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        args.push("--resume".to_string());
+        args.push(sid.to_string());
+    }
+    if let Some(model) = req.model_id.as_deref().filter(|m| !m.trim().is_empty()) {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if let Some(sys) = req
+        .system_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        args.push("--append-system-prompt".to_string());
+        args.push(sys.to_string());
+    }
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
+/// Build the `control_response` NDJSON frame sent back to Claude Code stdin
+/// after resolving a `can_use_tool` permission prompt.
+pub fn build_claude_control_response(
+    request_id: &str,
+    original_input: &JsonValue,
+    decision: ApprovalDecision,
+    message: Option<&str>,
+) -> JsonValue {
+    match decision {
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::AllowSession
+        | ApprovalDecision::AllowProject => json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": original_input,
+                }
+            }
+        }),
+        ApprovalDecision::Deny => {
+            let deny_msg = message
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or("User denied tool execution");
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": {
+                        "behavior": "deny",
+                        "message": deny_msg,
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// Parse a single NDJSON line from Claude Code stdout into `HarnessEvent`s,
+/// optional `control_request`, and optional turn completion signal.
+pub fn parse_claude_line(
+    turn_id: &str,
+    line: &str,
+    state: &mut ClaudeStreamState,
+) -> Result<ClaudeParsedLine, RuntimeError> {
+    let val: JsonValue = serde_json::from_str(line)
+        .map_err(|e| RuntimeError::Protocol(format!("invalid claude NDJSON line: {e}")))?;
+
+    let mut events = Vec::new();
+    let mut control_request = None;
+    let mut turn_completed = None;
+
+    if let Some(sid) = val
+        .get("session_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        state.external_session_id = Some(sid.to_string());
+    }
+
+    let msg_type = val
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+
+    match msg_type {
+        "system" => {
+            // `{"type":"system","subtype":"init","session_id":...}` already captured above.
+        }
+        "stream_event" => {
+            if let Some(ev) = val.get("event") {
+                parse_stream_event(turn_id, ev, state, &mut events);
+            }
+        }
+        "assistant" => {
+            if let Some(message) = val.get("message") {
+                parse_assistant_message(turn_id, message, state, &mut events);
+            }
+        }
+        "user" => {
+            if let Some(message) = val.get("message") {
+                parse_user_tool_results(turn_id, message, state, &mut events);
+            }
+        }
+        "control_request" => {
+            control_request = Some(parse_control_request(&val));
+        }
+        "result" => {
+            let is_error = val
+                .get("is_error")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let result_text = val
+                .get("result")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+
+            if !is_error && state.final_text.is_empty() && !result_text.is_empty() {
+                state.final_text.push_str(result_text);
+                events.push(HarnessEvent::TextDelta {
+                    turn_id: turn_id.to_string(),
+                    text: result_text.to_string(),
+                });
+            }
+
+            // Capture context window if reported under `modelUsage`.
+            if let Some(model_usage) = val.get("modelUsage").and_then(JsonValue::as_object) {
+                for entry in model_usage.values() {
+                    if let Some(cw) = entry.get("contextWindow").and_then(JsonValue::as_i64)
+                        && cw > 0
+                    {
+                        state.context_limit = cw;
+                        break;
+                    }
+                }
+            }
+
+            let cost_usd = val
+                .get("total_cost_usd")
+                .or_else(|| val.get("cost_usd"))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+
+            if let Some(usage) = val.get("usage")
+                && let Some(ev) = parse_claude_usage(turn_id, usage, state.context_limit, cost_usd)
+            {
+                events.push(ev);
+            } else if cost_usd > 0.0 {
+                events.push(HarnessEvent::UsageUpdated {
+                    turn_id: turn_id.to_string(),
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    context_used: 0,
+                    context_limit: state.context_limit,
+                    cost_usd,
+                });
+            }
+
+            if is_error {
+                let err_msg = if !result_text.is_empty() {
+                    result_text.to_string()
+                } else {
+                    val.get("errors")
+                        .and_then(JsonValue::as_array)
+                        .and_then(|a| a.first())
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("Claude Code returned an error result")
+                        .to_string()
+                };
+                turn_completed = Some(Err(err_msg));
+            } else {
+                turn_completed = Some(Ok(()));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(ClaudeParsedLine {
+        events,
+        control_request,
+        turn_completed,
+    })
+}
+
+fn parse_stream_event(
+    turn_id: &str,
+    ev: &JsonValue,
+    state: &mut ClaudeStreamState,
+    events: &mut Vec<HarnessEvent>,
+) {
+    let ev_type = ev
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+
+    match ev_type {
+        "content_block_start" => {
+            if let Some(block) = ev.get("content_block") {
+                let block_type = block
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                match block_type {
+                    "tool_use" => {
+                        let call_id = block
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(blirp_core::new_id);
+                        let name = block
+                            .get("name")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        if state.started_tool_calls.insert(call_id.clone()) {
+                            state.tool_starts.insert(call_id.clone(), Instant::now());
+                            events.push(HarnessEvent::ToolCallStarted {
+                                turn_id: turn_id.to_string(),
+                                call_id,
+                                category: classify_tool_category(&name),
+                                name,
+                                input_preview: input,
+                            });
+                        }
+                    }
+                    "thinking" => {
+                        state.thinking_started = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "content_block_delta" => {
+            if let Some(delta) = ev.get("delta") {
+                let delta_type = delta
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                match delta_type {
+                    "text_delta" => {
+                        if let Some(text) = delta.get("text").and_then(JsonValue::as_str)
+                            && !text.is_empty()
+                        {
+                            state.streamed_text_in_msg = true;
+                            state.final_text.push_str(text);
+                            events.push(HarnessEvent::TextDelta {
+                                turn_id: turn_id.to_string(),
+                                text: text.to_string(),
+                            });
+                        }
+                    }
+                    "thinking_delta" => {
+                        if let Some(text) = delta
+                            .get("thinking")
+                            .or_else(|| delta.get("text"))
+                            .and_then(JsonValue::as_str)
+                            && !text.is_empty()
+                        {
+                            if state.thinking_started.is_none() {
+                                state.thinking_started = Some(Instant::now());
+                            }
+                            state.streamed_thinking_in_msg = true;
+                            events.push(HarnessEvent::ThinkingDelta {
+                                turn_id: turn_id.to_string(),
+                                text: text.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "content_block_stop" => {
+            if let Some(started) = state.thinking_started.take() {
+                let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                events.push(HarnessEvent::ThinkingDone {
+                    turn_id: turn_id.to_string(),
+                    duration_ms,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_assistant_message(
+    turn_id: &str,
+    message: &JsonValue,
+    state: &mut ClaudeStreamState,
+    events: &mut Vec<HarnessEvent>,
+) {
+    if let Some(blocks) = message.get("content").and_then(JsonValue::as_array) {
+        for block in blocks {
+            let block_type = block
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            match block_type {
+                "text" => {
+                    if !state.streamed_text_in_msg
+                        && let Some(text) = block.get("text").and_then(JsonValue::as_str)
+                        && !text.is_empty()
+                    {
+                        state.final_text.push_str(text);
+                        events.push(HarnessEvent::TextDelta {
+                            turn_id: turn_id.to_string(),
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                "thinking" => {
+                    if !state.streamed_thinking_in_msg
+                        && let Some(text) = block
+                            .get("thinking")
+                            .or_else(|| block.get("text"))
+                            .and_then(JsonValue::as_str)
+                        && !text.is_empty()
+                    {
+                        events.push(HarnessEvent::ThinkingDelta {
+                            turn_id: turn_id.to_string(),
+                            text: text.to_string(),
+                        });
+                    }
+                }
+                "tool_use" => {
+                    let call_id = block
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(blirp_core::new_id);
+                    let name = block
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                    if state.started_tool_calls.insert(call_id.clone()) {
+                        state.tool_starts.insert(call_id.clone(), Instant::now());
+                        events.push(HarnessEvent::ToolCallStarted {
+                            turn_id: turn_id.to_string(),
+                            call_id,
+                            category: classify_tool_category(&name),
+                            name,
+                            input_preview: input,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Reset per-message dedupe flags so subsequent assistant messages in a
+    // multi-tool turn are processed independently.
+    state.streamed_text_in_msg = false;
+    state.streamed_thinking_in_msg = false;
+
+    if let Some(usage) = message.get("usage")
+        && let Some(ev) = parse_claude_usage(turn_id, usage, state.context_limit, 0.0)
+    {
+        events.push(ev);
+    }
+}
+
+fn parse_user_tool_results(
+    turn_id: &str,
+    message: &JsonValue,
+    state: &mut ClaudeStreamState,
+    events: &mut Vec<HarnessEvent>,
+) {
+    let Some(blocks) = message.get("content").and_then(JsonValue::as_array) else {
+        return;
+    };
+    for block in blocks {
+        if block.get("type").and_then(JsonValue::as_str) != Some("tool_result") {
+            continue;
+        }
+        let call_id = block
+            .get("tool_use_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("claude-tool")
+            .to_string();
+        let is_error = block
+            .get("is_error")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let text = extract_tool_result_text(block.get("content"));
+        let duration_ms = state
+            .tool_starts
+            .remove(&call_id)
+            .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
+            .unwrap_or(0);
+
+        if !text.is_empty() {
+            events.push(HarnessEvent::ToolOutputDelta {
+                turn_id: turn_id.to_string(),
+                call_id: call_id.clone(),
+                stream: if is_error {
+                    OutputStream::Stderr
+                } else {
+                    OutputStream::Stdout
+                },
+                chunk: text.clone(),
+            });
+        }
+        let summary = if text.is_empty() {
+            if is_error {
+                "tool error".to_string()
+            } else {
+                "completed".to_string()
+            }
+        } else {
+            truncate_summary(&text, 240)
+        };
+        events.push(HarnessEvent::ToolCallFinished {
+            turn_id: turn_id.to_string(),
+            call_id,
+            ok: !is_error,
+            duration_ms,
+            summary,
+        });
+    }
+}
+
+fn parse_control_request(val: &JsonValue) -> ClaudeControlRequest {
+    let request_id = val
+        .get("request_id")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(blirp_core::new_id);
+    let req_obj = val.get("request").unwrap_or(&JsonValue::Null);
+    let subtype = req_obj
+        .get("subtype")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let tool_name = req_obj
+        .get("tool_name")
+        .or_else(|| req_obj.get("toolName"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("tool")
+        .to_string();
+    let input = req_obj.get("input").cloned().unwrap_or_else(|| json!({}));
+
+    let pending = if subtype == "can_use_tool" {
+        let call_id = req_obj
+            .get("tool_use_id")
+            .or_else(|| req_obj.get("call_id"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| request_id.clone());
+        let command_or_path = extract_command_or_path(&input);
+        let summary = req_obj
+            .get("decision_reason")
+            .or_else(|| req_obj.get("description"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| truncate_summary(s, 200))
+            .unwrap_or_else(|| match &command_or_path {
+                Some(target) => format!("{tool_name}: {}", truncate_summary(target, 160)),
+                None => format!("Approve {tool_name}"),
+            });
+        let risk = classify_risk(&tool_name, command_or_path.as_deref());
+        Some(PendingApproval {
+            request_id: request_id.clone(),
+            call_id,
+            tool: tool_name.clone(),
+            summary,
+            command_or_path,
+            risk,
+            created_at: blirp_core::now_ms(),
+        })
+    } else {
+        None
+    };
+
+    ClaudeControlRequest {
+        request_id,
+        subtype,
+        tool_name,
+        input,
+        pending,
+    }
+}
+
+fn extract_command_or_path(input: &JsonValue) -> Option<String> {
+    for key in [
+        "command",
+        "file_path",
+        "path",
+        "notebook_path",
+        "pattern",
+        "url",
+    ] {
+        if let Some(s) = input.get(key).and_then(JsonValue::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_tool_result_text(content: Option<&JsonValue>) -> String {
+    match content {
+        Some(JsonValue::String(s)) => s.clone(),
+        Some(JsonValue::Array(arr)) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(JsonValue::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn parse_claude_usage(
+    turn_id: &str,
+    usage: &JsonValue,
+    context_limit: i64,
+    cost_usd: f64,
+) -> Option<HarnessEvent> {
+    let tokens_in = usage
+        .get("input_tokens")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let tokens_out = usage
+        .get("output_tokens")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+
+    if tokens_in == 0 && tokens_out == 0 && cache_read == 0 && cache_write == 0 && cost_usd == 0.0 {
+        return None;
+    }
+
+    let context_used = tokens_in + cache_read + cache_write + tokens_out;
+    Some(HarnessEvent::UsageUpdated {
+        turn_id: turn_id.to_string(),
+        tokens_in,
+        tokens_out,
+        cache_read,
+        cache_write,
+        context_used,
+        context_limit,
+        cost_usd,
+    })
+}
+
+async fn collect_exit_detail(
+    child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+) -> String {
+    let status = child
+        .wait_exit()
+        .await
+        .ok()
+        .and_then(|s| s.code())
+        .map_or_else(|| "signal/unknown".to_string(), |c| format!("exit {c}"));
+    let stderr = match stderr_task.take() {
+        Some(handle) => tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        status
+    } else {
+        format!("{status} ({})", truncate_summary(stderr, 400))
+    }
+}
+
+/// Run a single turn against the official `claude` CLI over bidirectional
+/// `stream-json` stdio streams.
+pub async fn run_turn(
+    config: &Config,
+    req: RuntimeTurnRequest,
+    tx: UnboundedSender<HarnessEvent>,
+    approve: Arc<ApprovalResponder>,
+    cancel: CancellationToken,
+) -> Result<RuntimeTurnResult, RuntimeError> {
+    let provider_cfg = config.providers.get("claude_code");
+    let binary = provider_cfg
+        .and_then(|p| p.command.as_deref())
+        .unwrap_or("claude");
+    let extra_args: &[String] = provider_cfg.map_or(&[], |p| p.args.as_slice());
+    let args = build_claude_args(&req, extra_args);
+
+    let mut child = spawn_runtime_stdio(binary, &args, &req.cwd, &req.extra_env)?;
+    let mut stdin = child
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stdin pipe unavailable".into()))?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stdout pipe unavailable".into()))?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stderr pipe unavailable".into()))?;
+
+    let mut stderr_task = Some(spawn_stderr_drain(stderr, "claude_code"));
+    let mut lines = BufReader::new(stdout).lines();
+    let mut state = ClaudeStreamState {
+        external_session_id: req.external_session_id.clone(),
+        context_limit: 200_000,
+        ..ClaudeStreamState::default()
+    };
+
+    // Send the initial user prompt message over stream-json stdin.
+    let user_msg = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": req.prompt,
+        }
+    });
+    write_json_line(&mut stdin, &user_msg).await?;
+
+    let mut turn_outcome: Option<Result<(), String>> = None;
+
+    while turn_outcome.is_none() {
+        let next_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                child.kill_tree().await;
+                return Err(RuntimeError::Cancelled);
+            }
+            res = lines.next_line() => {
+                res.map_err(|e| RuntimeError::Protocol(format!("read claude stdout: {e}")))?
+            }
+        };
+
+        let Some(line) = next_line else {
+            let detail = collect_exit_detail(&mut child, &mut stderr_task).await;
+            return Err(RuntimeError::Exited(format!(
+                "claude exited before emitting result: {detail}"
+            )));
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let parsed = match parse_claude_line(&req.turn_id, trimmed, &mut state) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!(error = %e, line = %trimmed, "ignoring non-JSON claude line");
+                continue;
+            }
+        };
+
+        for ev in parsed.events {
+            let _ = tx.send(ev);
+        }
+
+        if let Some(ctrl) = parsed.control_request {
+            if let Some(pending) = ctrl.pending {
+                let request_id = pending.request_id.clone();
+                let _ = tx.send(HarnessEvent::ApprovalRequested {
+                    approval: pending.clone(),
+                });
+                let fut = (approve)(pending);
+                let (decision, msg) = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        child.kill_tree().await;
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    decision = fut => decision,
+                };
+                let _ = tx.send(HarnessEvent::ApprovalResolved {
+                    request_id: request_id.clone(),
+                    decision,
+                });
+                let reply = build_claude_control_response(
+                    &ctrl.request_id,
+                    &ctrl.input,
+                    decision,
+                    msg.as_deref(),
+                );
+                write_json_line(&mut stdin, &reply).await?;
+            } else {
+                let err_reply = json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": ctrl.request_id,
+                        "error": format!("unsupported control_request subtype: {}", ctrl.subtype),
+                    }
+                });
+                write_json_line(&mut stdin, &err_reply).await?;
+            }
+        }
+
+        if parsed.turn_completed.is_some() {
+            turn_outcome = parsed.turn_completed;
+        }
+    }
+
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(800)).await;
+    if let Some(handle) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+
+    match turn_outcome {
+        Some(Ok(())) => Ok(RuntimeTurnResult {
+            external_session_id: state.external_session_id,
+            final_text: state.final_text,
+        }),
+        Some(Err(err)) => Err(RuntimeError::Protocol(err)),
+        None => Err(RuntimeError::Exited(
+            "claude stream terminated without result".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blirp_core::model::{RiskLevel, ToolCategory};
+
+    #[test]
+    fn build_claude_args_maps_modes_effort_and_optional_flags() {
+        let req = RuntimeTurnRequest {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            cwd: std::path::PathBuf::from("."),
+            prompt: "hi".into(),
+            system_prompt: Some("Be concise.".into()),
+            model_id: Some("claude-opus-4-6".into()),
+            effort: EffortLevel::Xhigh,
+            permission_mode: PermissionMode::AutoEdit,
+            external_session_id: Some("sess-abc".into()),
+            extra_env: Vec::new(),
+        };
+        let args = build_claude_args(&req, &[]);
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"--include-partial-messages".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--effort", "max"]));
+        assert!(args.windows(2).any(|w| w == ["--resume", "sess-abc"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "claude-opus-4-6"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--append-system-prompt", "Be concise."])
+        );
+    }
+
+    #[test]
+    fn parse_claude_stream_deduplicates_deltas_and_tracks_tools() {
+        let mut state = ClaudeStreamState {
+            context_limit: 200_000,
+            ..ClaudeStreamState::default()
+        };
+
+        // 1. system init
+        let init = parse_claude_line(
+            "t1",
+            r#"{"type":"system","subtype":"init","session_id":"claude-sess-42"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(init.events.is_empty());
+        assert_eq!(state.external_session_id.as_deref(), Some("claude-sess-42"));
+
+        // 2. thinking + text deltas
+        let think = parse_claude_line(
+            "t1",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Planning..."}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            think.events,
+            vec![HarnessEvent::ThinkingDelta {
+                turn_id: "t1".into(),
+                text: "Planning...".into(),
+            }]
+        );
+
+        let delta = parse_claude_line(
+            "t1",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking repo"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            delta.events,
+            vec![HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: "Checking repo".into(),
+            }]
+        );
+
+        // 3. full assistant frame arrives: text must NOT be duplicated, tool_use + usage emitted
+        let assistant = parse_claude_line(
+            "t1",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking repo"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"git status"}}],"usage":{"input_tokens":1000,"output_tokens":50,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.final_text, "Checking repo");
+        assert!(assistant.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolCallStarted {
+                call_id,
+                name,
+                category: ToolCategory::Shell,
+                ..
+            } if call_id == "toolu_1" && name == "Bash"
+        )));
+        assert!(assistant.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated {
+                tokens_in: 1000,
+                tokens_out: 50,
+                cache_read: 500,
+                cache_write: 100,
+                ..
+            }
+        )));
+        assert!(
+            !assistant
+                .events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+        );
+
+        // 4. user tool_result
+        let user = parse_claude_line(
+            "t1",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"On branch main"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(user.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolCallFinished {
+                call_id,
+                ok: true,
+                summary,
+                ..
+            } if call_id == "toolu_1" && summary == "On branch main"
+        )));
+
+        // 5. result frame with cost
+        let res = parse_claude_line(
+            "t1",
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"claude-sess-42","result":"Checking repo","total_cost_usd":0.042,"usage":{"input_tokens":1200,"output_tokens":80}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(matches!(res.turn_completed, Some(Ok(()))));
+        assert!(res.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated { cost_usd, .. } if (*cost_usd - 0.042).abs() < 1e-9
+        )));
+    }
+
+    #[test]
+    fn parse_claude_control_request_and_build_response() {
+        let mut state = ClaudeStreamState::default();
+        let line = r#"{"type":"control_request","request_id":"req_99","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_7","input":{"command":"rm -rf build/"},"decision_reason":"Needs shell approval"}}"#;
+
+        let parsed = parse_claude_line("t1", line, &mut state).unwrap();
+        let ctrl = parsed.control_request.unwrap();
+        assert_eq!(ctrl.request_id, "req_99");
+        assert_eq!(ctrl.subtype, "can_use_tool");
+        let pending = ctrl.pending.unwrap();
+        assert_eq!(pending.request_id, "req_99");
+        assert_eq!(pending.call_id, "toolu_7");
+        assert_eq!(pending.tool, "Bash");
+        assert_eq!(pending.command_or_path.as_deref(), Some("rm -rf build/"));
+        assert_eq!(pending.risk, RiskLevel::High);
+
+        let allow = build_claude_control_response(
+            &ctrl.request_id,
+            &ctrl.input,
+            ApprovalDecision::AllowOnce,
+            None,
+        );
+        assert_eq!(allow["type"], "control_response");
+        assert_eq!(allow["response"]["subtype"], "success");
+        assert_eq!(allow["response"]["request_id"], "req_99");
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            allow["response"]["response"]["updatedInput"]["command"],
+            "rm -rf build/"
+        );
+
+        let deny = build_claude_control_response(
+            &ctrl.request_id,
+            &ctrl.input,
+            ApprovalDecision::Deny,
+            Some("Do not delete build directory"),
+        );
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert_eq!(
+            deny["response"]["response"]["message"],
+            "Do not delete build directory"
+        );
+    }
+}

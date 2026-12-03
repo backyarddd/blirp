@@ -143,7 +143,8 @@ async fn patch_settings(
     let guard = crate::sync::lock_transition(&s).await;
     let state = s.clone();
     let before = s.config().sync;
-    blocking(move || {
+    let mcp_changed = blocking(move || {
+        let mut mcp_changed = false;
         if let Some(edited) = patch.config {
             let current = state.config();
             let mut cfg = match patch.base {
@@ -156,6 +157,7 @@ async fn patch_settings(
             cfg.sync.hub = current.sync.hub;
             cfg.validate()
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            mcp_changed = current.mcp != cfg.mcp;
             cfg.save(&state.paths.config_file())
                 .map_err(|e| ApiError::internal("writing config.toml", e))?;
             state.set_config(cfg);
@@ -168,9 +170,12 @@ async fn patch_settings(
         if let Some(values) = patch.values {
             state.store.set_settings(&values)?;
         }
-        Ok(())
+        Ok(mcp_changed)
     })
     .await?;
+    if mcp_changed {
+        s.harness.sync_mcp().await;
+    }
     let after = s.config().sync;
     if after.allow_hub_control != before.allow_hub_control {
         crate::sync::proxied_rights_changed(&s);

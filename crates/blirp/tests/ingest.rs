@@ -455,6 +455,15 @@ fn claude_session_launched_by_blirp_keeps_its_fields() {
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     h.store.insert_session(&launched).unwrap();
     put_claude(&h);
@@ -698,6 +707,15 @@ fn codex_rollout_links_to_blirp_launch() {
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     // Machine id of the engine's machine.
     let machine = h.store.get_setting("machine_id").unwrap().unwrap();
@@ -2060,6 +2078,15 @@ fn transcripts_of_other_machines_sessions_are_left_alone() {
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     h.store
         .apply_remote(&blirp_core::store::Change::Session(remote.clone()))
@@ -2539,6 +2566,15 @@ fn headless_runs_blirp_launched_or_hook_created() {
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     // A blirp launch whose transcript says headless keeps its session.
     h.store
@@ -2788,6 +2824,15 @@ fn stored_codex_subagents_of_a_scripted_run_are_removed_once() {
             project_updated_at: 0,
             compacted_at: None,
             context_near_full_at: None,
+            engine_kind: blirp_core::model::EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         })
         .unwrap();
     // The parent's rollout records a `codex exec` run.
@@ -2870,6 +2915,15 @@ fn ingested_headless_runs_are_removed_once() {
             project_updated_at: 0,
             compacted_at: None,
             context_near_full_at: None,
+            engine_kind: blirp_core::model::EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         };
         h.store.insert_session(&s).unwrap();
         s

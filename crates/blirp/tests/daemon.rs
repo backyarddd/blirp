@@ -790,6 +790,15 @@ async fn subagent_children_are_filtered_and_counted() {
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     store
         .insert_session(&mk("top", None, SessionOrigin::External, 1))

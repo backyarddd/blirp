@@ -1,0 +1,584 @@
+//! MCP client manager using `rmcp` (`TokioChildProcess` via
+//! `blirp_core::process::command` for stdio + `StreamableHttpClientTransport`
+//! for Streamable HTTP). Exposes connected server tools namespaced as
+//! `mcp__<server>__<tool>` and degrades gracefully when a server is unreachable.
+
+use crate::ir::ToolSpec;
+use crate::tools::ToolOutput;
+use blirp_core::config::{Config, McpConfig, McpServerConfig, McpTransport};
+use blirp_core::model::McpServerStatus;
+use blirp_core::paths::path_key;
+use rmcp::ServiceExt;
+use rmcp::model::CallToolRequestParams;
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use serde::Deserialize;
+use serde_json::{Value as JsonValue, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct ConnectedServer {
+    client: RunningService<RoleClient, ()>,
+    tools: Vec<ToolSpec>,
+    project_scope: Option<String>,
+}
+
+#[derive(Default)]
+struct McpState {
+    servers: HashMap<(Option<String>, String), ConnectedServer>,
+    statuses: Vec<McpServerStatus>,
+}
+
+/// Manages outbound MCP client connections configured in `[mcp]`.
+#[derive(Clone, Default)]
+pub struct McpManager {
+    inner: Arc<RwLock<McpState>>,
+}
+
+impl McpManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Connect (or reconnect) all enabled MCP servers from `cfg`. Failures on
+    /// individual servers are recorded in `statuses` without aborting startup.
+    pub async fn sync_from_config(&self, cfg: &McpConfig) {
+        self.shutdown().await;
+
+        let mut servers = HashMap::new();
+        let mut statuses = Vec::with_capacity(cfg.servers.len());
+
+        for srv in &cfg.servers {
+            let clean_name = sanitize_server_name(&srv.name);
+            if !srv.enabled {
+                statuses.push(McpServerStatus {
+                    name: srv.name.clone(),
+                    enabled: false,
+                    transport: srv.transport,
+                    connected: false,
+                    tool_count: 0,
+                    error: None,
+                });
+                continue;
+            }
+
+            match tokio::time::timeout(CONNECT_TIMEOUT, connect_server(srv, &clean_name, None))
+                .await
+            {
+                Ok(Ok(conn)) => {
+                    let tool_count = u32::try_from(conn.tools.len()).unwrap_or(u32::MAX);
+                    statuses.push(McpServerStatus {
+                        name: srv.name.clone(),
+                        enabled: true,
+                        transport: srv.transport,
+                        connected: true,
+                        tool_count,
+                        error: None,
+                    });
+                    servers.insert((None, clean_name), conn);
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(server = %srv.name, error = %err, "MCP server connect failed");
+                    statuses.push(McpServerStatus {
+                        name: srv.name.clone(),
+                        enabled: true,
+                        transport: srv.transport,
+                        connected: false,
+                        tool_count: 0,
+                        error: Some(err),
+                    });
+                }
+                Err(_) => {
+                    tracing::warn!(server = %srv.name, "MCP server connect timed out");
+                    statuses.push(McpServerStatus {
+                        name: srv.name.clone(),
+                        enabled: true,
+                        transport: srv.transport,
+                        connected: false,
+                        tool_count: 0,
+                        error: Some(format!(
+                            "connect timed out after {}s",
+                            CONNECT_TIMEOUT.as_secs()
+                        )),
+                    });
+                }
+            }
+        }
+
+        let mut guard = self.inner.write().await;
+        guard.servers = servers;
+        guard.statuses = statuses;
+    }
+
+    /// Discover and connect project-scoped MCP servers from `<cwd>/.mcp.json`
+    /// ONLY when `cwd` (or its git repo root) is explicitly listed in
+    /// `config.harness.trusted_mcp_projects`.
+    pub async fn sync_project_mcp_json(&self, cwd: &Path, config: &Config) {
+        if !is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects) {
+            return;
+        }
+        let mcp_path = cwd.join(".mcp.json");
+        let Ok(raw) = std::fs::read_to_string(&mcp_path) else {
+            return;
+        };
+        let parsed: ProjectMcpFile = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(path = %mcp_path.display(), error = %e, "failed to parse project .mcp.json");
+                return;
+            }
+        };
+        if parsed.mcp_servers.is_empty() {
+            return;
+        }
+
+        let scope = project_scope_key(cwd);
+        let mut to_connect = Vec::new();
+        {
+            let guard = self.inner.read().await;
+            for (name, entry) in parsed.mcp_servers {
+                if entry.disabled.unwrap_or(false) || entry.enabled == Some(false) {
+                    continue;
+                }
+                let transport = if entry.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                    McpTransport::StreamableHttp
+                } else if entry
+                    .command
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+                {
+                    McpTransport::Stdio
+                } else {
+                    continue;
+                };
+                let clean_name = sanitize_server_name(&name);
+                if guard.servers.contains_key(&(None, clean_name.clone()))
+                    || guard
+                        .servers
+                        .contains_key(&(Some(scope.clone()), clean_name.clone()))
+                {
+                    continue;
+                }
+                to_connect.push((
+                    clean_name,
+                    McpServerConfig {
+                        name,
+                        enabled: true,
+                        transport,
+                        command: entry.command,
+                        args: entry.args,
+                        url: entry.url,
+                        env: entry.env,
+                    },
+                ));
+            }
+        }
+
+        for (clean_name, srv) in to_connect {
+            let outcome = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                connect_server(&srv, &clean_name, Some(scope.clone())),
+            )
+            .await;
+
+            let raced_conn = {
+                let mut guard = self.inner.write().await;
+                let scoped_key = (Some(scope.clone()), clean_name.clone());
+                if guard.servers.contains_key(&(None, clean_name.clone()))
+                    || guard.servers.contains_key(&scoped_key)
+                {
+                    match outcome {
+                        Ok(Ok(conn)) => Some(conn),
+                        _ => None,
+                    }
+                } else {
+                    match outcome {
+                        Ok(Ok(conn)) => {
+                            let tool_count = u32::try_from(conn.tools.len()).unwrap_or(u32::MAX);
+                            guard.statuses.retain(|s| s.name != srv.name);
+                            guard.statuses.push(McpServerStatus {
+                                name: srv.name.clone(),
+                                enabled: true,
+                                transport: srv.transport,
+                                connected: true,
+                                tool_count,
+                                error: None,
+                            });
+                            guard.servers.insert(scoped_key, conn);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(server = %srv.name, error = %err, "project MCP server connect failed");
+                            guard.statuses.retain(|s| s.name != srv.name);
+                            guard.statuses.push(McpServerStatus {
+                                name: srv.name.clone(),
+                                enabled: true,
+                                transport: srv.transport,
+                                connected: false,
+                                tool_count: 0,
+                                error: Some(err),
+                            });
+                        }
+                        Err(_) => {
+                            tracing::warn!(server = %srv.name, "project MCP server connect timed out");
+                            guard.statuses.retain(|s| s.name != srv.name);
+                            guard.statuses.push(McpServerStatus {
+                                name: srv.name.clone(),
+                                enabled: true,
+                                transport: srv.transport,
+                                connected: false,
+                                tool_count: 0,
+                                error: Some(format!(
+                                    "connect timed out after {}s",
+                                    CONNECT_TIMEOUT.as_secs()
+                                )),
+                            });
+                        }
+                    }
+                    None
+                }
+            };
+
+            if let Some(conn) = raced_conn
+                && let Err(e) = conn.client.cancel().await
+            {
+                tracing::debug!(
+                    server = %srv.name,
+                    error = %e,
+                    "raced MCP client cancel error"
+                );
+            }
+        }
+    }
+
+    /// Current connection & tool-count status of all configured MCP servers.
+    pub async fn statuses(&self) -> Vec<McpServerStatus> {
+        self.inner.read().await.statuses.clone()
+    }
+
+    /// Global MCP tools across connected config.toml servers, namespaced
+    /// `mcp__<server>__<tool>`. Project-scoped `.mcp.json` tools are excluded;
+    /// use [`Self::tool_specs_for_cwd`] when executing within a project `cwd`.
+    pub async fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.tool_specs_for_cwd(None).await
+    }
+
+    /// Discovered MCP tools visible to `cwd`: always includes global servers
+    /// (`project_scope == None`), plus repo `.mcp.json` servers whose scope
+    /// matches `cwd`.
+    pub async fn tool_specs_for_cwd(&self, cwd: Option<&Path>) -> Vec<ToolSpec> {
+        let cwd_scope = cwd.map(project_scope_key);
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for srv in guard.servers.values() {
+            if is_server_visible_for_scope(srv.project_scope.as_deref(), cwd_scope.as_deref()) {
+                out.extend(srv.tools.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Execute a namespaced global MCP tool (`mcp__<server>__<tool>`).
+    pub async fn call_tool(&self, namespaced_name: &str, args: &JsonValue) -> ToolOutput {
+        self.call_tool_for_cwd(None, namespaced_name, args).await
+    }
+
+    /// Execute a namespaced MCP tool (`mcp__<server>__<tool>`) scoped to `cwd`.
+    /// Project-scoped `.mcp.json` servers are only callable from their matching `cwd`.
+    pub async fn call_tool_for_cwd(
+        &self,
+        cwd: Option<&Path>,
+        namespaced_name: &str,
+        args: &JsonValue,
+    ) -> ToolOutput {
+        let Some(rest) = namespaced_name.strip_prefix("mcp__") else {
+            return ToolOutput::err(format!("not an MCP tool name: `{namespaced_name}`"));
+        };
+        let Some((server_key, tool_name)) = rest.split_once("__") else {
+            return ToolOutput::err(format!("malformed MCP tool name: `{namespaced_name}`"));
+        };
+
+        let cwd_scope = cwd.map(project_scope_key);
+        let guard = self.inner.read().await;
+        let srv = cwd_scope
+            .as_ref()
+            .and_then(|scope| {
+                guard
+                    .servers
+                    .get(&(Some(scope.clone()), server_key.to_string()))
+            })
+            .or_else(|| guard.servers.get(&(None, server_key.to_string())));
+
+        let Some(srv) = srv else {
+            return ToolOutput::err(format!("MCP server `{server_key}` is not connected"));
+        };
+
+        let mut params = CallToolRequestParams::new(tool_name.to_string());
+        if let Some(obj) = args.as_object() {
+            params = params.with_arguments(obj.clone());
+        }
+
+        let res = match tokio::time::timeout(CALL_TIMEOUT, srv.client.call_tool(params)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return ToolOutput::err(format!("MCP tool `{namespaced_name}` failed: {e}"));
+            }
+            Err(_) => {
+                return ToolOutput::err(format!(
+                    "MCP tool `{namespaced_name}` timed out after {}s",
+                    CALL_TIMEOUT.as_secs()
+                ));
+            }
+        };
+
+        let is_error = res.is_error.unwrap_or(false);
+        let serialized = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+        let mut parts = Vec::new();
+        if let Some(arr) = serialized.get("content").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(text) = item.get("text").and_then(JsonValue::as_str) {
+                    parts.push(text.to_string());
+                } else {
+                    parts.push(item.to_string());
+                }
+            }
+        }
+        let content = if parts.is_empty() {
+            serialized.to_string()
+        } else {
+            parts.join("\n")
+        };
+
+        ToolOutput {
+            content,
+            is_error,
+            summary: format!("mcp {server_key}/{tool_name}"),
+        }
+    }
+
+    /// Gracefully cancel all active MCP client connections.
+    pub async fn shutdown(&self) {
+        let old = {
+            let mut guard = self.inner.write().await;
+            guard.statuses.clear();
+            std::mem::take(&mut guard.servers)
+        };
+        for ((_, name), srv) in old {
+            if let Err(e) = srv.client.cancel().await {
+                tracing::debug!(server = %name, error = %e, "MCP client shutdown error");
+            }
+        }
+    }
+}
+
+fn sanitize_server_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "server".into()
+    } else {
+        cleaned
+    }
+}
+
+async fn connect_server(
+    cfg: &McpServerConfig,
+    clean_name: &str,
+    project_scope: Option<String>,
+) -> Result<ConnectedServer, String> {
+    let client: RunningService<RoleClient, ()> = match cfg.transport {
+        McpTransport::Stdio => {
+            let program = cfg
+                .command
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "stdio MCP server requires `command`".to_string())?;
+            let resolved = blirp_core::process::which(program)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.to_string());
+            let mut std_cmd = blirp_core::process::command(resolved);
+            std_cmd.args(&cfg.args);
+            for (k, v) in &cfg.env {
+                std_cmd.env(k, v);
+            }
+            let tokio_cmd = tokio::process::Command::from(std_cmd);
+            let (transport, _stderr) = TokioChildProcess::builder(tokio_cmd)
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to spawn stdio MCP server `{program}`: {e}"))?;
+            ().serve(transport)
+                .await
+                .map_err(|e| format!("MCP stdio handshake failed: {e}"))?
+        }
+        McpTransport::StreamableHttp => {
+            let url = cfg
+                .url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "streamable_http MCP server requires `url`".to_string())?;
+            let transport = StreamableHttpClientTransport::from_uri(url);
+            ().serve(transport)
+                .await
+                .map_err(|e| format!("MCP HTTP handshake failed: {e}"))?
+        }
+    };
+
+    let listed = client
+        .list_tools(None)
+        .await
+        .map_err(|e| format!("MCP list_tools failed: {e}"))?;
+
+    let tools = listed
+        .tools
+        .into_iter()
+        .map(|t| {
+            let schema_val = serde_json::to_value(t.input_schema.as_ref())
+                .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
+            ToolSpec {
+                name: format!("mcp__{clean_name}__{}", t.name),
+                description: t
+                    .description
+                    .map(|d| d.into_owned())
+                    .unwrap_or_else(|| format!("MCP tool {} from {}", t.name, cfg.name)),
+                input_schema: schema_val,
+            }
+        })
+        .collect();
+
+    Ok(ConnectedServer {
+        client,
+        tools,
+        project_scope,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectMcpFile {
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, ProjectMcpEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectMcpEntry {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+fn canonical_path_key(path: &Path) -> PathBuf {
+    let canon = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path_key(&canon)
+}
+
+fn project_scope_key(path: &Path) -> String {
+    canonical_path_key(path).to_string_lossy().into_owned()
+}
+
+fn is_server_visible_for_scope(server_scope: Option<&str>, cwd_scope: Option<&str>) -> bool {
+    match server_scope {
+        None => true,
+        Some(scope) => cwd_scope == Some(scope),
+    }
+}
+
+fn is_trusted_mcp_project(cwd: &Path, trusted_projects: &[String]) -> bool {
+    if trusted_projects.is_empty() {
+        return false;
+    }
+    let cwd_key = canonical_path_key(cwd);
+    let repo_key = blirp_core::git::find_git_root_fs(cwd).map(|r| canonical_path_key(&r));
+
+    trusted_projects.iter().any(|entry| {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let trusted_key = canonical_path_key(Path::new(trimmed));
+        trusted_key == cwd_key || repo_key.as_ref().is_some_and(|rk| *rk == trusted_key)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn untrusted_project_mcp_json_is_ignored_and_trusted_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "demo-server": {
+                        "command": "blirp_nonexistent_mcp_binary_xyz",
+                        "args": ["--stdio"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mgr = McpManager::new();
+        let mut cfg = Config::default();
+
+        // Untrusted project: .mcp.json must be completely ignored.
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+        assert!(mgr.statuses().await.is_empty());
+
+        // Trusted project: .mcp.json is parsed and connection is attempted.
+        cfg.harness
+            .trusted_mcp_projects
+            .push(dir.path().to_string_lossy().into_owned());
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+        let statuses = mgr.statuses().await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].name, "demo-server");
+        assert!(!statuses[0].connected);
+        assert!(statuses[0].error.is_some());
+    }
+
+    #[test]
+    fn project_scope_isolates_repo_mcp_servers_from_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let scope_a = project_scope_key(&proj_a);
+        let scope_b = project_scope_key(&proj_b);
+
+        // Global server is visible everywhere.
+        assert!(is_server_visible_for_scope(None, None));
+        assert!(is_server_visible_for_scope(None, Some(&scope_a)));
+        assert!(is_server_visible_for_scope(None, Some(&scope_b)));
+
+        // Project A's .mcp.json server is visible ONLY to Project A.
+        assert!(is_server_visible_for_scope(Some(&scope_a), Some(&scope_a)));
+        assert!(!is_server_visible_for_scope(Some(&scope_a), Some(&scope_b)));
+        assert!(!is_server_visible_for_scope(Some(&scope_a), None));
+    }
+}

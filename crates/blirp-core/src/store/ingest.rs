@@ -355,6 +355,15 @@ mod tests {
             project_updated_at: 0,
             compacted_at: None,
             context_near_full_at: None,
+            engine_kind: crate::model::EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         }
     }
 

@@ -15,7 +15,17 @@ use crate::config::{Config, Summarizer};
 
 /// Built-in agent ids (§7). Custom agents are `custom:<name>`.
 pub const BUILTIN_AGENTS: &[&str] = &[
-    "claude", "codex", "opencode", "pi", "gemini", "cursor", "amp", "aider", "dsh", "shell",
+    "claude",
+    "codex",
+    "opencode",
+    "pi",
+    "gemini",
+    "antigravity",
+    "cursor",
+    "amp",
+    "aider",
+    "dsh",
+    "shell",
 ];
 
 macro_rules! str_enum {
@@ -192,6 +202,135 @@ str_enum!(InjectMode {
     None = "none",
 });
 
+str_enum!(
+    /// Which execution engine runs a session.
+    EngineKind {
+        Pty = "pty",
+        Native = "native",
+        Runtime = "runtime",
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for EngineKind {
+    fn default() -> Self {
+        Self::Pty
+    }
+}
+
+str_enum!(
+    /// Reasoning / thinking effort level for harness turns.
+    EffortLevel {
+        Low = "low",
+        Medium = "medium",
+        High = "high",
+        Xhigh = "xhigh",
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for EffortLevel {
+    fn default() -> Self {
+        Self::High
+    }
+}
+
+str_enum!(
+    /// Tool approval posture cycled with Shift+Tab in the harness UI.
+    PermissionMode {
+        Ask = "ask",
+        AutoEdit = "auto_edit",
+        Plan = "plan",
+        Bypass = "bypass",
+    }
+);
+
+#[allow(clippy::derivable_impls)]
+impl Default for PermissionMode {
+    fn default() -> Self {
+        Self::Ask
+    }
+}
+
+str_enum!(ProviderKind {
+    NativeApi = "native_api",
+    RuntimeSubscription = "runtime_subscription",
+    AcpRuntime = "acp_runtime",
+});
+
+str_enum!(ProviderAuthSource {
+    None = "none",
+    Secret = "secret",
+    Env = "env",
+    Oauth = "oauth",
+    Cli = "cli",
+});
+
+str_enum!(ToolCategory {
+    Read = "read",
+    Edit = "edit",
+    Shell = "shell",
+    Search = "search",
+    Mcp = "mcp",
+    Agent = "agent",
+    Plan = "plan",
+});
+
+str_enum!(OutputStream {
+    Stdout = "stdout",
+    Stderr = "stderr",
+});
+
+str_enum!(RiskLevel {
+    Low = "low",
+    Medium = "medium",
+    High = "high",
+});
+
+str_enum!(ApprovalDecision {
+    AllowOnce = "allow_once",
+    AllowSession = "allow_session",
+    AllowProject = "allow_project",
+    Deny = "deny",
+});
+
+str_enum!(SwitchMode {
+    NativeIr = "native_ir",
+    HandoffBridge = "handoff_bridge",
+});
+
+str_enum!(StopReason {
+    EndTurn = "end_turn",
+    MaxTokens = "max_tokens",
+    Cancelled = "cancelled",
+    Error = "error",
+});
+
+str_enum!(DiffLineKind {
+    Context = "context",
+    Added = "added",
+    Removed = "removed",
+});
+
+str_enum!(BoardStatus {
+    Pending = "pending",
+    InProgress = "in_progress",
+    Done = "done",
+    Blocked = "blocked",
+});
+
+str_enum!(PromptQueueMode {
+    Queue = "queue",
+    Steer = "steer",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for PromptQueueMode {
+    fn default() -> Self {
+        Self::Queue
+    }
+}
+
 // ---------------------------------------------------------------- rows
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -301,6 +440,35 @@ pub struct Session {
     /// until it drops below. Written by the owner's ingest, like tokens.
     #[serde(default)]
     pub context_near_full_at: Option<i64>,
+    /// Execution engine (`pty` legacy CLI/shell, `native` HTTP/SSE harness, or
+    /// `runtime` headless subscription adapter such as Codex/Claude/ACP).
+    #[serde(default)]
+    pub engine_kind: EngineKind,
+    /// Active provider id for native/runtime sessions (e.g. `anthropic`,
+    /// `deepseek`, `openrouter`, `codex`, `claude_code`, `opencode`).
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    /// Active model id for native/runtime sessions.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Active reasoning effort level for native/runtime sessions.
+    #[serde(default)]
+    pub effort: Option<EffortLevel>,
+    /// Active permission mode for native/runtime sessions.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    /// Latest reported context tokens currently occupying the model window.
+    #[serde(default)]
+    pub context_used: i64,
+    /// Context window capacity of the active model (0 when unknown).
+    #[serde(default)]
+    pub context_limit: i64,
+    /// Cumulative prompt-cache read tokens across this session.
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    /// Cumulative prompt-cache creation/write tokens across this session.
+    #[serde(default)]
+    pub cache_write_tokens: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -937,8 +1105,33 @@ pub struct LaunchSession {
     #[serde(default)]
     #[ts(optional)]
     pub add_folder: Option<bool>,
-    /// Agent id, e.g. `claude` or `custom:<name>`.
+    /// Agent id, e.g. `claude` or `custom:<name>`. Optional when
+    /// `engine_kind` is `native` or `runtime`.
+    #[serde(default)]
     pub agent: String,
+    /// Execution engine: defaults to `pty` when `agent` is supplied without
+    /// `provider_id`, else `native` or `runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub engine_kind: Option<EngineKind>,
+    /// Provider id for native/runtime sessions (`anthropic`, `openai`,
+    /// `deepseek`, `openrouter`, `gemini`, `ollama`, `codex`, `claude_code`,
+    /// `opencode`, `copilot`, `gemini_cli`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_id: Option<String>,
+    /// Model id within `provider_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_id: Option<String>,
+    /// Reasoning effort level for native/runtime sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort: Option<EffortLevel>,
+    /// Initial permission mode for native/runtime sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
     /// Typed into the agent once its output settles, followed by Enter.
     #[serde(default)]
     #[ts(optional)]
@@ -1757,6 +1950,483 @@ pub enum TerminalClientMessage {
     Resize { cols: u16, rows: u16 },
 }
 
+// ---------------------------------------------------------------- native harness & providers
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    pub cache_write_per_million: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ModelSpec {
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub engine_kind: EngineKind,
+    pub context_limit: i64,
+    pub max_output_tokens: i64,
+    pub pricing: ModelPricing,
+    pub supports_tools: bool,
+    pub supports_vision: bool,
+    pub supports_cache: bool,
+    pub effort_levels: Vec<EffortLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub display_name: String,
+    pub kind: ProviderKind,
+    pub engine_kind: EngineKind,
+    pub enabled: bool,
+    pub configured: bool,
+    pub auth_source: ProviderAuthSource,
+    /// Masked secret hint (e.g. `sk-a…4f9a`) or CLI login account note.
+    pub auth_hint: Option<String>,
+    pub base_url: Option<String>,
+    pub supports_oauth: bool,
+    pub version: Option<String>,
+    pub detail: Option<String>,
+    pub models: Vec<ModelSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub enabled: bool,
+    pub transport: crate::config::McpTransport,
+    pub connected: bool,
+    pub tool_count: u32,
+    pub error: Option<String>,
+}
+
+/// `GET /api/providers`: configured providers, detected subscription runtimes,
+/// unified model catalog, and MCP servers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProvidersOverview {
+    pub default_provider: String,
+    pub default_model: String,
+    pub providers: Vec<ProviderInfo>,
+    pub mcp_servers: Vec<McpServerStatus>,
+}
+
+/// `PUT /api/providers/:id/secret`: store a local-only API key / base URL.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SetProviderSecret {
+    #[serde(default)]
+    #[ts(optional)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_url: Option<String>,
+}
+
+impl std::fmt::Debug for SetProviderSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetProviderSecret")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// `POST /api/providers/openrouter/oauth/start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OAuthStartResponse {
+    pub authorize_url: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiffHunk {
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BoardItem {
+    pub id: String,
+    pub title: String,
+    pub status: BoardStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub command_or_path: Option<String>,
+    pub risk: RiskLevel,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HarnessCheckpoint {
+    pub id: String,
+    pub session_id: String,
+    pub turn_seq: i64,
+    pub path: String,
+    pub created_at: i64,
+    pub existed_before: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionDiffFile {
+    pub path: String,
+    pub checkpoint_id: Option<String>,
+    pub lines_added: u32,
+    pub lines_removed: u32,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionDiff {
+    pub session_id: String,
+    pub files: Vec<SessionDiffFile>,
+    pub total_added: u32,
+    pub total_removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RevertCheckpointRequest {
+    pub checkpoint_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RevertCheckpointResponse {
+    pub checkpoint_id: String,
+    pub path: String,
+    pub restored: bool,
+}
+
+/// Structured live event emitted by both `NativeEngine` and `RuntimeEngine`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HarnessEvent {
+    UserMessage {
+        turn_id: String,
+        #[serde(default)]
+        turn_seq: Option<i64>,
+        text: String,
+        attachments: Vec<String>,
+    },
+    TurnStarted {
+        turn_id: String,
+        provider_id: String,
+        model_id: String,
+        effort: EffortLevel,
+    },
+    ThinkingDelta {
+        turn_id: String,
+        text: String,
+    },
+    ThinkingDone {
+        turn_id: String,
+        duration_ms: i64,
+    },
+    TextDelta {
+        turn_id: String,
+        text: String,
+    },
+    ToolCallStarted {
+        turn_id: String,
+        call_id: String,
+        name: String,
+        category: ToolCategory,
+        input_preview: JsonValue,
+    },
+    ToolOutputDelta {
+        turn_id: String,
+        call_id: String,
+        stream: OutputStream,
+        chunk: String,
+    },
+    FileDiff {
+        turn_id: String,
+        call_id: String,
+        path: String,
+        hunks: Vec<DiffHunk>,
+        checkpoint_id: String,
+        lines_added: u32,
+        lines_removed: u32,
+    },
+    ToolCallFinished {
+        turn_id: String,
+        call_id: String,
+        ok: bool,
+        duration_ms: i64,
+        summary: String,
+    },
+    ApprovalRequested {
+        approval: PendingApproval,
+    },
+    ApprovalResolved {
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+    UsageUpdated {
+        turn_id: String,
+        tokens_in: i64,
+        tokens_out: i64,
+        cache_read: i64,
+        cache_write: i64,
+        context_used: i64,
+        context_limit: i64,
+        cost_usd: f64,
+    },
+    BoardUpdated {
+        items: Vec<BoardItem>,
+    },
+    SubagentSpawned {
+        child_session_id: String,
+        role: String,
+        status: SessionStatus,
+    },
+    ModelSwitched {
+        from_provider: String,
+        from_model: String,
+        to_provider: String,
+        to_model: String,
+        mode: SwitchMode,
+    },
+    PermissionModeChanged {
+        mode: PermissionMode,
+    },
+    EffortChanged {
+        effort: EffortLevel,
+    },
+    Compacted {
+        before_tokens: i64,
+        after_tokens: i64,
+        summary_preview: String,
+    },
+    TurnRewound {
+        target_turn_seq: i64,
+        restored_files: Vec<String>,
+        removed_turns: i64,
+    },
+    TurnFinished {
+        turn_id: String,
+        stop_reason: StopReason,
+        duration_ms: i64,
+    },
+    Error {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+}
+
+/// Sequenced harness event envelope transmitted on `/api/sessions/:id/ws`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SequencedHarnessEvent {
+    pub seq: i64,
+    pub ts: i64,
+    pub event: HarnessEvent,
+}
+
+/// Frames sent by the server on `/api/sessions/:id/ws`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HarnessServerMessage {
+    Snapshot {
+        session: Session,
+        board: Vec<BoardItem>,
+        pending_approvals: Vec<PendingApproval>,
+        events: Vec<SequencedHarnessEvent>,
+        last_seq: i64,
+        queued_prompts: Vec<String>,
+        subagent_ids: Vec<String>,
+    },
+    Replay {
+        events: Vec<SequencedHarnessEvent>,
+        last_seq: i64,
+    },
+    Event {
+        entry: SequencedHarnessEvent,
+    },
+    Readonly,
+    LagReset,
+    Exit {
+        status: SessionStatus,
+    },
+}
+
+/// Frames accepted from clients on `/api/sessions/:id/ws`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HarnessClientMessage {
+    SendPrompt {
+        text: String,
+        #[serde(default)]
+        attachments: Vec<String>,
+        #[serde(default)]
+        mode: PromptQueueMode,
+    },
+    CancelTurn,
+    Approve {
+        request_id: String,
+        decision: ApprovalDecision,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    SwitchModel {
+        provider_id: String,
+        model_id: String,
+    },
+    SetEffort {
+        effort: EffortLevel,
+    },
+    SetPermissionMode {
+        mode: PermissionMode,
+    },
+    Compact {
+        #[serde(default)]
+        focus: Option<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RewindRequest {
+    pub target_turn_seq: i64,
+    #[serde(default = "default_true")]
+    pub restore_code: bool,
+    #[serde(default = "default_true")]
+    pub restore_chat: bool,
+    #[serde(default)]
+    pub fork: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RewindResponse {
+    pub session_id: String,
+    pub restored_files: Vec<String>,
+    pub removed_turns: i64,
+    pub forked_session: Option<Session>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GitStageRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub unstage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GitCommitRequest {
+    pub message: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub push: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GitCommitResponse {
+    pub commit_sha: String,
+    pub branch: Option<String>,
+    pub pushed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GitPrStatus {
+    pub installed: bool,
+    pub number: Option<u64>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub state: Option<String>,
+    pub checks_state: Option<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GitCreatePrRequest {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CrossModelReviewRequest {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CrossModelReviewResponse {
+    pub child_session_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct MentionItem {
+    pub kind: String,
+    pub label: String,
+    pub value: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CustomCommandItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct UsageSummary {
+    pub today_usd: f64,
+    pub week_usd: f64,
+    pub total_usd: f64,
+    pub sessions_today: i64,
+    pub openrouter_remaining_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AttentionItem {
+    pub session_id: String,
+    pub project_id: String,
+    pub machine_id: String,
+    pub title: String,
+    pub status: SessionStatus,
+    pub pending_approvals: Vec<PendingApproval>,
+    pub updated_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,7 +2464,19 @@ mod tests {
             AgentIntegration, AgentAuth, AgentToken, SetAgentToken, MachineDirs, MachineDir, CloneRepo, CloneJob, Injection, SummaryItem, DistillFailure, SessionSummary,
             SettingsView, SettingsPatch, Capabilities, DistillStatus, DistillPause, SummarizerPick, SummarizerFallback, SyncStatus, SyncInvite, JoinHub, JoinPreviewRequest, JoinPreview, LeftHub, WsTicketRequest, WsTicket, BrowserInvite, PatchDevice,
             ServerEvent, WindowsPty, TerminalServerMessage, TerminalClientMessage,
+            EngineKind, EffortLevel, PermissionMode, ProviderKind, ProviderAuthSource,
+            ToolCategory, OutputStream, RiskLevel, ApprovalDecision, SwitchMode, StopReason,
+            DiffLineKind, BoardStatus, PromptQueueMode, ModelPricing, ModelSpec, ProviderInfo,
+            McpServerStatus, ProvidersOverview, SetProviderSecret, OAuthStartResponse,
+            DiffLine, DiffHunk, BoardItem, PendingApproval, HarnessCheckpoint,
+            SessionDiffFile, SessionDiff, RevertCheckpointRequest, RevertCheckpointResponse,
+            HarnessEvent, SequencedHarnessEvent, HarnessServerMessage, HarnessClientMessage,
+            HookEvent, HarnessHookConfig, SessionPreset, RewindRequest, RewindResponse,
+            GitStageRequest, GitCommitRequest, GitCommitResponse, GitPrStatus, GitCreatePrRequest,
+            CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,
+            UsageSummary, AttentionItem,
             Config, DaemonConfig, MachineConfig, AgentsConfig, CustomAgent, SessionsConfig,
+            HarnessConfig, ProviderConfig, McpTransport, McpServerConfig, McpConfig,
             FilesScanState, ExcludedGroup, FilesPreview, crate::files::rules::Reason,
             crate::files::FilesMode, crate::files::RootInfo, crate::files::GitManifest, CopyState,
             LocalFiles, FilesRoot, ProjectFiles, SetFilesMode, FilesOverview, PauseFiles, IncomingAction,

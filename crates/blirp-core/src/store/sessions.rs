@@ -34,6 +34,15 @@ pub(super) fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         project_updated_at: r.get("project_updated_at")?,
         compacted_at: r.get("compacted_at")?,
         context_near_full_at: r.get("context_near_full_at")?,
+        engine_kind: r.get("engine_kind")?,
+        provider_id: r.get("provider_id")?,
+        model_id: r.get("model_id")?,
+        effort: r.get("effort")?,
+        permission_mode: r.get("permission_mode")?,
+        context_used: r.get("context_used")?,
+        context_limit: r.get("context_limit")?,
+        cache_read_tokens: r.get("cache_read_tokens")?,
+        cache_write_tokens: r.get("cache_write_tokens")?,
     })
 }
 
@@ -770,6 +779,15 @@ pub(super) mod tests {
             project_updated_at: 0,
             compacted_at: None,
             context_near_full_at: None,
+            engine_kind: crate::model::EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
         }
     }
 

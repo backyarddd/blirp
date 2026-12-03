@@ -10,6 +10,7 @@ pub mod paths;
 pub mod proc_tree;
 pub mod process;
 pub mod redact;
+pub mod secrets;
 pub mod store;
 
 use std::time::{SystemTime, UNIX_EPOCH};

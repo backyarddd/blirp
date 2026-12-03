@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/blirp-core", "crates/blirp-sync", "crates/blirp", "app/src-tauri"]
+members = ["crates/blirp-core", "crates/blirp-agent", "crates/blirp-sync", "crates/blirp", "app/src-tauri"]
 
 [workspace.package]
 version = "0.4.1"
@@ -10,6 +10,7 @@ license = "Apache-2.0"
 repository = "https://github.com/backyarddd/blirp"
 
 [workspace.dependencies]
+blirp-agent = { path = "crates/blirp-agent" }
 blirp-core = { path = "crates/blirp-core" }
 blirp-sync = { path = "crates/blirp-sync" }
 
@@ -39,7 +40,7 @@ portable-pty = "0.9"
 rcgen = "0.14"
 proptest = "1.11"
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rust-embed = { version = "8", features = ["mime-guess"] }

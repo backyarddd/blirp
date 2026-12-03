@@ -41,8 +41,11 @@ pub const PROTOCOL_VERSIONS: &[u32] = &[1];
 /// migrations 10 (`projects.chats`, `projects.merged_into`), 14
 /// (`sessions.title_updated_at`, `sessions.project_updated_at`), 16
 /// (`sessions.compacted_at`), 17 (`Change::TruncateEvents`, table
-/// `event_floors`) and 18 (`sessions.context_near_full_at`).
-pub const SYNC_VERSIONS: &[u32] = &[3];
+/// `event_floors`) and 18 (`sessions.context_near_full_at`). 4 = migration 21
+/// (native harness metadata on `sessions`: `engine_kind`, `provider_id`,
+/// `model_id`, `effort`, `permission_mode`, `context_used`, `context_limit`,
+/// `cache_read_tokens`, `cache_write_tokens`).
+pub const SYNC_VERSIONS: &[u32] = &[4];
 
 /// mDNS service name blirp endpoints advertise on the local network.
 pub const MDNS_SERVICE: &str = "blirp";
@@ -133,15 +136,16 @@ mod tests {
     fn sync_refuses_peers_with_another_replicated_schema() {
         // 0.1.0 speaks [1], 0.1.1 to 0.2.0 [1, 2]: none knows the fields of
         // migration 10, so none may pull or push rows here.
-        for old in [&[1][..], &[1, 2]] {
+        for old in [&[1][..], &[1, 2], &[3]] {
             assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, old), None);
         }
-        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[3]), Some(3));
-        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[4]), None);
+        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[4]), Some(4));
+        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[5]), None);
         // Which side to update: an old hub sends no versions at all.
         assert!(super::sync_peer_older(&[1, 2]));
+        assert!(super::sync_peer_older(&[3]));
         assert!(super::sync_peer_older(&[]));
-        assert!(!super::sync_peer_older(&[4]));
+        assert!(!super::sync_peer_older(&[5]));
     }
 
     /// Position of `c`'s variant. No wildcard: a new `Change` variant does
@@ -228,6 +232,15 @@ mod tests {
                 project_updated_at: 0,
                 compacted_at: Some(0),
                 context_near_full_at: Some(0),
+                engine_kind: blirp_core::model::EngineKind::Pty,
+                provider_id: Some(s()),
+                model_id: Some(s()),
+                effort: Some(blirp_core::model::EffortLevel::High),
+                permission_mode: Some(blirp_core::model::PermissionMode::Ask),
+                context_used: 0,
+                context_limit: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             }),
             Change::DeleteSession { id: s() },
             Change::Event(Event {
@@ -312,7 +325,8 @@ delete_project_path (project_paths delete): machine_id path
 session (sessions upsert): id project_id machine_id agent agent_session_id origin cwd title \
 status branch worktree transcript_path started_at ended_at last_activity_at exit_code summary \
 distilled_through_seq tokens_in tokens_out cost_usd parent_session_id stopped_by_user \
-title_updated_at project_updated_at compacted_at context_near_full_at
+title_updated_at project_updated_at compacted_at context_near_full_at engine_kind provider_id \
+model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens
 delete_session (sessions delete): id
 event (events insert): session_id seq ts kind text meta
 truncate_events (event_floors upsert): session_id below_seq
@@ -336,7 +350,10 @@ last_activity_at: bigint, exit_code: number | null, summary: JsonValue | null, \
 distilled_through_seq: bigint, tokens_in: bigint, tokens_out: bigint, cost_usd: number, \
 parent_session_id: string | null, stopped_by_user: boolean, title_updated_at: bigint, \
 project_updated_at: bigint, compacted_at: bigint | null, \
-context_near_full_at: bigint | null, };
+context_near_full_at: bigint | null, engine_kind: EngineKind, provider_id: string | null, \
+model_id: string | null, effort: EffortLevel | null, permission_mode: PermissionMode | null, \
+context_used: bigint, context_limit: bigint, cache_read_tokens: bigint, \
+cache_write_tokens: bigint, };
 type Event = { session_id: string, seq: bigint, ts: bigint, kind: EventKind, text: string, \
 meta: JsonValue | null, };
 type Record = { id: string, project_id: string, kind: RecordKind, title: string, body: string, \
@@ -357,6 +374,9 @@ type EventKind = \"user\" | \"assistant\" | \"tool_call\" | \"tool_result\" | \"
 type RecordKind = \"decision\" | \"plan\" | \"note\" | \"open_thread\" | \"gotcha\";
 type RecordStatus = \"active\" | \"resolved\" | \"archived\";
 type ResourceKind = \"link\" | \"repo\" | \"pr\" | \"issue\" | \"doc\" | \"file\";
+type EngineKind = \"pty\" | \"native\" | \"runtime\";
+type EffortLevel = \"low\" | \"medium\" | \"high\" | \"xhigh\";
+type PermissionMode = \"ask\" | \"auto_edit\" | \"plan\" | \"bypass\";
 table brief_history: id project_id body_md updated_at updated_by machine_id
 table briefs: project_id body_md version updated_at updated_by history_id machine_id
 table deleted_records: id deleted_at
@@ -372,7 +392,8 @@ table resources: id project_id kind url title meta_json created_at deleted updat
 table sessions: id project_id machine_id agent agent_session_id origin cwd title status branch \
 worktree transcript_path started_at ended_at last_activity_at exit_code summary_json \
 distilled_through_seq tokens_in tokens_out cost_usd parent_session_id stopped_by_user \
-title_updated_at project_updated_at compacted_at context_near_full_at
+title_updated_at project_updated_at compacted_at context_near_full_at engine_kind provider_id \
+model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens
 table wiki_pages: id project_id slug title body_md updated_at updated_by deleted
 ";
         let samples = samples();
@@ -429,6 +450,9 @@ table wiki_pages: id project_id slug title body_md updated_at updated_by deleted
             RecordKind,
             RecordStatus,
             ResourceKind,
+            EngineKind,
+            EffortLevel,
+            PermissionMode,
         );
         tables.extend(["brief_history", "deleted_sessions", "deleted_records"]);
         let dir = tempfile::tempdir().unwrap();
@@ -448,7 +472,7 @@ table wiki_pages: id project_id slug title body_md updated_at updated_by deleted
         }
         assert_eq!(
             (super::SYNC_VERSIONS, schema.as_str()),
-            (&[3][..], PINNED),
+            (&[4][..], PINNED),
             "the replicated schema changed: bump SYNC_VERSIONS (see its doc)"
         );
     }

@@ -1,0 +1,1425 @@
+//! Headless subscription runtime adapters (`codex`, `claude_code`, and ACP
+//! agents such as `opencode`, `copilot`, `gemini_cli`, and custom binaries).
+//!
+//! All adapters speak structured JSON-RPC 2.0 or NDJSON over piped stdio with
+//! zero PTY/xterm allocation and clean process-tree teardown on cancel or drop.
+
+pub mod acp;
+pub mod claude;
+pub mod codex;
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use blirp_core::claude_token;
+use blirp_core::config::Config;
+use blirp_core::model::{
+    ApprovalDecision, EffortLevel, EngineKind, HarnessEvent, ModelPricing, ModelSpec,
+    PendingApproval, PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, RiskLevel,
+    ToolCategory,
+};
+use blirp_core::paths::Paths;
+use blirp_core::proc_tree::ProcessTree;
+use blirp_core::process;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+/// Env var carrying a Windows batch file's escaped command line.
+const CMD_LINE_ENV: &str = "BLIRP_CMD_LINE";
+
+/// Maximum captured stderr bytes retained for diagnostics on unexpected exit.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Environment variables from enclosing agent runtimes that must be stripped
+/// before spawning a child runtime so nested sessions never inherit parent locks.
+pub(crate) const STRIP_ENV_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_SANDBOX",
+];
+
+/// Built-in runtime provider ids handled natively by this module.
+const BUILTIN_RUNTIME_IDS: &[&str] = &[
+    "codex",
+    "claude_code",
+    "antigravity",
+    "opencode",
+    "copilot",
+    "gemini_cli",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("runtime binary not found: {0}")]
+    NotInstalled(String),
+    #[error("runtime failed to start: {0}")]
+    Spawn(String),
+    #[error("runtime protocol error: {0}")]
+    Protocol(String),
+    #[error("runtime process exited unexpectedly: {0}")]
+    Exited(String),
+    #[error("runtime cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeTurnRequest {
+    pub session_id: String,
+    pub turn_id: String,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub system_prompt: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: EffortLevel,
+    pub permission_mode: PermissionMode,
+    pub external_session_id: Option<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeTurnResult {
+    pub external_session_id: Option<String>,
+    pub final_text: String,
+}
+
+pub type ApprovalResponder = Box<
+    dyn Fn(
+            PendingApproval,
+        ) -> Pin<Box<dyn Future<Output = (ApprovalDecision, Option<String>)> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A resolved program, arguments, and wrapper environment ready for spawning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlatformCommand {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub env: Vec<(String, String)>,
+}
+
+impl PlatformCommand {
+    fn plain(program: OsString, args: Vec<OsString>) -> Self {
+        Self {
+            program,
+            args,
+            env: Vec::new(),
+        }
+    }
+
+    pub(crate) fn std_command(&self) -> std::process::Command {
+        let mut cmd = process::command(&self.program);
+        cmd.args(&self.args).envs(self.env.iter().cloned());
+        cmd
+    }
+}
+
+/// Live runtime child paired with its OS process-tree handle so cancellation or
+/// drop terminates every grandchild process cleanly on Windows and Unix.
+pub(crate) struct RuntimeChild {
+    pub child: tokio::process::Child,
+    tree: Arc<ProcessTree>,
+    exited: bool,
+}
+
+impl RuntimeChild {
+    /// Terminate the entire process tree and reap the direct child.
+    pub(crate) async fn kill_tree(&mut self) {
+        if self.exited {
+            return;
+        }
+        let tree = self.tree.clone();
+        let terminated = tokio::task::spawn_blocking(move || {
+            let ok = tree.terminate();
+            tree.escalate(Duration::from_millis(500));
+            ok
+        })
+        .await
+        .unwrap_or(false);
+        if !terminated {
+            let _ = self.child.start_kill();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.exited = true;
+    }
+
+    /// Wait briefly for a graceful exit after closing stdin, then force-kill the
+    /// remaining process tree so headless servers never linger after a turn.
+    pub(crate) async fn shutdown_gracefully(&mut self, grace: Duration) {
+        if self.exited {
+            return;
+        }
+        match tokio::time::timeout(grace, self.child.wait()).await {
+            Ok(Ok(_)) => {
+                self.exited = true;
+            }
+            _ => {
+                self.kill_tree().await;
+            }
+        }
+    }
+
+    /// Wait for the child to exit and mark it reaped.
+    pub(crate) async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.exited = true;
+        Ok(status)
+    }
+}
+
+impl Drop for RuntimeChild {
+    fn drop(&mut self) {
+        if !self.exited {
+            // On Windows the job object carries JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            // and `terminate()` is synchronous and instantaneous. On Unix we send
+            // a hard kill to the process group/tree as a safety net when dropped
+            // without an explicit `kill_tree().await`.
+            self.tree.force_kill();
+        }
+    }
+}
+
+/// Unwrap npm's Windows `.cmd` shim directly to `(node.exe, script.js)` so
+/// stdio pipes and arguments bypass `cmd.exe` completely.
+pub(crate) fn npm_shim_target(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.len() > 16 * 1024 {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(r#"set "_prog=node""#) && !lower.contains(r#""%~dp0\node.exe""#) {
+        return None;
+    }
+    let rel = [r#""%dp0%\"#, r#""%~dp0\"#].iter().find_map(|mark| {
+        text.match_indices(mark).find_map(|(i, m)| {
+            let start = i + m.len();
+            let len = text[start..].find('"')?;
+            text[start + len + 1..]
+                .trim_start()
+                .starts_with("%*")
+                .then(|| &text[start..start + len])
+        })
+    })?;
+    let dir = path.parent()?;
+    let script = dir.join(rel);
+    let node = Some(dir.join("node.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| process::which("node"))?;
+    script.is_file().then_some((node, script))
+}
+
+fn cmd_quote(arg: &str, out: &mut String) -> Result<(), RuntimeError> {
+    if arg.contains(['\r', '\n', '\0']) {
+        return Err(RuntimeError::Spawn(
+            "runtime arguments must not contain line breaks or NUL bytes".into(),
+        ));
+    }
+    const PLAIN: &str = r"#$*+-./:?@\_";
+    let quote = arg.is_empty()
+        || arg.ends_with('\\')
+        || arg.chars().any(|c| {
+            c.is_control() || (c.is_ascii() && !c.is_ascii_alphanumeric() && !PLAIN.contains(c))
+        });
+    if !quote {
+        out.push_str(arg);
+        return Ok(());
+    }
+    out.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+        } else {
+            if c == '"' {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push('"');
+            }
+            backslashes = 0;
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push('"');
+    Ok(())
+}
+
+fn cmd_line(script: &Path, args: &[OsString]) -> Result<String, RuntimeError> {
+    let path = script
+        .to_str()
+        .filter(|p| !p.contains('"'))
+        .ok_or_else(|| RuntimeError::Spawn(format!("invalid batch path: {}", script.display())))?;
+    let mut line = format!("\"{path}\"");
+    for a in args {
+        let a = a
+            .to_str()
+            .ok_or_else(|| RuntimeError::Spawn("runtime argument is not valid Unicode".into()))?;
+        line.push(' ');
+        cmd_quote(a, &mut line)?;
+    }
+    Ok(line)
+}
+
+/// Adapt `path` and `args` for direct execution on the current platform.
+/// On Windows, npm `.cmd` shims unwrap to `node.exe <script>`, other `.cmd`/`.bat`
+/// scripts run via `cmd.exe /d /v:off /c %BLIRP_CMD_LINE%`, and `.ps1` shims run
+/// via PowerShell.
+pub(crate) fn wrap_for_platform(
+    path: &Path,
+    args: Vec<OsString>,
+) -> Result<PlatformCommand, RuntimeError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if cfg!(windows)
+        && ext.as_deref() == Some("cmd")
+        && let Some((node, script)) = npm_shim_target(path)
+    {
+        let mut a: Vec<OsString> = vec![script.into_os_string()];
+        a.extend(args);
+        return Ok(PlatformCommand::plain(node.into_os_string(), a));
+    }
+    Ok(match ext.as_deref() {
+        Some("cmd" | "bat") if cfg!(windows) => {
+            let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+            let line = cmd_line(path, &args)?;
+            PlatformCommand {
+                program: cmd,
+                args: ["/d", "/v:off", "/c", &format!("%{CMD_LINE_ENV}%")]
+                    .iter()
+                    .map(OsString::from)
+                    .collect(),
+                env: vec![(CMD_LINE_ENV.to_string(), line)],
+            }
+        }
+        Some("ps1") if cfg!(windows) => {
+            let ps = ["pwsh", "powershell"]
+                .iter()
+                .find_map(|n| process::which(n))
+                .map_or_else(|| OsString::from("powershell.exe"), PathBuf::into_os_string);
+            let mut a: Vec<OsString> = [
+                "-NoLogo",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect();
+            a.push(path.into());
+            a.extend(args);
+            PlatformCommand::plain(ps, a)
+        }
+        _ => PlatformCommand::plain(path.as_os_str().to_owned(), args),
+    })
+}
+
+fn runtime_fallback_dirs(
+    home: Option<&Path>,
+    appdata: Option<&std::ffi::OsStr>,
+    localappdata: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(a) = appdata.filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(a).join("npm"));
+        }
+        if let Some(l) = localappdata.filter(|v| !v.is_empty()) {
+            let l = PathBuf::from(l);
+            dirs.push(l.join("pnpm"));
+            dirs.push(l.join("agy").join("bin"));
+            dirs.push(l.join("Programs").join("claude"));
+            dirs.push(l.join("Programs").join("opencode"));
+        }
+        if let Some(h) = home {
+            dirs.push(h.join(".claude").join("local"));
+            dirs.push(h.join(".opencode").join("bin"));
+            dirs.push(h.join(".agy").join("bin"));
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".bun").join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+            dirs.push(h.join("scoop").join("shims"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (appdata, localappdata);
+        if let Some(h) = home {
+            dirs.push(h.join(".claude").join("local"));
+            dirs.push(h.join(".opencode").join("bin"));
+            dirs.push(h.join(".agy").join("bin"));
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".npm-global").join("bin"));
+            dirs.push(h.join(".bun").join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+/// Resolve a runtime CLI binary on `PATH` first, then fall back to common
+/// user-local / package-manager install directories (npm global, pnpm, bun,
+/// cargo, `~/.local/bin`, `~/.claude/local`, `~/.opencode/bin`, `~/.agy/bin`,
+/// `%LOCALAPPDATA%\agy\bin`, Homebrew) so background daemons and desktop shells
+/// auto-detect CLIs like `codex`, `claude`, `agy`, `opencode`, `copilot`, and
+/// `gemini` reliably.
+pub fn resolve_runtime_binary(binary: &str) -> Option<PathBuf> {
+    if let Some(found) = process::which(binary) {
+        return Some(found);
+    }
+    let dirs = runtime_fallback_dirs(
+        blirp_core::paths::user_home().as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    );
+    process::which_in(binary, dirs)
+}
+
+/// Resolve `binary` via `PATH` or common user install dirs, unwrap Windows
+/// `.cmd` shims, strip nested agent env vars, and spawn with piped
+/// stdin/stdout/stderr, `kill_on_drop(true)`, and a `ProcessTree` handle.
+pub(crate) fn spawn_runtime_stdio(
+    binary: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &[(String, String)],
+) -> Result<RuntimeChild, RuntimeError> {
+    let resolved = resolve_runtime_binary(binary)
+        .ok_or_else(|| RuntimeError::NotInstalled(binary.to_string()))?;
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let wrapped = wrap_for_platform(&resolved, os_args)?;
+
+    let mut std_cmd = wrapped.std_command();
+    std_cmd.current_dir(cwd);
+    for var in STRIP_ENV_VARS {
+        std_cmd.env_remove(var);
+    }
+    for (k, v) in extra_env {
+        std_cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        std_cmd.process_group(0);
+    }
+
+    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+    tokio_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = tokio_cmd
+        .spawn()
+        .map_err(|e| RuntimeError::Spawn(format!("failed to spawn `{binary}`: {e}")))?;
+
+    let tree = attach_process_tree(&child);
+    Ok(RuntimeChild {
+        child,
+        tree: Arc::new(tree),
+        exited: false,
+    })
+}
+
+fn attach_process_tree(child: &tokio::process::Child) -> ProcessTree {
+    #[cfg(windows)]
+    {
+        match child.raw_handle() {
+            Some(handle) => ProcessTree::for_process_handle(handle),
+            None => ProcessTree::none(),
+        }
+    }
+    #[cfg(unix)]
+    {
+        match child.id() {
+            Some(pid) => ProcessTree::for_process_group(pid),
+            None => ProcessTree::none(),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = child;
+        ProcessTree::none()
+    }
+}
+
+/// Continuously drain a runtime's `stderr` pipe in the background so verbose
+/// subprocesses never deadlock on a full pipe buffer. Returns the captured tail
+/// for error reporting.
+pub(crate) fn spawn_stderr_drain(
+    stderr: tokio::process::ChildStderr,
+    runtime: &'static str,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            tracing::debug!(runtime, stderr = %line, "runtime stderr");
+            if buf.len() < MAX_STDERR_BYTES {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                if line.len() <= remaining {
+                    buf.push_str(&line);
+                } else {
+                    let truncated: String = line.chars().take(remaining).collect();
+                    buf.push_str(&truncated);
+                }
+            }
+        }
+        buf
+    })
+}
+
+/// Serialize `value` as a single JSON line and flush it to `stdin`.
+pub(crate) async fn write_json_line(
+    stdin: &mut tokio::process::ChildStdin,
+    value: &serde_json::Value,
+) -> Result<(), RuntimeError> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|e| RuntimeError::Protocol(format!("serialize JSON frame: {e}")))?;
+    bytes.push(b'\n');
+    stdin
+        .write_all(&bytes)
+        .await
+        .map_err(|e| RuntimeError::Protocol(format!("write stdin frame: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| RuntimeError::Protocol(format!("flush stdin frame: {e}")))?;
+    Ok(())
+}
+
+/// Classify a runtime tool name into a canonical `ToolCategory`.
+pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("mcp__") || lower.contains("mcp") {
+        return ToolCategory::Mcp;
+    }
+    if lower.contains("todo") || lower.contains("plan") {
+        return ToolCategory::Plan;
+    }
+    if lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("command")
+        || lower.contains("terminal")
+    {
+        return ToolCategory::Shell;
+    }
+    if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("file_change")
+        || lower.contains("filechange")
+        || lower.contains("delete")
+        || lower.contains("replace")
+    {
+        return ToolCategory::Edit;
+    }
+    if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
+        return ToolCategory::Read;
+    }
+    if lower.contains("grep")
+        || lower.contains("glob")
+        || lower.contains("search")
+        || lower.contains("find")
+        || lower.contains("fetch")
+        || lower.contains("list")
+    {
+        return ToolCategory::Search;
+    }
+    if lower.contains("agent") || lower.contains("task") {
+        return ToolCategory::Agent;
+    }
+    ToolCategory::Shell
+}
+
+/// Estimate approval risk level for a tool invocation.
+pub(crate) fn classify_risk(tool: &str, command_or_path: Option<&str>) -> RiskLevel {
+    match classify_tool_category(tool) {
+        ToolCategory::Read | ToolCategory::Search | ToolCategory::Plan => RiskLevel::Low,
+        ToolCategory::Shell => RiskLevel::High,
+        ToolCategory::Edit | ToolCategory::Mcp | ToolCategory::Agent => {
+            if let Some(target) = command_or_path {
+                let lower = target.to_ascii_lowercase();
+                if lower.contains(".git/config") || lower.contains(".ssh") || lower.contains(".env")
+                {
+                    return RiskLevel::High;
+                }
+            }
+            RiskLevel::Medium
+        }
+    }
+}
+
+/// Truncate a string to at most `max_chars` characters, appending an ellipsis if shortened.
+pub(crate) fn truncate_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+/// Probe `<binary> --version`, returning the first non-empty output line.
+fn probe_version(path: &Path) -> Option<String> {
+    let cmd = wrap_for_platform(path, vec!["--version".into()]).ok()?;
+    let out = process::run(cmd.std_command(), Duration::from_secs(5), 64 * 1024).ok()?;
+    if !out.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    });
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+/// Probe `codex login status`. Returns `Some(true)` if logged in, `Some(false)`
+/// if explicitly logged out, or `None` if status could not be determined.
+fn probe_codex_auth(path: &Path) -> Option<bool> {
+    let cmd = wrap_for_platform(path, vec!["login".into(), "status".into()]).ok()?;
+    let mut std_cmd = cmd.std_command();
+    for var in STRIP_ENV_VARS {
+        std_cmd.env_remove(var);
+    }
+    let out = process::run(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
+    parse_codex_login_status(&out)
+}
+
+fn parse_codex_login_status(out: &process::Output) -> Option<bool> {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .to_ascii_lowercase();
+    match out.status {
+        Some(0) if text.contains("logged in") && !text.contains("not logged in") => Some(true),
+        Some(1) if text.contains("not logged in") => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeAuthProbe {
+    logged_in: bool,
+    method: Option<String>,
+    email: Option<String>,
+}
+
+/// Probe `claude auth status`, passing any stored headless `CLAUDE_CODE_OAUTH_TOKEN`.
+fn probe_claude_auth(path: &Path, token_env: Option<(String, String)>) -> Option<ClaudeAuthProbe> {
+    let cmd = wrap_for_platform(path, vec!["auth".into(), "status".into()]).ok()?;
+    let mut std_cmd = cmd.std_command();
+    for var in STRIP_ENV_VARS {
+        std_cmd.env_remove(var);
+    }
+    std_cmd.envs(token_env);
+    let out = process::run(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
+    parse_claude_auth_json(&out.stdout)
+}
+
+fn parse_claude_auth_json(stdout: &[u8]) -> Option<ClaudeAuthProbe> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let logged_in = v.get("loggedIn")?.as_bool()?;
+    let method = v
+        .get("authMethod")
+        .and_then(|m| m.as_str())
+        .filter(|m| !m.is_empty() && *m != "none")
+        .map(str::to_string);
+    let email = v
+        .get("email")
+        .and_then(|e| e.as_str())
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
+    Some(ClaudeAuthProbe {
+        logged_in,
+        method,
+        email,
+    })
+}
+
+fn zero_pricing() -> ModelPricing {
+    ModelPricing {
+        input_per_million: 0.0,
+        output_per_million: 0.0,
+        cache_read_per_million: 0.0,
+        cache_write_per_million: 0.0,
+    }
+}
+
+fn all_efforts() -> Vec<EffortLevel> {
+    vec![
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::Xhigh,
+    ]
+}
+
+fn runtime_model(
+    provider_id: &str,
+    model_id: &str,
+    display_name: &str,
+    context_limit: i64,
+    max_output_tokens: i64,
+    effort_levels: Vec<EffortLevel>,
+) -> ModelSpec {
+    ModelSpec {
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        display_name: display_name.to_string(),
+        engine_kind: EngineKind::Runtime,
+        context_limit,
+        max_output_tokens,
+        pricing: zero_pricing(),
+        supports_tools: true,
+        supports_vision: true,
+        supports_cache: true,
+        effort_levels,
+    }
+}
+
+fn codex_models() -> Vec<ModelSpec> {
+    vec![
+        runtime_model(
+            "codex",
+            "gpt-5.4",
+            "GPT-5.4",
+            400_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-5.3-codex",
+            "GPT-5.3 Codex",
+            400_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-5-codex",
+            "GPT-5 Codex",
+            400_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-5-mini",
+            "GPT-5 Mini",
+            400_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model("codex", "o3", "o3", 200_000, 100_000, all_efforts()),
+    ]
+}
+
+fn claude_code_models() -> Vec<ModelSpec> {
+    vec![
+        runtime_model(
+            "claude_code",
+            "claude-opus-4-6",
+            "Claude Opus 4.6",
+            200_000,
+            32_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-sonnet-4-6",
+            "Claude Sonnet 4.6",
+            200_000,
+            16_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-haiku-4-5",
+            "Claude Haiku 4.5",
+            200_000,
+            8_192,
+            all_efforts(),
+        ),
+    ]
+}
+
+fn acp_models(
+    provider_id: &str,
+    default_label: &str,
+    configured_default: Option<&str>,
+) -> Vec<ModelSpec> {
+    let mut models = Vec::new();
+    if let Some(custom) = configured_default.filter(|m| !m.trim().is_empty()) {
+        models.push(runtime_model(
+            provider_id,
+            custom,
+            custom,
+            200_000,
+            32_000,
+            vec![EffortLevel::Medium, EffortLevel::High],
+        ));
+    }
+    if provider_id == "gemini_cli" {
+        for (id, label, ctx) in [
+            ("gemini-2.5-pro", "Gemini 2.5 Pro", 1_000_000),
+            ("gemini-2.5-flash", "Gemini 2.5 Flash", 1_000_000),
+        ] {
+            if !models.iter().any(|m| m.model_id == id) {
+                models.push(runtime_model(
+                    provider_id,
+                    id,
+                    label,
+                    ctx,
+                    65_536,
+                    vec![EffortLevel::Low, EffortLevel::Medium, EffortLevel::High],
+                ));
+            }
+        }
+    }
+    if models.is_empty() {
+        models.push(runtime_model(
+            provider_id,
+            "default",
+            default_label,
+            200_000,
+            32_000,
+            vec![EffortLevel::Medium, EffortLevel::High],
+        ));
+    }
+    models
+}
+
+/// Check whether Codex CLI has a local auth file (`$CODEX_HOME/auth.json` or `~/.codex/auth.json`).
+fn has_codex_auth_file() -> bool {
+    let base = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| blirp_core::paths::user_home().map(|h| h.join(".codex")));
+    let Some(path) = base.map(|d| d.join("auth.json")) else {
+        return false;
+    };
+    std::fs::read_to_string(path).ok().is_some_and(|s| {
+        s.contains("tokens") || s.contains("OPENAI_API_KEY") || s.contains("access_token")
+    })
+}
+
+/// Check whether Claude Code CLI has local credentials (`$CLAUDE_CONFIG_DIR/.credentials.json` or `~/.claude/.credentials.json`).
+fn has_claude_credentials_file() -> bool {
+    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| blirp_core::paths::user_home().map(|h| h.join(".claude")));
+    let Some(path) = base.map(|d| d.join(".credentials.json")) else {
+        return false;
+    };
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 2)
+}
+
+fn detect_codex(config: &Config) -> ProviderInfo {
+    let cfg = config.providers.get("codex");
+    let enabled = cfg.is_none_or(|p| p.enabled);
+    let binary = cfg.and_then(|p| p.command.as_deref()).unwrap_or("codex");
+    let path = resolve_runtime_binary(binary);
+    let version = path.as_deref().and_then(probe_version);
+    let auth = path.as_deref().and_then(probe_codex_auth);
+    let auth_file = path.is_some() && has_codex_auth_file();
+
+    let (configured, auth_source, auth_hint, detail) = match (path.is_some(), auth) {
+        (false, _) => (
+            false,
+            ProviderAuthSource::None,
+            None,
+            Some("Codex CLI not found — install `@openai/codex`".to_string()),
+        ),
+        (true, Some(true)) => (
+            true,
+            ProviderAuthSource::Cli,
+            Some("ChatGPT CLI login".to_string()),
+            None,
+        ),
+        (true, Some(false)) => (
+            false,
+            ProviderAuthSource::None,
+            None,
+            Some("Not logged in — run `codex login`".to_string()),
+        ),
+        (true, None) if auth_file => (
+            true,
+            ProviderAuthSource::Cli,
+            Some("ChatGPT CLI auth".to_string()),
+            None,
+        ),
+        (true, None) => (
+            version.is_some(),
+            if version.is_some() {
+                ProviderAuthSource::Cli
+            } else {
+                ProviderAuthSource::None
+            },
+            version.as_ref().map(|_| "Codex CLI".to_string()),
+            Some("Installed (login status unavailable)".to_string()),
+        ),
+    };
+
+    ProviderInfo {
+        id: "codex".to_string(),
+        display_name: "Codex (ChatGPT Subscription)".to_string(),
+        kind: ProviderKind::RuntimeSubscription,
+        engine_kind: EngineKind::Runtime,
+        enabled,
+        configured,
+        auth_source,
+        auth_hint,
+        base_url: None,
+        supports_oauth: false,
+        version,
+        detail,
+        models: codex_models(),
+    }
+}
+
+fn detect_claude_code(paths: &Paths, config: &Config) -> ProviderInfo {
+    let cfg = config.providers.get("claude_code");
+    let enabled = cfg.is_none_or(|p| p.enabled);
+    let binary = cfg.and_then(|p| p.command.as_deref()).unwrap_or("claude");
+    let path = resolve_runtime_binary(binary);
+    let token_env = claude_token::launch_env(paths);
+    let has_stored_token = token_env.is_some() || claude_token::status(paths).env;
+    let creds_file = path.is_some() && has_claude_credentials_file();
+    let version = path.as_deref().and_then(probe_version);
+    let auth = path
+        .as_deref()
+        .and_then(|p| probe_claude_auth(p, token_env));
+
+    let (configured, auth_source, auth_hint, detail) = match (path.is_some(), auth) {
+        (false, _) => (
+            false,
+            ProviderAuthSource::None,
+            None,
+            Some("Claude Code CLI not found — install `@anthropic-ai/claude-code`".to_string()),
+        ),
+        (true, Some(probe)) if probe.logged_in => {
+            let source = if has_stored_token {
+                ProviderAuthSource::Oauth
+            } else {
+                ProviderAuthSource::Cli
+            };
+            let hint = probe
+                .email
+                .or(probe.method)
+                .or_else(|| Some("Claude CLI login".to_string()));
+            (true, source, hint, None)
+        }
+        (true, Some(_)) => (
+            false,
+            ProviderAuthSource::None,
+            None,
+            Some("Not logged in — run `claude login` or set a setup token".to_string()),
+        ),
+        (true, None) if has_stored_token => (
+            true,
+            ProviderAuthSource::Oauth,
+            Some("CLAUDE_CODE_OAUTH_TOKEN".to_string()),
+            None,
+        ),
+        (true, None) if creds_file => (
+            true,
+            ProviderAuthSource::Cli,
+            Some("Claude CLI login".to_string()),
+            None,
+        ),
+        (true, None) => (
+            version.is_some(),
+            if version.is_some() {
+                ProviderAuthSource::Cli
+            } else {
+                ProviderAuthSource::None
+            },
+            version.as_ref().map(|_| "Claude CLI".to_string()),
+            Some("Installed (auth status unavailable)".to_string()),
+        ),
+    };
+
+    ProviderInfo {
+        id: "claude_code".to_string(),
+        display_name: "Claude Code (Claude Subscription)".to_string(),
+        kind: ProviderKind::RuntimeSubscription,
+        engine_kind: EngineKind::Runtime,
+        enabled,
+        configured,
+        auth_source,
+        auth_hint,
+        base_url: None,
+        supports_oauth: false,
+        version,
+        detail,
+        models: claude_code_models(),
+    }
+}
+
+fn detect_acp_provider(
+    id: &str,
+    display_name: &str,
+    default_binary: &str,
+    default_model_label: &str,
+    config: &Config,
+) -> ProviderInfo {
+    let cfg = config.providers.get(id);
+    let enabled = cfg.is_none_or(|p| p.enabled);
+    let binary = cfg
+        .and_then(|p| p.command.as_deref())
+        .unwrap_or(default_binary);
+    let path = resolve_runtime_binary(binary);
+    let version = path.as_deref().and_then(probe_version);
+    let installed = path.is_some();
+
+    ProviderInfo {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        kind: ProviderKind::AcpRuntime,
+        engine_kind: EngineKind::Runtime,
+        enabled,
+        configured: installed,
+        auth_source: if installed {
+            ProviderAuthSource::Cli
+        } else {
+            ProviderAuthSource::None
+        },
+        auth_hint: installed.then(|| format!("ACP via `{binary}`")),
+        base_url: None,
+        supports_oauth: false,
+        version,
+        detail: if installed {
+            None
+        } else {
+            Some(format!("`{binary}` not found in PATH"))
+        },
+        models: acp_models(
+            id,
+            default_model_label,
+            cfg.and_then(|p| p.default_model.as_deref()),
+        ),
+    }
+}
+
+/// Detect installed headless subscription runtimes and ACP providers in parallel.
+pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderInfo> {
+    let custom_acp: Vec<(String, String)> = config
+        .providers
+        .iter()
+        .filter(|(id, cfg)| {
+            cfg.command.as_deref().is_some_and(|c| !c.trim().is_empty())
+                && !BUILTIN_RUNTIME_IDS.contains(&id.as_str())
+        })
+        .filter_map(|(id, cfg)| Some((id.clone(), cfg.command.clone()?)))
+        .collect();
+
+    std::thread::scope(|s| {
+        let h_codex = s.spawn(|| detect_codex(config));
+        let h_claude = s.spawn(|| detect_claude_code(paths, config));
+        let h_antigravity = s.spawn(|| {
+            detect_acp_provider(
+                "antigravity",
+                "Antigravity CLI (ACP)",
+                "agy",
+                "Antigravity Default",
+                config,
+            )
+        });
+        let h_opencode = s.spawn(|| {
+            detect_acp_provider(
+                "opencode",
+                "OpenCode (ACP)",
+                "opencode",
+                "OpenCode Default",
+                config,
+            )
+        });
+        let h_copilot = s.spawn(|| {
+            detect_acp_provider(
+                "copilot",
+                "GitHub Copilot (ACP)",
+                "copilot",
+                "Copilot Default",
+                config,
+            )
+        });
+        let h_gemini = s.spawn(|| {
+            detect_acp_provider(
+                "gemini_cli",
+                "Gemini CLI (ACP)",
+                "gemini",
+                "Gemini Default",
+                config,
+            )
+        });
+        let custom_handles: Vec<_> = custom_acp
+            .iter()
+            .map(|(id, binary)| {
+                s.spawn(move || {
+                    let display = format!("{id} (ACP)");
+                    detect_acp_provider(id, &display, binary, "Default", config)
+                })
+            })
+            .collect();
+
+        let mut out = Vec::with_capacity(6 + custom_handles.len());
+        if let Ok(info) = h_codex.join() {
+            out.push(info);
+        }
+        if let Ok(info) = h_claude.join() {
+            out.push(info);
+        }
+        if let Ok(info) = h_antigravity.join() {
+            out.push(info);
+        }
+        if let Ok(info) = h_opencode.join() {
+            out.push(info);
+        }
+        if let Ok(info) = h_copilot.join() {
+            out.push(info);
+        }
+        if let Ok(info) = h_gemini.join() {
+            out.push(info);
+        }
+        for h in custom_handles {
+            if let Ok(info) = h.join() {
+                out.push(info);
+            }
+        }
+        out
+    })
+}
+
+/// Execute a single turn against a headless subscription or ACP runtime over
+/// structured stdio JSON-RPC / NDJSON streams.
+pub async fn run_runtime_turn(
+    provider_id: &str,
+    config: &Config,
+    req: RuntimeTurnRequest,
+    tx: UnboundedSender<HarnessEvent>,
+    approve: Arc<ApprovalResponder>,
+    cancel: CancellationToken,
+) -> Result<RuntimeTurnResult, RuntimeError> {
+    if cancel.is_cancelled() {
+        return Err(RuntimeError::Cancelled);
+    }
+    match provider_id {
+        "codex" => codex::run_turn(config, req, tx, approve, cancel).await,
+        "claude_code" => claude::run_turn(config, req, tx, approve, cancel).await,
+        "antigravity" => {
+            let extra_args: &[&str] = if req.permission_mode == PermissionMode::Bypass {
+                &["--dangerously-skip-permissions"]
+            } else {
+                &[]
+            };
+            acp::run_turn(
+                "antigravity",
+                "agy",
+                &["acp", "--stdio"],
+                extra_args,
+                config,
+                req,
+                tx,
+                approve,
+                cancel,
+            )
+            .await
+        }
+        "opencode" => {
+            acp::run_turn(
+                "opencode",
+                "opencode",
+                &["acp"],
+                &[],
+                config,
+                req,
+                tx,
+                approve,
+                cancel,
+            )
+            .await
+        }
+        "copilot" => {
+            acp::run_turn(
+                "copilot",
+                "copilot",
+                &["--acp"],
+                &[],
+                config,
+                req,
+                tx,
+                approve,
+                cancel,
+            )
+            .await
+        }
+        "gemini_cli" => {
+            acp::run_turn(
+                "gemini_cli",
+                "gemini",
+                &["--acp"],
+                &[],
+                config,
+                req,
+                tx,
+                approve,
+                cancel,
+            )
+            .await
+        }
+        other => {
+            let Some(provider_cfg) = config.providers.get(other) else {
+                return Err(RuntimeError::NotInstalled(format!(
+                    "unknown runtime provider `{other}`"
+                )));
+            };
+            let Some(command) = provider_cfg
+                .command
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+            else {
+                return Err(RuntimeError::NotInstalled(format!(
+                    "runtime provider `{other}` has no configured command"
+                )));
+            };
+            acp::run_turn(other, command, &[], &[], config, req, tx, approve, cancel).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blirp_core::config::ProviderConfig;
+
+    #[test]
+    fn parse_codex_login_status_handles_logged_in_and_out() {
+        let ok = process::Output {
+            status: Some(0),
+            stdout: b"Logged in using ChatGPT\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(parse_codex_login_status(&ok), Some(true));
+
+        let out = process::Output {
+            status: Some(1),
+            stdout: Vec::new(),
+            stderr: b"Not logged in\n".to_vec(),
+        };
+        assert_eq!(parse_codex_login_status(&out), Some(false));
+
+        let unknown = process::Output {
+            status: Some(2),
+            stdout: b"usage: codex".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(parse_codex_login_status(&unknown), None);
+    }
+
+    #[test]
+    fn parse_claude_auth_json_parses_logged_in_and_out() {
+        let logged_in = parse_claude_auth_json(
+            br#"{"loggedIn":true,"authMethod":"claude.ai","email":"dev@example.com"}"#,
+        )
+        .unwrap();
+        assert!(logged_in.logged_in);
+        assert_eq!(logged_in.method.as_deref(), Some("claude.ai"));
+        assert_eq!(logged_in.email.as_deref(), Some("dev@example.com"));
+
+        let logged_out =
+            parse_claude_auth_json(br#"{"loggedIn":false,"authMethod":"none"}"#).unwrap();
+        assert!(!logged_out.logged_in);
+        assert_eq!(logged_out.method, None);
+    }
+
+    #[test]
+    fn cmd_quote_escapes_metacharacters_and_rejects_newlines() {
+        let mut out = String::new();
+        cmd_quote("simple-arg_1.txt", &mut out).unwrap();
+        assert_eq!(out, "simple-arg_1.txt");
+
+        out.clear();
+        cmd_quote(r#"hello "world" & echo"#, &mut out).unwrap();
+        assert_eq!(out, r#""hello ""world"" & echo""#);
+
+        out.clear();
+        assert!(cmd_quote("line1\nline2", &mut out).is_err());
+    }
+
+    #[test]
+    fn npm_shim_target_unwraps_modern_npm_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node.exe");
+        let script = dir
+            .path()
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&node, b"").unwrap();
+        std::fs::write(&script, b"// cli").unwrap();
+        let shim = dir.path().join("codex.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\nSET \"_prog=node\"\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let (found_node, found_script) = npm_shim_target(&shim).unwrap();
+        assert_eq!(found_node, node);
+        assert_eq!(found_script, script);
+    }
+
+    #[test]
+    fn detect_runtime_providers_includes_builtins_and_custom_acp() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+        let mut config = Config::default();
+        config.providers.insert(
+            "my_acp".to_string(),
+            ProviderConfig {
+                enabled: true,
+                command: Some("nonexistent-custom-acp-binary-xyz".to_string()),
+                args: vec!["--acp".to_string()],
+                default_model: Some("custom-model-1".to_string()),
+                ..ProviderConfig::default()
+            },
+        );
+        let providers = detect_runtime_providers(&paths, &config);
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        assert!(ids.contains(&"codex"));
+        assert!(ids.contains(&"claude_code"));
+        assert!(ids.contains(&"antigravity"));
+        assert!(ids.contains(&"opencode"));
+        assert!(ids.contains(&"copilot"));
+        assert!(ids.contains(&"gemini_cli"));
+        assert!(ids.contains(&"my_acp"));
+
+        let agy = providers.iter().find(|p| p.id == "antigravity").unwrap();
+        assert_eq!(agy.kind, ProviderKind::AcpRuntime);
+        assert_eq!(agy.engine_kind, EngineKind::Runtime);
+
+        let custom = providers.iter().find(|p| p.id == "my_acp").unwrap();
+        assert_eq!(custom.kind, ProviderKind::AcpRuntime);
+        assert_eq!(custom.engine_kind, EngineKind::Runtime);
+        assert!(!custom.configured);
+        assert_eq!(custom.models[0].model_id, "custom-model-1");
+    }
+
+    #[test]
+    fn classify_tool_category_and_risk_map_expected_tools() {
+        assert_eq!(classify_tool_category("Bash"), ToolCategory::Shell);
+        assert_eq!(
+            classify_tool_category("commandExecution"),
+            ToolCategory::Shell
+        );
+        assert_eq!(classify_tool_category("Edit"), ToolCategory::Edit);
+        assert_eq!(classify_tool_category("fileChange"), ToolCategory::Edit);
+        assert_eq!(classify_tool_category("Read"), ToolCategory::Read);
+        assert_eq!(classify_tool_category("Grep"), ToolCategory::Search);
+        assert_eq!(
+            classify_tool_category("mcp__github__list_prs"),
+            ToolCategory::Mcp
+        );
+        assert_eq!(classify_tool_category("TodoWrite"), ToolCategory::Plan);
+
+        assert_eq!(
+            classify_risk("Bash", Some("rm -rf /tmp/x")),
+            RiskLevel::High
+        );
+        assert_eq!(classify_risk("Read", Some("src/main.rs")), RiskLevel::Low);
+        assert_eq!(classify_risk("Edit", Some(".git/config")), RiskLevel::High);
+        assert_eq!(classify_risk("Edit", Some("src/lib.rs")), RiskLevel::Medium);
+    }
+
+    #[test]
+    fn runtime_fallback_dirs_handles_agy_and_empty_env() {
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let appdata = tmp.path().join("appdata");
+            let localappdata = tmp.path().join("localappdata");
+
+            let dirs = runtime_fallback_dirs(
+                Some(&home),
+                Some(appdata.as_os_str()),
+                Some(localappdata.as_os_str()),
+            );
+            assert!(dirs.contains(&localappdata.join("agy").join("bin")));
+            assert!(dirs.contains(&home.join(".agy").join("bin")));
+
+            // Non-empty LOCALAPPDATA still populates dirs when home is None.
+            let dirs_no_home = runtime_fallback_dirs(None, None, Some(localappdata.as_os_str()));
+            assert!(dirs_no_home.contains(&localappdata.join("agy").join("bin")));
+
+            // Empty APPDATA / LOCALAPPDATA never produce relative fallback paths.
+            let empty_env_dirs =
+                runtime_fallback_dirs(None, Some(OsStr::new("")), Some(OsStr::new("")));
+            assert!(empty_env_dirs.is_empty());
+            let home_only_dirs =
+                runtime_fallback_dirs(Some(&home), Some(OsStr::new("")), Some(OsStr::new("")));
+            assert!(home_only_dirs.iter().all(|d| d.is_absolute()));
+            assert!(home_only_dirs.contains(&home.join(".agy").join("bin")));
+
+            // Place an extensionless `agy` in an earlier dir (`appdata/npm`) and
+            // `agy.exe` in `localappdata/agy/bin`; `which_in` must skip the
+            // extensionless file and resolve `agy.exe`.
+            let npm_dir = appdata.join("npm");
+            let agy_bin_dir = localappdata.join("agy").join("bin");
+            std::fs::create_dir_all(&npm_dir).unwrap();
+            std::fs::create_dir_all(&agy_bin_dir).unwrap();
+            std::fs::write(npm_dir.join("agy"), b"#!/bin/sh\n").unwrap();
+            let agy_exe = agy_bin_dir.join("agy.exe");
+            std::fs::write(&agy_exe, b"MZ").unwrap();
+
+            assert_eq!(process::which_in("agy", dirs), Some(agy_exe));
+        }
+        #[cfg(not(windows))]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+
+            let dirs_no_home = runtime_fallback_dirs(None, None, None);
+            assert!(dirs_no_home.contains(&PathBuf::from("/opt/homebrew/bin")));
+            assert!(dirs_no_home.contains(&PathBuf::from("/usr/local/bin")));
+
+            let dirs_with_home = runtime_fallback_dirs(Some(&home), None, None);
+            assert!(dirs_with_home.contains(&home.join(".agy").join("bin")));
+            assert!(dirs_with_home.contains(&PathBuf::from("/opt/homebrew/bin")));
+            assert!(dirs_with_home.contains(&PathBuf::from("/usr/local/bin")));
+        }
+    }
+}

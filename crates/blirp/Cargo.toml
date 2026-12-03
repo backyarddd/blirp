@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 axum-server.workspace = true
+blirp-agent.workspace = true
 blirp-core.workspace = true
 blirp-sync.workspace = true
 bytes.workspace = true

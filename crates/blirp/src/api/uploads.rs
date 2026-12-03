@@ -1,22 +1,176 @@
 //! `POST /api/sessions/:id/uploads`: a file pasted or dropped into a
 //! terminal, saved on the machine that runs the session (§6).
 
-use super::{ApiError, ApiPath, ApiQuery, ApiResult, Control, blocking};
+use super::{ApiError, ApiPath, ApiQuery, ApiResult, Control, Principal, blocking};
 use crate::state::SharedState;
 use crate::uploads::MAX_BYTES;
 use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use blirp_core::model::UploadedFile;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 
 pub fn routes() -> Router<SharedState> {
-    Router::new().route("/api/sessions/{id}/uploads", post(upload))
+    Router::new()
+        .route("/api/sessions/{id}/uploads", post(upload))
+        .route("/api/sessions/{id}/media", get(media))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaQuery {
+    path: String,
+}
+
+const MAX_MEDIA_BYTES: u64 = 50 << 20; // 50 MiB for video/image previews
+
+fn media_content_type(path: &Path) -> Option<(&'static str, bool)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("image/png", false)),
+        "jpg" | "jpeg" => Some(("image/jpeg", false)),
+        "gif" => Some(("image/gif", false)),
+        "webp" => Some(("image/webp", false)),
+        "avif" => Some(("image/avif", false)),
+        "bmp" => Some(("image/bmp", false)),
+        "ico" => Some(("image/x-icon", false)),
+        "svg" => Some(("image/svg+xml", true)),
+        "mp4" | "m4v" => Some(("video/mp4", false)),
+        "webm" => Some(("video/webm", false)),
+        "mov" => Some(("video/quicktime", false)),
+        "ogv" => Some(("video/ogg", false)),
+        "mp3" => Some(("audio/mpeg", false)),
+        "wav" => Some(("audio/wav", false)),
+        "ogg" | "oga" => Some(("audio/ogg", false)),
+        "m4a" => Some(("audio/mp4", false)),
+        "pdf" => Some(("application/pdf", false)),
+        _ => None,
+    }
+}
+
+/// `GET /api/sessions/:id/media?path=...`: serve an image, video, audio, or PDF
+/// belonging to the session's upload directory or working directory.
+async fn media(
+    State(s): State<SharedState>,
+    principal: Principal,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<MediaQuery>,
+) -> ApiResult<Response> {
+    let raw = q.path.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(ApiError::bad_request("media path is required"));
+    }
+    if let Some(m) = super::sessions::remote_machine(&s, &id).await? {
+        let mut url = reqwest::Url::parse("http://blirp.remote/")
+            .map_err(|e| ApiError::internal("building media path", e))?;
+        url.path_segments_mut()
+            .map_err(|()| ApiError::internal("building media path", "cannot be a base"))?
+            .extend(["api", "sessions", id.as_str(), "media"]);
+        url.query_pairs_mut().append_pair("path", raw);
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        return crate::sync::forward(&s, &m, &principal, Method::GET, &path, None).await;
+    }
+
+    let store = s.store.clone();
+    let paths = s.paths.clone();
+    let sid = id.clone();
+    let raw_owned = raw.to_string();
+    let (bytes, content_type, is_svg) = blocking(move || {
+        let sess = store
+            .get_session(&sid)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+
+        let raw_path = Path::new(&raw_owned);
+        if raw_path.is_absolute() && !blirp_core::paths::is_local_absolute(raw_path) {
+            return Err(ApiError::bad_request("non-local path rejected"));
+        }
+
+        let cwd_root = dunce::canonicalize(Path::new(&sess.cwd)).ok();
+        let upload_root = paths
+            .session_uploads_dir(&sid)
+            .ok()
+            .and_then(|d| dunce::canonicalize(d).ok());
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if raw_path.is_absolute() {
+            candidates.push(raw_path.to_path_buf());
+        } else {
+            if let Some(ref up) = upload_root {
+                candidates.push(up.join(raw_path));
+            }
+            if let Some(ref cwd) = cwd_root {
+                candidates.push(cwd.join(raw_path));
+            }
+        }
+
+        let resolved = candidates
+            .into_iter()
+            .find_map(|cand| dunce::canonicalize(cand).ok())
+            .ok_or_else(|| ApiError::not_found("media file"))?;
+
+        let allowed = [&upload_root, &cwd_root].into_iter().any(|root| {
+            root.as_ref().is_some_and(|r| {
+                blirp_core::paths::path_key(&resolved).starts_with(blirp_core::paths::path_key(r))
+            })
+        });
+        if !allowed {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_outside_session",
+                "media file is outside the session folder and upload directory",
+            ));
+        }
+
+        let (ctype, is_svg) = media_content_type(&resolved).ok_or_else(|| {
+            ApiError::bad_request("unsupported media type (only image, video, audio, or PDF)")
+        })?;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| ApiError::bad_request(format!("cannot stat media file: {e}")))?;
+        if !meta.is_file() {
+            return Err(ApiError::not_found("media file"));
+        }
+        if meta.len() > MAX_MEDIA_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                "media file exceeds 50 MB preview limit",
+            ));
+        }
+        let bytes =
+            std::fs::read(&resolved).map_err(|e| ApiError::internal("reading media file", e))?;
+        Ok((bytes, ctype, is_svg))
+    })
+    .await?;
+
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    if is_svg {
+        hdrs.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -141,13 +295,16 @@ async fn upload(
             "the session is not running",
         )
     };
-    if s.terminals.get(&id).is_none() {
+    let is_live = |s: &SharedState, id: &str| {
+        s.terminals.get(id).is_some() || s.harness.get_live(id).is_some()
+    };
+    if !is_live(&s, &id) {
         discard(&headers, body).await;
         return Err(not_running());
     }
     let bytes = read_body(&headers, body).await?;
     // Reading a large body takes a while; the session may have ended since.
-    if s.terminals.get(&id).is_none() {
+    if !is_live(&s, &id) {
         return Err(not_running());
     }
     let paths = s.paths.clone();

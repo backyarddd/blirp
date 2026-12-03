@@ -10,7 +10,9 @@ use crate::memory::render::render_injection;
 use crate::pty::{ExitInfo, Reservation, SpawnRequest, Terminal};
 use crate::state::SharedState;
 use axum::http::StatusCode;
-use blirp_core::model::{LaunchSession, ServerEvent, Session, SessionOrigin, SessionStatus};
+use blirp_core::model::{
+    EngineKind, LaunchSession, PermissionMode, ServerEvent, Session, SessionOrigin, SessionStatus,
+};
 use blirp_core::store::NonProjectDirs;
 use blirp_core::{git, now_ms};
 use regex::Regex;
@@ -188,6 +190,229 @@ pub fn worktree_name() -> ApiResult<String> {
     ))
 }
 
+const WORKTREE_COPY_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(serde::Deserialize, Default)]
+struct WorktreeToml {
+    #[serde(default)]
+    copy_files: Vec<String>,
+    #[serde(default)]
+    worktree: Option<WorktreeTomlSection>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct WorktreeTomlSection {
+    #[serde(default)]
+    copy_files: Vec<String>,
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(part)
+                if part.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    })
+}
+
+/// Copy untracked bootstrap files listed in `<repo_root>/.worktreeinclude` or
+/// `<repo_root>/.blirp/worktree.toml` into a newly created worktree.
+/// Enforces repo-root confinement, skips files over 5 MiB, never overwrites
+/// existing files, and logs warnings rather than failing worktree creation.
+fn bootstrap_worktree_files(repo_root: &Path, worktree: &Path) {
+    let canon_repo = match dunce::canonicalize(repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(repo = %repo_root.display(), error = %e, "cannot canonicalize repo root for worktree bootstrap");
+            return;
+        }
+    };
+    let canon_wt = match dunce::canonicalize(worktree) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(worktree = %worktree.display(), error = %e, "cannot canonicalize worktree root for bootstrap");
+            return;
+        }
+    };
+
+    let mut candidates: Vec<String> = Vec::new();
+
+    let include_path = canon_repo.join(".worktreeinclude");
+    if include_path.is_file() {
+        match std::fs::read_to_string(&include_path) {
+            Ok(raw) => {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        candidates.push(trimmed.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %include_path.display(), error = %e, "reading .worktreeinclude failed");
+            }
+        }
+    }
+
+    let toml_path = canon_repo.join(".blirp").join("worktree.toml");
+    if toml_path.is_file() {
+        match std::fs::read_to_string(&toml_path) {
+            Ok(raw) => match toml::from_str::<WorktreeToml>(&raw) {
+                Ok(parsed) => {
+                    candidates.extend(parsed.copy_files);
+                    if let Some(sec) = parsed.worktree {
+                        candidates.extend(sec.copy_files);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(path = %toml_path.display(), error = %e, "parsing .blirp/worktree.toml failed");
+                }
+            },
+            Err(e) => {
+                tracing::warn!(path = %toml_path.display(), error = %e, "reading .blirp/worktree.toml failed");
+            }
+        }
+    }
+
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || Path::new(trimmed).is_absolute()
+        {
+            tracing::warn!(entry = %trimmed, "skipping unsafe worktree bootstrap path");
+            continue;
+        }
+        let mut rel = PathBuf::new();
+        let mut invalid = false;
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::Normal(part) => rel.push(part),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    invalid = true;
+                    break;
+                }
+            }
+        }
+        if invalid || rel.as_os_str().is_empty() {
+            tracing::warn!(entry = %trimmed, "skipping unsafe worktree bootstrap path");
+            continue;
+        }
+        if has_git_component(&rel) {
+            tracing::warn!(entry = %trimmed, "skipping .git worktree bootstrap path");
+            continue;
+        }
+
+        let src = canon_repo.join(&rel);
+        let src_sym = match std::fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(path = %src.display(), error = %e, "cannot access worktree bootstrap file");
+                continue;
+            }
+        };
+        if src_sym.file_type().is_symlink() {
+            tracing::warn!(entry = %trimmed, "skipping symlink worktree bootstrap path");
+            continue;
+        }
+        let canon_src = match dunce::canonicalize(&src) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(path = %src.display(), error = %e, "cannot access worktree bootstrap file");
+                continue;
+            }
+        };
+        let Ok(canon_rel) = canon_src.strip_prefix(&canon_repo) else {
+            tracing::warn!(entry = %trimmed, "skipping worktree bootstrap symlink escaping repo root");
+            continue;
+        };
+        if has_git_component(canon_rel) {
+            tracing::warn!(entry = %trimmed, "skipping .git worktree bootstrap path");
+            continue;
+        }
+        let meta = match std::fs::metadata(&canon_src) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(path = %canon_src.display(), error = %e, "reading metadata for worktree bootstrap file failed");
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > WORKTREE_COPY_MAX_BYTES {
+            tracing::warn!(
+                entry = %trimmed,
+                bytes = meta.len(),
+                "skipping worktree bootstrap file larger than 5 MiB"
+            );
+            continue;
+        }
+
+        let dst = canon_wt.join(&rel);
+        let mut cur = canon_wt.clone();
+        let mut dst_symlink_ancestor = false;
+        for comp in rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    dst_symlink_ancestor = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    tracing::warn!(path = %cur.display(), error = %e, "cannot inspect worktree bootstrap destination");
+                    dst_symlink_ancestor = true;
+                    break;
+                }
+            }
+        }
+        if dst_symlink_ancestor {
+            tracing::warn!(entry = %trimmed, "skipping worktree bootstrap destination with symlink ancestor");
+            continue;
+        }
+        if dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!(dir = %parent.display(), error = %e, "creating parent dir for worktree bootstrap file failed");
+                continue;
+            }
+            match dunce::canonicalize(parent) {
+                Ok(canon_parent) if canon_parent.starts_with(&canon_wt) => {}
+                Ok(_) => {
+                    tracing::warn!(entry = %trimmed, "skipping worktree bootstrap destination escaping worktree root");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(dir = %parent.display(), error = %e, "canonicalizing parent dir for worktree bootstrap file failed");
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = std::fs::copy(&canon_src, &dst) {
+            tracing::warn!(src = %canon_src.display(), dst = %dst.display(), error = %e, "copying worktree bootstrap file failed");
+        }
+    }
+}
+
+fn allocate_free_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
 struct Prepared {
     project_id: String,
     cwd: PathBuf,
@@ -320,6 +545,7 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
             format!("git worktree add failed: {e}"),
         )
     })?;
+    bootstrap_worktree_files(&repo.toplevel, &wt);
     // Keep the same subfolder inside the new worktree.
     let sub = cwd.strip_prefix(&repo.toplevel).unwrap_or(Path::new(""));
     // `join("")` would add a trailing separator.
@@ -405,6 +631,25 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
     if req.prompt.as_ref().is_some_and(|p| p.len() > MAX_PROMPT) {
         return Err(ApiError::bad_request("prompt exceeds 64 KiB"));
     }
+    let cfg = state.config();
+    let engine_kind = if let Some(k) = req.engine_kind {
+        k
+    } else if req.provider_id.is_some() || req.model_id.is_some() {
+        let pid = req
+            .provider_id
+            .as_deref()
+            .unwrap_or(&cfg.harness.default_provider);
+        if blirp_agent::catalog::is_native_provider(pid, &cfg) {
+            EngineKind::Native
+        } else {
+            EngineKind::Runtime
+        }
+    } else {
+        EngineKind::Pty
+    };
+    if engine_kind != EngineKind::Pty {
+        return launch_harness(state, req, source, engine_kind, &cfg).await;
+    }
     let agent = resolve_agent(state, &req.agent).await?;
     if agent.path.is_none() {
         return Err(agent_error(AgentError::NotInstalled(agent.display_name)));
@@ -475,6 +720,15 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
         project_updated_at: 0,
         compacted_at: None,
         context_near_full_at: None,
+        engine_kind: blirp_core::model::EngineKind::Pty,
+        provider_id: None,
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
     };
     let store = state.store.clone();
     let row = session.clone();
@@ -535,6 +789,177 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
     .await
 }
 
+/// Launch a native or headless-runtime harness session (non-PTY).
+async fn launch_harness(
+    state: &SharedState,
+    req: LaunchSession,
+    source: Option<Session>,
+    engine_kind: EngineKind,
+    cfg: &blirp_core::config::Config,
+) -> ApiResult<Session> {
+    let provider_id = req
+        .provider_id
+        .clone()
+        .unwrap_or_else(|| cfg.harness.default_provider.clone());
+    let model_id = req
+        .model_id
+        .clone()
+        .unwrap_or_else(|| cfg.harness.default_model.clone());
+    let effort = req.effort.unwrap_or(cfg.harness.default_effort);
+    let permission_mode = req
+        .permission_mode
+        .unwrap_or(if req.bypass_permissions == Some(true) {
+            PermissionMode::Bypass
+        } else {
+            cfg.harness.default_permission_mode
+        });
+    let agent = if req.agent.is_empty() {
+        provider_id.clone()
+    } else {
+        req.agent.clone()
+    };
+    let context_limit =
+        blirp_agent::catalog::lookup_model(&provider_id, &model_id).map_or(0, |m| m.context_limit);
+
+    let stale = match &source {
+        Some(s) => {
+            crate::memory::handoff::refresh_summary(state, s, crate::memory::handoff::REFRESH_WAIT)
+                .await
+        }
+        None => None,
+    };
+    refuse_when_shutting_down(state)?;
+    let st = state.clone();
+    let req2 = req.clone();
+    let prepared = crate::api::blocking(move || prepare(&st, &req2)).await?;
+    crate::files::fast_forward(state, &prepared.cwd).await;
+
+    let now = now_ms();
+    let session = Session {
+        id: blirp_core::new_id(),
+        project_id: prepared.project_id,
+        machine_id: state.machine.id.clone(),
+        agent,
+        agent_session_id: None,
+        origin: SessionOrigin::Blirp,
+        cwd: prepared.cwd.display().to_string(),
+        title: None,
+        status: SessionStatus::Idle,
+        branch: prepared.branch,
+        worktree: prepared.worktree,
+        transcript_path: None,
+        started_at: now,
+        ended_at: None,
+        last_activity_at: now,
+        exit_code: None,
+        summary: None,
+        distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0.0,
+        parent_session_id: source.as_ref().map(|s| s.id.clone()),
+        stopped_by_user: false,
+        title_updated_at: 0,
+        project_updated_at: 0,
+        compacted_at: None,
+        context_near_full_at: None,
+        engine_kind,
+        provider_id: Some(provider_id),
+        model_id: Some(model_id),
+        effort: Some(effort),
+        permission_mode: Some(permission_mode),
+        context_used: 0,
+        context_limit,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+    };
+
+    let store = state.store.clone();
+    let row = session.clone();
+    let src = source.clone();
+    let repo_root = prepared.repo_root;
+    let handoff_markdown = crate::api::blocking(move || {
+        if let Err(e) = store.insert_session(&row) {
+            if let (Some(wt), Some(root)) = (&row.worktree, &repo_root)
+                && let Err(ge) = git::worktree_remove(root, Path::new(wt), true)
+            {
+                tracing::warn!(worktree = %wt, error = %ge, "removing the worktree of a failed launch failed");
+            }
+            return Err(e.into());
+        }
+        Ok(match src {
+            Some(s) => {
+                let s = store.get_session(&s.id)?.unwrap_or(s);
+                Some(crate::memory::render::render_handoff(
+                    &store,
+                    &s,
+                    stale.as_deref(),
+                )?)
+            }
+            None => None,
+        })
+    })
+    .await?;
+
+    state.emit(ServerEvent::SessionCreated {
+        session: session.clone(),
+    });
+
+    let inject_memory = req
+        .inject_memory
+        .unwrap_or_else(|| cfg.memory.inject_enabled(&session.agent));
+
+    // Persist the injected memory snapshot into the session launch dir so
+    // `GET /api/sessions/:id/inject` (MemoryPanel "Injected at start") reflects
+    // the exact project memory given to this harness session.
+    {
+        let st = state.clone();
+        let sid = session.id.clone();
+        let pid = session.project_id.clone();
+        let cfg_clone = cfg.clone();
+        let _ = crate::api::blocking(move || {
+            if let Ok(dir) = st.paths.launch_dir(&sid)
+                && std::fs::create_dir_all(&dir).is_ok()
+            {
+                if inject_memory {
+                    if let Ok(text) = render_injection(
+                        &st.store,
+                        &pid,
+                        Some(&sid),
+                        cfg_clone.memory.inject_max_chars as usize,
+                    ) && !text.trim().is_empty()
+                    {
+                        let _ = std::fs::write(dir.join(crate::memory::launch::MEMORY_FILE), text);
+                    }
+                } else {
+                    let _ = std::fs::write(dir.join(NO_MEMORY_MARKER), b"");
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+
+    let start_req = blirp_agent::StartHarnessSession {
+        session: session.clone(),
+        cwd: prepared.cwd,
+        initial_prompt: req.prompt,
+        inject_memory,
+        handoff_markdown,
+    };
+    match state.harness.start_session(start_req) {
+        Ok(res) => Ok(res.session),
+        Err(e) => {
+            mark_failed(state, &session.id).await?;
+            Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "harness_start_failed",
+                e.to_string(),
+            ))
+        }
+    }
+}
+
 /// [`Agent::resolve`] scans PATH, so it runs on the blocking pool.
 async fn resolve_agent(state: &SharedState, id: &str) -> ApiResult<Agent> {
     let (id, config) = (id.to_string(), state.config());
@@ -557,6 +982,28 @@ pub async fn resume(state: &SharedState, id: &str) -> ApiResult<Session> {
             "machine_unreachable",
             "this session runs on another machine that is not reachable",
         ));
+    }
+    if session.engine_kind != EngineKind::Pty {
+        let cwd = session.cwd.clone();
+        if !crate::api::blocking(move || Ok(Path::new(&cwd).is_dir())).await? {
+            return Err(ApiError::bad_request(format!(
+                "session folder {} no longer exists",
+                session.cwd
+            )));
+        }
+        let st = state.clone();
+        let sid = id.to_string();
+        return crate::api::blocking(move || {
+            st.harness.ensure_live_session(&sid).map_err(|e| match e {
+                blirp_agent::AgentError::SessionNotFound(_) => ApiError::not_found("session"),
+                blirp_agent::AgentError::Invalid(m) => ApiError::bad_request(m),
+                other => ApiError::internal("resuming harness session", other),
+            })?;
+            st.store
+                .get_session(&sid)?
+                .ok_or_else(|| ApiError::not_found("session"))
+        })
+        .await;
     }
     // Reserved before anything else, so concurrent resumes of the same
     // session cannot both spawn an agent; released again on any error.
@@ -781,6 +1228,11 @@ async fn start(
             integ.memory_file.display().to_string(),
         ),
     ];
+    if session.worktree.is_some()
+        && let Some(port) = allocate_free_port()
+    {
+        env.push(("BLIRP_PORT".to_string(), port.to_string()));
+    }
     let (term_env, term_remove) =
         terminal_env(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
     env.extend(term_env);
@@ -884,7 +1336,10 @@ pub fn remove_worktree(state: &SharedState, id: &str, force: bool) -> ApiResult<
         .worktree
         .clone()
         .ok_or_else(|| ApiError::conflict("no_worktree", "the session has no worktree"))?;
-    if session.status.is_live() || state.terminals.get(id).is_some() {
+    if session.status.is_live()
+        || state.terminals.get(id).is_some()
+        || state.harness.get_live(id).is_some()
+    {
         return Err(ApiError::conflict(
             "session_live",
             "the session is running; stop it first",
@@ -1016,6 +1471,25 @@ fn record_exit(state: &SharedState, session_id: &str, info: ExitInfo) {
 
 /// POST /api/sessions/:id/stop
 pub fn stop(state: &SharedState, id: &str) -> ApiResult<()> {
+    if state.harness.get_live(id).is_some() {
+        state
+            .harness
+            .stop_session(id)
+            .map_err(|e| ApiError::internal("stopping harness session", e))?;
+        state.distiller.enqueue_ended(id);
+        return Ok(());
+    }
+    if let Ok(Some(sess)) = state.store.get_session(id)
+        && sess.engine_kind != EngineKind::Pty
+        && sess.status.is_live()
+    {
+        state
+            .harness
+            .stop_session(id)
+            .map_err(|e| ApiError::internal("stopping harness session", e))?;
+        state.distiller.enqueue_ended(id);
+        return Ok(());
+    }
     let term = state
         .terminals
         .get(id)
@@ -1162,5 +1636,100 @@ mod tests {
         // VS Code's askpass needs the variables that are removed.
         let (_, remove) = super::terminal_env(|k| k == "VSCODE_GIT_ASKPASS_NODE");
         assert!(remove.iter().any(|k| k == "GIT_ASKPASS"));
+    }
+
+    #[test]
+    fn bootstrap_worktree_copies_allowed_and_rejects_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(repo.join(".blirp")).unwrap();
+        std::fs::create_dir_all(repo.join("config")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+
+        std::fs::write(dir.path().join("escape"), "secret-outside").unwrap();
+        std::fs::write(repo.join(".env"), "API_KEY=dev\n").unwrap();
+        std::fs::write(repo.join("config/local.json"), "{\"ok\":true}\n").unwrap();
+        std::fs::write(repo.join("existing.txt"), "from-repo").unwrap();
+        std::fs::write(wt.join("existing.txt"), "already-in-wt").unwrap();
+        std::fs::write(
+            repo.join(".worktreeinclude"),
+            "# comment\n.env\n../escape\nexisting.txt\n/etc/passwd\n.git/config\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".blirp/worktree.toml"),
+            "[worktree]\ncopy_files = [\"config/local.json\"]\n",
+        )
+        .unwrap();
+
+        super::bootstrap_worktree_files(&repo, &wt);
+
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".env")).unwrap(),
+            "API_KEY=dev\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("config/local.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        // Never overwrite existing files in worktree.
+        assert_eq!(
+            std::fs::read_to_string(wt.join("existing.txt")).unwrap(),
+            "already-in-wt"
+        );
+        // Escape path must not be copied.
+        assert!(!wt.join("../escape_copied").exists());
+        assert!(!wt.join("escape").exists());
+    }
+
+    #[test]
+    fn bootstrap_worktree_rejects_case_insensitive_git_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(repo.join(".GIT")).unwrap();
+        std::fs::create_dir_all(repo.join("sub").join(".Git")).unwrap();
+        std::fs::create_dir_all(repo.join("safe")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(repo.join(".GIT").join("config"), "evil-git-config").unwrap();
+        std::fs::write(repo.join("sub").join(".Git").join("hooks"), "evil-hook").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(repo.join("safe").join("payload.txt"), "payload").unwrap();
+
+        // Create a source symlink escaping repo and a destination symlink dir escaping worktree.
+        #[cfg(unix)]
+        let symlinks_created = {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("leak.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, wt.join("safe")).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let symlinks_created = {
+            let f = std::os::windows::fs::symlink_file(
+                outside.join("secret.txt"),
+                repo.join("leak.txt"),
+            );
+            let d = std::os::windows::fs::symlink_dir(&outside, wt.join("safe"));
+            f.is_ok() && d.is_ok()
+        };
+
+        std::fs::write(
+            repo.join(".worktreeinclude"),
+            ".GIT/config\nsub/.Git/hooks\nleak.txt\nsafe/payload.txt\n",
+        )
+        .unwrap();
+
+        super::bootstrap_worktree_files(&repo, &wt);
+
+        assert!(!wt.join(".GIT").join("config").exists());
+        assert!(!wt.join("sub").join(".Git").join("hooks").exists());
+        if symlinks_created {
+            assert!(!wt.join("leak.txt").exists());
+            assert!(!outside.join("payload.txt").exists());
+        }
     }
 }

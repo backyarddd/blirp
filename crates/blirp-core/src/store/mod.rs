@@ -8,6 +8,7 @@
 mod engine;
 mod file_hub;
 mod files;
+mod harness;
 mod ingest;
 mod memory;
 mod migrations;
@@ -22,6 +23,7 @@ pub use engine::{
 };
 pub use file_hub::{CommitInput, CommitOutcome, CommitRefused, IndexSlice, MAX_CONFLICT_COPIES};
 pub use files::{Base, CopyMode, FileCopy, REJECTED_DELETE};
+pub use harness::{StoredCheckpoint, StoredTurn};
 pub use ingest::{HeadlessCleanup, IngestTx};
 pub use memory::RecordFilter;
 pub use migrations::MigrationError;
@@ -704,13 +706,15 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                status, branch, worktree, transcript_path, started_at, ended_at, last_activity_at, exit_code,
                summary_json, distilled_through_seq, tokens_in, tokens_out, cost_usd, parent_session_id,
                stopped_by_user, title_updated_at, project_updated_at, compacted_at,
-               context_near_full_at)
+               context_near_full_at, engine_kind, provider_id, model_id, effort, permission_mode,
+               context_used, context_limit, cache_read_tokens, cache_write_tokens)
              -- A Windows shutdown exit (0x40010004) is an interruption, not
              -- a failure (V20): rows written as failed before that rule, still
              -- in the hub log or sent by an older peer, are stored detached.
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,
                CASE WHEN ?9 = 'failed' AND ?16 = 1073807364 THEN 'detached' ELSE ?9 END,
-               ?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)
+               ?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,
+               ?28,?29,?30,?31,?32,?33,?34,?35,?36)
              ON CONFLICT(id) DO UPDATE SET
                -- Title and project: each keeps its newest edit by its own
                -- time (ties by value), whatever the rest of the row is (§10).
@@ -731,13 +735,20 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                summary_json=excluded.summary_json, distilled_through_seq=excluded.distilled_through_seq,
                tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, cost_usd=excluded.cost_usd,
                parent_session_id=excluded.parent_session_id, stopped_by_user=excluded.stopped_by_user,
-               compacted_at=excluded.compacted_at, context_near_full_at=excluded.context_near_full_at",
+               compacted_at=excluded.compacted_at, context_near_full_at=excluded.context_near_full_at,
+               engine_kind=excluded.engine_kind, provider_id=excluded.provider_id,
+               model_id=excluded.model_id, effort=excluded.effort,
+               permission_mode=excluded.permission_mode, context_used=excluded.context_used,
+               context_limit=excluded.context_limit, cache_read_tokens=excluded.cache_read_tokens,
+               cache_write_tokens=excluded.cache_write_tokens",
             params![
                 s.id, s.project_id, s.machine_id, s.agent, s.agent_session_id, s.origin, s.cwd, s.title,
                 s.status, s.branch, s.worktree, s.transcript_path, s.started_at, s.ended_at,
                 s.last_activity_at, s.exit_code, json_text(&s.summary), s.distilled_through_seq,
                 s.tokens_in, s.tokens_out, s.cost_usd, s.parent_session_id, s.stopped_by_user,
-                s.title_updated_at, s.project_updated_at, s.compacted_at, s.context_near_full_at
+                s.title_updated_at, s.project_updated_at, s.compacted_at, s.context_near_full_at,
+                s.engine_kind, s.provider_id, s.model_id, s.effort, s.permission_mode,
+                s.context_used, s.context_limit, s.cache_read_tokens, s.cache_write_tokens
             ],
         )?,
         Change::DeleteSession { id } => {
@@ -752,6 +763,13 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                 ),
                 params![id, crate::now_ms()],
             )?;
+            // Local-only harness state for doomed sessions.
+            for table in ["harness_turns", "harness_checkpoints", "harness_board"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id IN ({DOOMED})"),
+                    params![id],
+                )?;
+            }
             // The FTS triggers drop the events' full-text rows.
             tx.execute(
                 &format!("DELETE FROM events WHERE session_id IN ({DOOMED})"),
@@ -1119,41 +1137,25 @@ pub(crate) mod tests {
     fn undistilled_sessions_migrate_to_not_distilled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("blirp.db");
-        let store = Store::open(&path).unwrap();
-        store
-            .set_setting(engine::MACHINE_ID_KEY, &serde_json::json!("m"))
-            .unwrap();
-        store
-            .insert_session(&crate::model::Session {
-                machine_id: "other".into(),
-                distilled_through_seq: 0,
-                ..super::sessions::tests::session("foreign", "p", 1)
-            })
-            .unwrap();
-        for (id, summary) in [
-            ("none", None),
-            (
-                "failed",
-                Some(serde_json::json!({"error": {"message": "x", "at": 1, "through_seq": 0}})),
-            ),
-            (
-                "done",
-                Some(serde_json::json!({"summary": "s", "distilled_at": 5, "through_seq": 0})),
-            ),
-        ] {
-            store
-                .insert_session(&crate::model::Session {
-                    summary,
-                    distilled_through_seq: 0,
-                    ..super::sessions::tests::session(id, "p", 1)
-                })
-                .unwrap();
+        let c = Connection::open(&path).unwrap();
+        for sql in &migrations::MIGRATIONS[..18] {
+            c.execute_batch(sql).unwrap();
         }
-        drop(store);
-        Connection::open(&path)
-            .unwrap()
-            .pragma_update(None, "user_version", 18)
-            .unwrap();
+        c.pragma_update(None, "user_version", 18).unwrap();
+        c.execute(
+            "INSERT INTO settings(key, value_json) VALUES (?1, ?2)",
+            params![engine::MACHINE_ID_KEY, "\"m\""],
+        )
+        .unwrap();
+        c.execute_batch(
+            "INSERT INTO sessions(id, project_id, machine_id, agent, origin, cwd, status, started_at, last_activity_at, distilled_through_seq, summary_json) VALUES
+               ('foreign', 'p', 'other', 'shell', 'blirp', '/w', 'working', 1, 1, 0, NULL),
+               ('none', 'p', 'm', 'shell', 'blirp', '/w', 'working', 1, 1, 0, NULL),
+               ('failed', 'p', 'm', 'shell', 'blirp', '/w', 'working', 1, 1, 0, '{\"error\":{\"message\":\"x\",\"at\":1,\"through_seq\":0}}'),
+               ('done', 'p', 'm', 'shell', 'blirp', '/w', 'working', 1, 1, 0, '{\"summary\":\"s\",\"distilled_at\":5,\"through_seq\":0}');",
+        )
+        .unwrap();
+        drop(c);
         let store = Store::open(&path).unwrap();
         let through = |id: &str| {
             store

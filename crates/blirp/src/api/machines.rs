@@ -23,6 +23,7 @@ pub fn routes() -> Router<SharedState> {
     Router::new()
         .route("/api/machines/{id}/health", get(health))
         .route("/api/machines/{id}/agents", get(agents))
+        .route("/api/machines/{id}/providers", get(providers))
         .route("/api/machines/{id}/dirs", get(dirs))
         .route("/api/machines/{id}/clone", post(clone_repo))
         .route("/api/machines/{id}/clone/{job}", get(clone_job))
@@ -52,6 +53,17 @@ async fn agents(
             .map(IntoResponse::into_response);
     }
     crate::sync::forward(&s, &id, &principal, Method::GET, "/api/agents", None).await
+}
+
+async fn providers(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if id == s.machine.id {
+        return Ok(Json(s.harness.providers_overview().await).into_response());
+    }
+    crate::sync::forward(&s, &id, &principal, Method::GET, "/api/providers", None).await
 }
 
 #[derive(Deserialize)]

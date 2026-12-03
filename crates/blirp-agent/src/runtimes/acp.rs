@@ -1,0 +1,1319 @@
+//! Universal Agent Client Protocol (ACP) JSON-RPC 2.0 stdio runtime adapter.
+//!
+//! Drives any ACP-compliant coding agent (`opencode acp`, `copilot --acp`,
+//! `gemini --acp`, or user-configured custom ACP binaries) over piped stdio
+//! with zero PTY allocation.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use blirp_core::config::Config;
+use blirp_core::model::{
+    ApprovalDecision, BoardItem, BoardStatus, HarnessEvent, OutputStream, PendingApproval,
+    ToolCategory,
+};
+use serde_json::{Value as JsonValue, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
+    classify_risk, classify_tool_category, spawn_runtime_stdio, spawn_stderr_drain,
+    truncate_summary, write_json_line,
+};
+
+/// Mutable per-turn parser state for ACP `session/update` notifications.
+#[derive(Debug, Default)]
+pub struct AcpStreamState {
+    pub final_text: String,
+    pub started_tools: HashSet<String>,
+    pub tool_starts: HashMap<String, Instant>,
+    pub finished_tools: HashSet<String>,
+}
+
+/// One selectable option advertised in an ACP `session/request_permission` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Build the ACP `initialize` JSON-RPC request frame.
+pub fn build_acp_initialize_request(id: u64) -> JsonValue {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {
+                    "readTextFile": false,
+                    "writeTextFile": false,
+                },
+                "terminal": false,
+            },
+            "clientInfo": {
+                "name": "blirp",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    })
+}
+
+/// Build an ACP `session/new` or `session/load` JSON-RPC request frame.
+pub fn build_acp_session_request(
+    id: u64,
+    cwd: &str,
+    external_session_id: Option<&str>,
+) -> JsonValue {
+    if let Some(sid) = external_session_id.filter(|s| !s.trim().is_empty()) {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [],
+            }
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd,
+                "mcpServers": [],
+            }
+        })
+    }
+}
+
+/// Build an ACP `session/prompt` JSON-RPC request frame.
+pub fn build_acp_prompt_request(
+    id: u64,
+    session_id: &str,
+    prompt: &str,
+    system_prompt: Option<&str>,
+) -> JsonValue {
+    let text = match system_prompt.filter(|s| !s.trim().is_empty()) {
+        Some(sys) => format!("{sys}\n\n{prompt}"),
+        None => prompt.to_string(),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [
+                {
+                    "type": "text",
+                    "text": text,
+                }
+            ]
+        }
+    })
+}
+
+/// Parse an ACP `session/update` notification payload into normalized `HarnessEvent`s.
+pub fn parse_acp_session_update(
+    turn_id: &str,
+    params: &JsonValue,
+    state: &mut AcpStreamState,
+) -> Vec<HarnessEvent> {
+    let mut events = Vec::new();
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(text) = extract_acp_chunk_text(update)
+                && !text.is_empty()
+            {
+                state.final_text.push_str(&text);
+                events.push(HarnessEvent::TextDelta {
+                    turn_id: turn_id.to_string(),
+                    text,
+                });
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(text) = extract_acp_chunk_text(update)
+                && !text.is_empty()
+            {
+                events.push(HarnessEvent::ThinkingDelta {
+                    turn_id: turn_id.to_string(),
+                    text,
+                });
+            }
+        }
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(blirp_core::new_id);
+            let name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("kind"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let category = map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
+            let input_preview = update
+                .get("rawInput")
+                .or_else(|| update.get("input"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            if state.started_tools.insert(call_id.clone()) {
+                state.tool_starts.insert(call_id.clone(), Instant::now());
+                events.push(HarnessEvent::ToolCallStarted {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    name,
+                    category,
+                    input_preview,
+                });
+            }
+
+            if let Some(output) = extract_acp_tool_output(update)
+                && !output.is_empty()
+            {
+                events.push(HarnessEvent::ToolOutputDelta {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    stream: OutputStream::Stdout,
+                    chunk: output,
+                });
+            }
+
+            if let Some(status) = update.get("status").and_then(JsonValue::as_str)
+                && is_terminal_tool_status(status)
+                && state.finished_tools.insert(call_id.clone())
+            {
+                let duration_ms = state
+                    .tool_starts
+                    .remove(&call_id)
+                    .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
+                    .unwrap_or(0);
+                let ok = status == "completed";
+                let summary = extract_acp_tool_output(update)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| truncate_summary(&s, 240))
+                    .unwrap_or_else(|| status.to_string());
+                events.push(HarnessEvent::ToolCallFinished {
+                    turn_id: turn_id.to_string(),
+                    call_id,
+                    ok,
+                    duration_ms,
+                    summary,
+                });
+            }
+        }
+        "tool_call_update" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("acp-tool")
+                .to_string();
+
+            // If an update arrives before `tool_call`, synthesize ToolCallStarted.
+            if state.started_tools.insert(call_id.clone()) {
+                let name = update
+                    .get("title")
+                    .or_else(|| update.get("name"))
+                    .or_else(|| update.get("kind"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let category =
+                    map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
+                let input_preview = update.get("rawInput").cloned().unwrap_or_else(|| json!({}));
+                state.tool_starts.insert(call_id.clone(), Instant::now());
+                events.push(HarnessEvent::ToolCallStarted {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    name,
+                    category,
+                    input_preview,
+                });
+            }
+
+            let output = extract_acp_tool_output(update);
+            let status = update
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+
+            if let Some(ref text) = output
+                && !text.is_empty()
+            {
+                events.push(HarnessEvent::ToolOutputDelta {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    stream: if status == "failed" {
+                        OutputStream::Stderr
+                    } else {
+                        OutputStream::Stdout
+                    },
+                    chunk: text.clone(),
+                });
+            }
+
+            if is_terminal_tool_status(status) && state.finished_tools.insert(call_id.clone()) {
+                let duration_ms = state
+                    .tool_starts
+                    .remove(&call_id)
+                    .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
+                    .unwrap_or(0);
+                let ok = status == "completed";
+                let summary = output
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| truncate_summary(&s, 240))
+                    .unwrap_or_else(|| status.to_string());
+                events.push(HarnessEvent::ToolCallFinished {
+                    turn_id: turn_id.to_string(),
+                    call_id,
+                    ok,
+                    duration_ms,
+                    summary,
+                });
+            }
+        }
+        "plan" => {
+            if let Some(entries) = update.get("entries").and_then(JsonValue::as_array) {
+                let items: Vec<BoardItem> = entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        let title = entry
+                            .get("content")
+                            .or_else(|| entry.get("title"))
+                            .and_then(JsonValue::as_str)?
+                            .to_string();
+                        let id = entry
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("plan-{}", idx + 1));
+                        let status = match entry
+                            .get("status")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("pending")
+                        {
+                            "in_progress" | "running" => BoardStatus::InProgress,
+                            "completed" | "done" => BoardStatus::Done,
+                            "blocked" | "failed" | "cancelled" => BoardStatus::Blocked,
+                            _ => BoardStatus::Pending,
+                        };
+                        Some(BoardItem { id, title, status })
+                    })
+                    .collect();
+                events.push(HarnessEvent::BoardUpdated { items });
+            }
+        }
+        "usage_update" => {
+            let tokens_in = update
+                .get("inputTokens")
+                .or_else(|| update.get("used"))
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let tokens_out = update
+                .get("outputTokens")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let context_used = update
+                .get("used")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(tokens_in + tokens_out);
+            let context_limit = update
+                .get("size")
+                .or_else(|| update.get("contextLimit"))
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let cost_usd = update
+                .get("cost")
+                .and_then(|c| c.get("amount"))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+            if context_used > 0 || context_limit > 0 || cost_usd > 0.0 {
+                events.push(HarnessEvent::UsageUpdated {
+                    turn_id: turn_id.to_string(),
+                    tokens_in,
+                    tokens_out,
+                    cache_read: 0,
+                    cache_write: 0,
+                    context_used,
+                    context_limit,
+                    cost_usd,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    events
+}
+
+/// Parse an ACP `session/request_permission` server-to-client request into a
+/// `PendingApproval` plus the list of selectable ACP permission options.
+pub fn parse_acp_permission_request(
+    id: &JsonValue,
+    params: &JsonValue,
+) -> (PendingApproval, Vec<AcpPermissionOption>) {
+    let request_id = format!("acp-{}", json_id_string(id));
+    let tool_call = params.get("toolCall").unwrap_or(params);
+    let call_id = tool_call
+        .get("toolCallId")
+        .or_else(|| tool_call.get("id"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| request_id.clone());
+    let tool = tool_call
+        .get("title")
+        .or_else(|| tool_call.get("kind"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("tool")
+        .to_string();
+
+    let raw_input = tool_call.get("rawInput").unwrap_or(&JsonValue::Null);
+    let command_or_path = ["command", "path", "file_path", "filePath", "url"]
+        .iter()
+        .find_map(|k| {
+            raw_input
+                .get(*k)
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            tool_call
+                .get("locations")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|l| l.get("path"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        });
+
+    let summary = match &command_or_path {
+        Some(target) => format!("{tool}: {}", truncate_summary(target, 160)),
+        None => truncate_summary(&tool, 200),
+    };
+    let kind_hint = tool_call
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&tool);
+    let risk = classify_risk(kind_hint, command_or_path.as_deref());
+
+    let options = params
+        .get("options")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let option_id = opt.get("optionId")?.as_str()?.to_string();
+                    let name = opt
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(&option_id)
+                        .to_string();
+                    let kind = opt
+                        .get("kind")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    Some(AcpPermissionOption {
+                        option_id,
+                        name,
+                        kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pending = PendingApproval {
+        request_id,
+        call_id,
+        tool,
+        summary,
+        command_or_path,
+        risk,
+        created_at: blirp_core::now_ms(),
+    };
+    (pending, options)
+}
+
+/// Build the JSON-RPC response for an ACP `session/request_permission` request,
+/// picking the matching `optionId` (`allow_once` / `allow_always` / `reject_once`).
+pub fn build_acp_permission_response(
+    id: &JsonValue,
+    options: &[AcpPermissionOption],
+    decision: ApprovalDecision,
+) -> JsonValue {
+    let find_kind = |target: &str| {
+        options
+            .iter()
+            .find(|o| o.kind == target || o.option_id == target)
+            .map(|o| o.option_id.clone())
+    };
+
+    let selected = match decision {
+        ApprovalDecision::AllowOnce => find_kind("allow_once")
+            .or_else(|| find_kind("allow_always"))
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|o| o.kind.starts_with("allow"))
+                    .map(|o| o.option_id.clone())
+            }),
+        ApprovalDecision::AllowSession | ApprovalDecision::AllowProject => {
+            find_kind("allow_always")
+                .or_else(|| find_kind("allow_once"))
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|o| o.kind.starts_with("allow"))
+                        .map(|o| o.option_id.clone())
+                })
+        }
+        ApprovalDecision::Deny => find_kind("reject_once")
+            .or_else(|| find_kind("reject_always"))
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|o| o.kind.starts_with("reject"))
+                    .map(|o| o.option_id.clone())
+            }),
+    };
+
+    match selected {
+        Some(option_id) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option_id,
+                }
+            }
+        }),
+        None => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "outcome": {
+                    "outcome": "cancelled",
+                }
+            }
+        }),
+    }
+}
+
+fn extract_acp_chunk_text(update: &JsonValue) -> Option<String> {
+    if let Some(content) = update.get("content") {
+        if let Some(text) = content.get("text").and_then(JsonValue::as_str) {
+            return Some(text.to_string());
+        }
+        if let Some(s) = content.as_str() {
+            return Some(s.to_string());
+        }
+    }
+    update
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+}
+
+fn extract_acp_tool_output(update: &JsonValue) -> Option<String> {
+    if let Some(arr) = update.get("content").and_then(JsonValue::as_array) {
+        let mut out = String::new();
+        for item in arr {
+            let text = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .or_else(|| item.get("text"))
+                .and_then(JsonValue::as_str);
+            if let Some(t) = text {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(s) = raw.as_str()
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+        if let Some(s) = raw
+            .get("stdout")
+            .or_else(|| raw.get("output"))
+            .or_else(|| raw.get("text"))
+            .and_then(JsonValue::as_str)
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn map_acp_tool_kind(kind: Option<&str>, name: &str) -> ToolCategory {
+    match kind.unwrap_or_default() {
+        "read" => ToolCategory::Read,
+        "edit" | "delete" | "move" => ToolCategory::Edit,
+        "execute" => ToolCategory::Shell,
+        "search" | "fetch" => ToolCategory::Search,
+        "think" => ToolCategory::Plan,
+        _ => classify_tool_category(name),
+    }
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "error")
+}
+
+fn json_id_string(id: &JsonValue) -> String {
+    match id {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn rpc_error_code(err: &JsonValue) -> Option<i64> {
+    err.get("code").and_then(JsonValue::as_i64)
+}
+
+fn rpc_error_message(err: &JsonValue) -> String {
+    let code = rpc_error_code(err);
+    let msg = err
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown JSON-RPC error");
+    match code {
+        Some(c) => format!("code {c}: {msg}"),
+        None => msg.to_string(),
+    }
+}
+
+async fn collect_exit_detail(
+    child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+) -> String {
+    let status = child
+        .wait_exit()
+        .await
+        .ok()
+        .and_then(|s| s.code())
+        .map_or_else(|| "signal/unknown".to_string(), |c| format!("exit {c}"));
+    let stderr = match stderr_task.take() {
+        Some(handle) => tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        status
+    } else {
+        format!("{status} ({})", truncate_summary(stderr, 400))
+    }
+}
+
+async fn handle_acp_server_request(
+    msg: &JsonValue,
+    method: &str,
+    stdin: &mut tokio::process::ChildStdin,
+    tx: &UnboundedSender<HarnessEvent>,
+    approve: &Arc<ApprovalResponder>,
+    child: &mut RuntimeChild,
+    cancel: &CancellationToken,
+) -> Result<(), RuntimeError> {
+    let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+    let params = msg.get("params").unwrap_or(&JsonValue::Null);
+
+    if method == "session/request_permission" {
+        let (pending, options) = parse_acp_permission_request(&id, params);
+        let request_id = pending.request_id.clone();
+        let _ = tx.send(HarnessEvent::ApprovalRequested {
+            approval: pending.clone(),
+        });
+
+        let fut = (approve)(pending);
+        let (decision, _message) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                child.kill_tree().await;
+                return Err(RuntimeError::Cancelled);
+            }
+            decision = fut => decision,
+        };
+
+        let _ = tx.send(HarnessEvent::ApprovalResolved {
+            request_id,
+            decision,
+        });
+        let reply = build_acp_permission_response(&id, &options, decision);
+        write_json_line(stdin, &reply).await?;
+    } else {
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("client capability not enabled for `{method}`")
+            }
+        });
+        write_json_line(stdin, &reply).await?;
+    }
+    Ok(())
+}
+
+/// Wait for an ACP JSON-RPC response matching `expected_id`, streaming any
+/// interleaved `session/update` notifications and `session/request_permission`
+/// requests along the way.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_acp_response(
+    expected_id: u64,
+    active_session_id: Option<&str>,
+    turn_id: &str,
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    tx: &UnboundedSender<HarnessEvent>,
+    approve: &Arc<ApprovalResponder>,
+    cancel: &CancellationToken,
+    state: &mut AcpStreamState,
+) -> Result<Result<JsonValue, JsonValue>, RuntimeError> {
+    loop {
+        let next_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                if let Some(sid) = active_session_id {
+                    let cancel_notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": sid }
+                    });
+                    let _ = write_json_line(stdin, &cancel_notif).await;
+                }
+                child.kill_tree().await;
+                return Err(RuntimeError::Cancelled);
+            }
+            res = lines.next_line() => {
+                res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?
+            }
+        };
+
+        let Some(line) = next_line else {
+            let detail = collect_exit_detail(child, stderr_task).await;
+            return Err(RuntimeError::Exited(format!(
+                "ACP runtime exited before responding to request {expected_id}: {detail}"
+            )));
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let msg: JsonValue = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, line = %trimmed, "ignoring non-JSON ACP stdout line");
+                continue;
+            }
+        };
+
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+        let method = msg.get("method").and_then(JsonValue::as_str);
+
+        if has_id && let Some(m) = method {
+            handle_acp_server_request(&msg, m, stdin, tx, approve, child, cancel).await?;
+            continue;
+        }
+
+        if let Some(m) = method {
+            if m == "session/update" {
+                let params = msg.get("params").unwrap_or(&JsonValue::Null);
+                for ev in parse_acp_session_update(turn_id, params, state) {
+                    let _ = tx.send(ev);
+                }
+            }
+            continue;
+        }
+
+        if msg.get("id").and_then(JsonValue::as_u64) == Some(expected_id) {
+            if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                return Ok(Err(err.clone()));
+            }
+            let result = msg.get("result").cloned().unwrap_or(JsonValue::Null);
+            return Ok(Ok(result));
+        }
+    }
+}
+
+/// Resolve the argv passed to an ACP binary, preserving `extra_args` (such as
+/// permission-bypass flags) even when `provider_cfg.args` overrides defaults.
+pub fn resolve_acp_args(
+    provider_cfg: Option<&blirp_core::config::ProviderConfig>,
+    default_args: &[&str],
+    extra_args: &[&str],
+) -> Vec<String> {
+    let mut args: Vec<String> = match provider_cfg {
+        Some(cfg) if !cfg.args.is_empty() => cfg.args.clone(),
+        _ => default_args.iter().map(|s| (*s).to_string()).collect(),
+    };
+    for flag in extra_args {
+        if !args.iter().any(|a| a == flag) {
+            args.push((*flag).to_string());
+        }
+    }
+    args
+}
+
+/// Run a single turn against an ACP-compliant agent over stdio JSON-RPC 2.0.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn(
+    provider_id: &str,
+    default_binary: &str,
+    default_args: &[&str],
+    extra_args: &[&str],
+    config: &Config,
+    req: RuntimeTurnRequest,
+    tx: UnboundedSender<HarnessEvent>,
+    approve: Arc<ApprovalResponder>,
+    cancel: CancellationToken,
+) -> Result<RuntimeTurnResult, RuntimeError> {
+    let provider_cfg = config.providers.get(provider_id);
+    let binary = provider_cfg
+        .and_then(|p| p.command.as_deref())
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or(default_binary);
+    let args = resolve_acp_args(provider_cfg, default_args, extra_args);
+
+    let mut child = spawn_runtime_stdio(binary, &args, &req.cwd, &req.extra_env)?;
+    let mut stdin = child
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn(format!("{provider_id} stdin pipe unavailable")))?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn(format!("{provider_id} stdout pipe unavailable")))?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn(format!("{provider_id} stderr pipe unavailable")))?;
+
+    let mut stderr_task = Some(spawn_stderr_drain(stderr, "acp"));
+    let mut lines = BufReader::new(stdout).lines();
+    let mut state = AcpStreamState::default();
+    let mut next_id: u64 = 1;
+
+    // 1. initialize
+    let init_id = next_id;
+    next_id += 1;
+    let init_req = build_acp_initialize_request(init_id);
+    write_json_line(&mut stdin, &init_req).await?;
+    let init_res = wait_for_acp_response(
+        init_id,
+        None,
+        &req.turn_id,
+        &mut stdin,
+        &mut lines,
+        &mut child,
+        &mut stderr_task,
+        &tx,
+        &approve,
+        &cancel,
+        &mut state,
+    )
+    .await?
+    .map_err(|err| {
+        RuntimeError::Protocol(format!(
+            "ACP `{provider_id}` initialize failed: {}",
+            rpc_error_message(&err)
+        ))
+    })?;
+
+    let supports_load_session = init_res
+        .get("agentCapabilities")
+        .and_then(|c| c.get("loadSession"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    // 2. session/load (if resuming & supported) or session/new
+    let cwd_str = req.cwd.to_string_lossy().into_owned();
+    let mut session_id: Option<String> = None;
+
+    if supports_load_session
+        && let Some(ext_id) = req
+            .external_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let load_id = next_id;
+        next_id += 1;
+        let load_req = build_acp_session_request(load_id, &cwd_str, Some(ext_id));
+        write_json_line(&mut stdin, &load_req).await?;
+        match wait_for_acp_response(
+            load_id,
+            None,
+            &req.turn_id,
+            &mut stdin,
+            &mut lines,
+            &mut child,
+            &mut stderr_task,
+            &tx,
+            &approve,
+            &cancel,
+            &mut state,
+        )
+        .await?
+        {
+            Ok(res) => {
+                session_id = res
+                    .get("sessionId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .or_else(|| Some(ext_id.to_string()));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    provider_id,
+                    error = %rpc_error_message(&err),
+                    "ACP session/load failed; falling back to session/new"
+                );
+            }
+        }
+    }
+
+    let session_id = match session_id {
+        Some(sid) => sid,
+        None => {
+            let new_id = next_id;
+            next_id += 1;
+            let new_req = build_acp_session_request(new_id, &cwd_str, None);
+            write_json_line(&mut stdin, &new_req).await?;
+            let new_res = wait_for_acp_response(
+                new_id,
+                None,
+                &req.turn_id,
+                &mut stdin,
+                &mut lines,
+                &mut child,
+                &mut stderr_task,
+                &tx,
+                &approve,
+                &cancel,
+                &mut state,
+            )
+            .await?
+            .map_err(|err| {
+                RuntimeError::Protocol(format!(
+                    "ACP `{provider_id}` session/new failed: {}",
+                    rpc_error_message(&err)
+                ))
+            })?;
+            new_res
+                .get("sessionId")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    RuntimeError::Protocol(format!(
+                        "ACP `{provider_id}` session/new missing sessionId: {new_res}"
+                    ))
+                })?
+        }
+    };
+
+    // 3. Optional session/set_model (ignore method-not-found cleanly).
+    if let Some(model_id) = req
+        .model_id
+        .as_deref()
+        .filter(|m| !m.trim().is_empty() && *m != "default")
+    {
+        let set_model_id = next_id;
+        next_id += 1;
+        let set_model_req = json!({
+            "jsonrpc": "2.0",
+            "id": set_model_id,
+            "method": "session/set_model",
+            "params": {
+                "sessionId": session_id,
+                "modelId": model_id,
+            }
+        });
+        write_json_line(&mut stdin, &set_model_req).await?;
+        if let Err(err) = wait_for_acp_response(
+            set_model_id,
+            Some(&session_id),
+            &req.turn_id,
+            &mut stdin,
+            &mut lines,
+            &mut child,
+            &mut stderr_task,
+            &tx,
+            &approve,
+            &cancel,
+            &mut state,
+        )
+        .await?
+        {
+            if rpc_error_code(&err) == Some(-32601) {
+                tracing::debug!(provider_id, "ACP agent does not support session/set_model");
+            } else {
+                tracing::debug!(
+                    provider_id,
+                    model_id,
+                    error = %rpc_error_message(&err),
+                    "ACP session/set_model returned non-fatal error; continuing"
+                );
+            }
+        }
+    }
+
+    // 4. session/prompt
+    let prompt_id = next_id;
+    let sys_prompt = if req.external_session_id.is_none() {
+        req.system_prompt.as_deref()
+    } else {
+        None
+    };
+    let prompt_req = build_acp_prompt_request(prompt_id, &session_id, &req.prompt, sys_prompt);
+    write_json_line(&mut stdin, &prompt_req).await?;
+
+    let prompt_res = wait_for_acp_response(
+        prompt_id,
+        Some(&session_id),
+        &req.turn_id,
+        &mut stdin,
+        &mut lines,
+        &mut child,
+        &mut stderr_task,
+        &tx,
+        &approve,
+        &cancel,
+        &mut state,
+    )
+    .await?;
+
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(500)).await;
+    if let Some(handle) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+
+    match prompt_res {
+        Ok(_) => Ok(RuntimeTurnResult {
+            external_session_id: Some(session_id),
+            final_text: state.final_text,
+        }),
+        Err(err) => Err(RuntimeError::Protocol(format!(
+            "ACP `{provider_id}` session/prompt failed: {}",
+            rpc_error_message(&err)
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blirp_core::model::RiskLevel;
+
+    #[test]
+    fn acp_json_rpc_framing_builders() {
+        let init = build_acp_initialize_request(1);
+        assert_eq!(init["jsonrpc"], "2.0");
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert_eq!(init["params"]["clientCapabilities"]["terminal"], false);
+
+        let new_sess = build_acp_session_request(2, "/repo", None);
+        assert_eq!(new_sess["method"], "session/new");
+        assert_eq!(new_sess["params"]["cwd"], "/repo");
+        assert_eq!(new_sess["params"]["mcpServers"], json!([]));
+
+        let load_sess = build_acp_session_request(2, "/repo", Some("sess_9"));
+        assert_eq!(load_sess["method"], "session/load");
+        assert_eq!(load_sess["params"]["sessionId"], "sess_9");
+
+        let prompt = build_acp_prompt_request(3, "sess_9", "Fix tests", Some("Be brief."));
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "sess_9");
+        assert_eq!(
+            prompt["params"]["prompt"][0]["text"],
+            "Be brief.\n\nFix tests"
+        );
+    }
+
+    #[test]
+    fn parse_acp_session_updates_covers_text_thought_tools_and_plan() {
+        let mut state = AcpStreamState::default();
+
+        let thought = parse_acp_session_update(
+            "t1",
+            &json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Inspecting Cargo.toml" }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            thought,
+            vec![HarnessEvent::ThinkingDelta {
+                turn_id: "t1".into(),
+                text: "Inspecting Cargo.toml".into(),
+            }]
+        );
+
+        let msg = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Running checks now." }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            msg,
+            vec![HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: "Running checks now.".into(),
+            }]
+        );
+        assert_eq!(state.final_text, "Running checks now.");
+
+        let tool_start = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_1",
+                    "title": "Run cargo check",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": { "command": "cargo check" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(matches!(
+            tool_start.as_slice(),
+            [HarnessEvent::ToolCallStarted {
+                call_id,
+                category: ToolCategory::Shell,
+                ..
+            }] if call_id == "tc_1"
+        ));
+
+        let tool_done = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_1",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Finished dev profile" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(tool_done.len(), 2);
+        assert!(matches!(
+            &tool_done[0],
+            HarnessEvent::ToolOutputDelta {
+                call_id,
+                stream: OutputStream::Stdout,
+                chunk,
+                ..
+            } if call_id == "tc_1" && chunk == "Finished dev profile"
+        ));
+        assert!(matches!(
+            &tool_done[1],
+            HarnessEvent::ToolCallFinished {
+                call_id,
+                ok: true,
+                summary,
+                ..
+            } if call_id == "tc_1" && summary == "Finished dev profile"
+        ));
+
+        let plan = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        { "content": "Read failing test", "status": "completed" },
+                        { "content": "Patch adapter", "status": "in_progress" },
+                        { "content": "Verify build", "status": "pending" }
+                    ]
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            plan,
+            vec![HarnessEvent::BoardUpdated {
+                items: vec![
+                    BoardItem {
+                        id: "plan-1".into(),
+                        title: "Read failing test".into(),
+                        status: BoardStatus::Done,
+                    },
+                    BoardItem {
+                        id: "plan-2".into(),
+                        title: "Patch adapter".into(),
+                        status: BoardStatus::InProgress,
+                    },
+                    BoardItem {
+                        id: "plan-3".into(),
+                        title: "Verify build".into(),
+                        status: BoardStatus::Pending,
+                    },
+                ]
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_acp_permission_request_and_build_responses() {
+        let id = json!("perm-7");
+        let params = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "toolCallId": "tc_9",
+                "title": "Run shell command",
+                "kind": "execute",
+                "rawInput": { "command": "cargo publish --dry-run" }
+            },
+            "options": [
+                { "optionId": "opt_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "opt_always", "name": "Allow always", "kind": "allow_always" },
+                { "optionId": "opt_reject", "name": "Reject", "kind": "reject_once" }
+            ]
+        });
+
+        let (pending, options) = parse_acp_permission_request(&id, &params);
+        assert_eq!(pending.request_id, "acp-perm-7");
+        assert_eq!(pending.call_id, "tc_9");
+        assert_eq!(
+            pending.command_or_path.as_deref(),
+            Some("cargo publish --dry-run")
+        );
+        assert_eq!(pending.risk, RiskLevel::High);
+        assert_eq!(options.len(), 3);
+
+        let allow_once = build_acp_permission_response(&id, &options, ApprovalDecision::AllowOnce);
+        assert_eq!(
+            allow_once,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "perm-7",
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": "opt_once"
+                    }
+                }
+            })
+        );
+
+        let allow_session =
+            build_acp_permission_response(&id, &options, ApprovalDecision::AllowSession);
+        assert_eq!(allow_session["result"]["outcome"]["optionId"], "opt_always");
+
+        let deny = build_acp_permission_response(&id, &options, ApprovalDecision::Deny);
+        assert_eq!(deny["result"]["outcome"]["optionId"], "opt_reject");
+
+        // When no reject option is advertised, Deny returns cancelled outcome.
+        let cancel_reply = build_acp_permission_response(&id, &[], ApprovalDecision::Deny);
+        assert_eq!(
+            cancel_reply["result"]["outcome"],
+            json!({ "outcome": "cancelled" })
+        );
+    }
+
+    #[test]
+    fn resolve_acp_args_appends_extra_flags_even_with_custom_args() {
+        assert_eq!(
+            resolve_acp_args(None, &["acp", "--stdio"], &[]),
+            vec!["acp", "--stdio"]
+        );
+        assert_eq!(
+            resolve_acp_args(
+                None,
+                &["acp", "--stdio"],
+                &["--dangerously-skip-permissions"],
+            ),
+            vec!["acp", "--stdio", "--dangerously-skip-permissions"]
+        );
+
+        let custom = blirp_core::config::ProviderConfig {
+            args: vec!["acp".into(), "--sandbox".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_args(
+                Some(&custom),
+                &["acp", "--stdio"],
+                &["--dangerously-skip-permissions"],
+            ),
+            vec!["acp", "--sandbox", "--dangerously-skip-permissions"]
+        );
+
+        let with_flag = blirp_core::config::ProviderConfig {
+            args: vec![
+                "acp".into(),
+                "--dangerously-skip-permissions".into(),
+                "--sandbox".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_acp_args(
+                Some(&with_flag),
+                &["acp", "--stdio"],
+                &["--dangerously-skip-permissions"],
+            ),
+            vec!["acp", "--dangerously-skip-permissions", "--sandbox"]
+        );
+    }
+}

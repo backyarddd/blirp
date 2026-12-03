@@ -1,0 +1,20 @@
+//! Native agent harness, multi-provider HTTP/SSE SDK, built-in tools, MCP
+//! client, policy engine, context compaction, and headless subscription
+//! runtime adapters (Codex app-server, Claude Code stream-json, ACP).
+
+pub mod catalog;
+pub mod compact;
+pub mod diff;
+pub mod engine;
+pub mod hooks;
+pub mod ir;
+pub mod policy;
+pub mod providers;
+pub mod runtimes;
+pub mod skills;
+pub mod tools;
+
+pub use engine::{
+    AgentError, HarnessManager, LiveHarnessSession, StartHarnessResult, StartHarnessSession,
+};
+pub use providers::oauth::OAuthFlowStore;

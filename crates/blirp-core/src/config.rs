@@ -1,7 +1,8 @@
 //! `config.toml` (§12): serde with unknown keys rejected, defaults, validation.
 
-use crate::model::{BUILTIN_AGENTS, MachineRole};
+use crate::model::{BUILTIN_AGENTS, EffortLevel, MachineRole, PermissionMode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use ts_rs::TS;
 
@@ -33,6 +34,9 @@ pub struct Config {
     pub portal: PortalConfig,
     pub update: UpdateConfig,
     pub files: FilesConfig,
+    pub harness: HarnessConfig,
+    pub providers: BTreeMap<String, ProviderConfig>,
+    pub mcp: McpConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -106,6 +110,7 @@ pub struct SessionsConfig {
 pub enum Summarizer {
     #[default]
     Auto,
+    Native,
     Claude,
     Codex,
     Ollama,
@@ -254,6 +259,210 @@ impl Default for FilesConfig {
             keep_versions_days: 30,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    PreToolUse,
+    PostEdit,
+    PostToolUse,
+    PreCompact,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessHookConfig {
+    pub event: HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matcher: Option<String>,
+    pub command: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for HarnessHookConfig {
+    fn default() -> Self {
+        Self {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            command: String::new(),
+            timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionPreset {
+    pub name: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub effort: EffortLevel,
+    pub permission_mode: PermissionMode,
+    pub worktree: bool,
+}
+
+impl Default for SessionPreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            provider_id: String::new(),
+            model_id: String::new(),
+            effort: EffortLevel::High,
+            permission_mode: PermissionMode::Ask,
+            worktree: false,
+        }
+    }
+}
+
+/// Native agent harness defaults (`docs/design/native-harness.md`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessConfig {
+    /// Default provider id for new native/runtime sessions (e.g. `anthropic`,
+    /// `openai`, `deepseek`, `openrouter`, `gemini`, `ollama`, `claude_code`,
+    /// `codex`, `opencode`, `copilot`, `gemini_cli`).
+    pub default_provider: String,
+    /// Default model id within `default_provider`.
+    pub default_model: String,
+    pub default_effort: EffortLevel,
+    pub default_permission_mode: PermissionMode,
+    /// Automatically compact context when usage crosses this fraction (0.5..=0.98).
+    pub auto_compact_threshold: f64,
+    /// Maximum concurrent subagent sessions spawned by one parent.
+    pub max_subagents: u32,
+    /// Show full verbose tool calls/diffs in the stream by default.
+    pub verbose_stream: bool,
+    /// Refresh the `models.dev` catalog cache in the background (at most daily).
+    pub refresh_catalog: bool,
+    #[serde(default)]
+    pub allow_rules: Vec<String>,
+    #[serde(default)]
+    pub deny_rules: Vec<String>,
+    #[serde(default)]
+    pub fallback_providers: Vec<String>,
+    #[serde(default)]
+    pub max_session_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub distill_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub distill_model: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<HarnessHookConfig>,
+    #[serde(default)]
+    pub presets: Vec<SessionPreset>,
+    #[serde(default)]
+    pub trusted_mcp_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub webhook_url: Option<String>,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: "anthropic".into(),
+            default_model: "claude-sonnet-4-6".into(),
+            default_effort: EffortLevel::High,
+            default_permission_mode: PermissionMode::Ask,
+            auto_compact_threshold: 0.90,
+            max_subagents: 4,
+            verbose_stream: true,
+            refresh_catalog: true,
+            allow_rules: Vec::new(),
+            deny_rules: Vec::new(),
+            fallback_providers: Vec::new(),
+            max_session_usd: 0.0,
+            distill_provider: None,
+            distill_model: None,
+            hooks: Vec::new(),
+            presets: Vec::new(),
+            trusted_mcp_projects: Vec::new(),
+            webhook_url: None,
+        }
+    }
+}
+
+/// Per-provider non-secret configuration (`[providers.<id>]`). API keys and
+/// OAuth tokens live strictly in `BLIRP_HOME/secrets/providers/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model: Option<String>,
+    /// Optional extra command/args for custom ACP runtime providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: None,
+            default_model: None,
+            command: None,
+            args: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    StreamableHttp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub transport: McpTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: None,
+            args: Vec::new(),
+            url: None,
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    pub servers: Vec<McpServerConfig>,
 }
 
 impl Config {
@@ -419,6 +628,34 @@ impl Config {
         }
         if self.portal.lan_port == 0 {
             return bad("portal.lan_port must be > 0".into());
+        }
+        let h = &self.harness;
+        if !(h.max_session_usd.is_finite() && h.max_session_usd >= 0.0) {
+            return bad("harness.max_session_usd must be finite and >= 0".into());
+        }
+        if let Some(url) = &h.webhook_url {
+            let trimmed = url.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                return bad(format!(
+                    "harness.webhook_url {url:?} must start with http:// or https://"
+                ));
+            }
+        }
+        for hook in &h.hooks {
+            if hook.command.trim().is_empty() {
+                return bad("harness.hooks entry must have a non-empty command".into());
+            }
+            if !(1..=300).contains(&hook.timeout_secs) {
+                return bad("harness.hooks timeout_secs must be 1-300".into());
+            }
+        }
+        for preset in &h.presets {
+            if preset.name.trim().is_empty() {
+                return bad("harness.presets entry must have a non-empty name".into());
+            }
+            if preset.provider_id.trim().is_empty() {
+                return bad("harness.presets entry must have a non-empty provider_id".into());
+            }
         }
         Ok(())
     }
@@ -823,5 +1060,119 @@ relay = "disabled"
         let c = Config::load_or_init(&path).unwrap();
         assert!(path.exists());
         assert_eq!(Config::load_or_init(&path).unwrap(), c);
+    }
+
+    #[test]
+    fn harness_extended_fields_roundtrip_and_validate() {
+        let def = Config::default();
+        assert!(def.harness.allow_rules.is_empty());
+        assert!(def.harness.deny_rules.is_empty());
+        assert!(def.harness.fallback_providers.is_empty());
+        assert_eq!(def.harness.max_session_usd, 0.0);
+        assert_eq!(def.harness.distill_provider, None);
+        assert_eq!(def.harness.distill_model, None);
+        assert!(def.harness.hooks.is_empty());
+        assert!(def.harness.presets.is_empty());
+        assert!(def.harness.trusted_mcp_projects.is_empty());
+        assert_eq!(def.harness.webhook_url, None);
+
+        let raw = r#"
+[harness]
+allow_rules = ["bash:cargo test*"]
+deny_rules = ["bash:rm -rf*"]
+fallback_providers = ["openai", "openrouter"]
+max_session_usd = 12.5
+distill_provider = "anthropic"
+distill_model = "claude-haiku-4-5"
+trusted_mcp_projects = ["proj-1"]
+webhook_url = "https://hooks.example.com/notify"
+
+[[harness.hooks]]
+event = "post_edit"
+matcher = "*.rs"
+command = "cargo fmt --check"
+timeout_secs = 45
+
+[[harness.presets]]
+name = "Deep Review"
+provider_id = "anthropic"
+model_id = "claude-opus-4-6"
+effort = "xhigh"
+permission_mode = "plan"
+worktree = true
+"#;
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.harness.allow_rules, ["bash:cargo test*"]);
+        assert_eq!(parsed.harness.deny_rules, ["bash:rm -rf*"]);
+        assert_eq!(parsed.harness.fallback_providers, ["openai", "openrouter"]);
+        assert_eq!(parsed.harness.max_session_usd, 12.5);
+        assert_eq!(
+            parsed.harness.distill_provider.as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            parsed.harness.distill_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(parsed.harness.trusted_mcp_projects, ["proj-1"]);
+        assert_eq!(
+            parsed.harness.webhook_url.as_deref(),
+            Some("https://hooks.example.com/notify")
+        );
+        assert_eq!(parsed.harness.hooks.len(), 1);
+        assert_eq!(parsed.harness.hooks[0].event, HookEvent::PostEdit);
+        assert_eq!(parsed.harness.hooks[0].matcher.as_deref(), Some("*.rs"));
+        assert_eq!(parsed.harness.hooks[0].command, "cargo fmt --check");
+        assert_eq!(parsed.harness.hooks[0].timeout_secs, 45);
+        assert_eq!(parsed.harness.presets.len(), 1);
+        assert_eq!(parsed.harness.presets[0].name, "Deep Review");
+        assert_eq!(parsed.harness.presets[0].effort, EffortLevel::Xhigh);
+        assert_eq!(
+            parsed.harness.presets[0].permission_mode,
+            PermissionMode::Plan
+        );
+        assert!(parsed.harness.presets[0].worktree);
+
+        let serialized = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed = parse(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        for (bad_toml, needle) in [
+            (
+                "[harness]\nwebhook_url = \"ftp://hooks.example.com\"",
+                "webhook_url",
+            ),
+            ("[harness]\nwebhook_url = \"   \"", "webhook_url"),
+            ("[harness]\nmax_session_usd = -1.0", "max_session_usd"),
+            (
+                "[[harness.hooks]]\nevent = \"stop\"\ncommand = \"   \"",
+                "hooks",
+            ),
+            (
+                "[[harness.hooks]]\nevent = \"stop\"\ncommand = \"echo hi\"\ntimeout_secs = 0",
+                "timeout_secs",
+            ),
+            (
+                "[[harness.hooks]]\nevent = \"stop\"\ncommand = \"echo hi\"\ntimeout_secs = 301",
+                "timeout_secs",
+            ),
+            (
+                "[[harness.presets]]\nname = \"\"\nprovider_id = \"anthropic\"",
+                "presets",
+            ),
+            (
+                "[[harness.presets]]\nname = \"Fast\"\nprovider_id = \"  \"",
+                "presets",
+            ),
+        ] {
+            let err = parse(bad_toml).unwrap_err().to_string();
+            assert!(err.contains(needle), "{bad_toml:?} -> {err}");
+        }
+
+        let mut nan_cfg = Config::default();
+        nan_cfg.harness.max_session_usd = f64::NAN;
+        assert!(nan_cfg.validate().is_err());
+        nan_cfg.harness.max_session_usd = f64::INFINITY;
+        assert!(nan_cfg.validate().is_err());
     }
 }

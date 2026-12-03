@@ -1,6 +1,7 @@
 //! HTTP/WS API (§11): router, auth, origin check, security headers, errors.
 
 pub(crate) mod files;
+mod harness;
 mod integration;
 mod machines;
 mod memory;
@@ -371,6 +372,7 @@ fn build(state: SharedState, listener: Listener) -> Router {
         .merge(files::routes())
         .merge(crate::files::api::routes())
         .merge(sessions::routes())
+        .merge(harness::routes())
         .merge(open::routes())
         .merge(integration::routes())
         .merge(crate::sync::routes())
@@ -382,6 +384,7 @@ fn build(state: SharedState, listener: Listener) -> Router {
         api = api
             .merge(integration::mcp_routes(&state))
             .merge(misc::local_routes())
+            .merge(harness::local_routes())
             .merge(update::local_routes())
             .route("/api/ws-ticket", post(ticket::issue));
     }
@@ -394,7 +397,10 @@ fn build(state: SharedState, listener: Listener) -> Router {
         Listener::Portal => Router::new()
             .merge(api)
             .route("/device-login", get(crate::portal::device_login)),
-        Listener::Local | Listener::Proxy => Router::new().merge(api),
+        Listener::Local => Router::new()
+            .merge(harness::public_local_routes())
+            .merge(api),
+        Listener::Proxy => Router::new().merge(api),
     };
     let mut app = app
         .fallback(crate::static_files::serve)
@@ -580,7 +586,7 @@ async fn check_origin(req: Request, next: Next) -> Response {
 /// xterm.js and Svelte `style:` directives set element styles. Images allow
 /// `data:` for generated QR codes and icons.
 const CSP_BASE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'self'; \
+img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; \
 form-action 'self'; frame-ancestors 'none'";
 
 /// `connect-src` names the same-origin WebSocket URLs explicitly: older
@@ -613,12 +619,14 @@ async fn security_headers(State(local): State<bool>, req: Request, next: Next) -
     );
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    match HeaderValue::from_str(&policy) {
-        Ok(v) => {
-            h.insert(header::CONTENT_SECURITY_POLICY, v);
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        match HeaderValue::from_str(&policy) {
+            Ok(v) => {
+                h.insert(header::CONTENT_SECURITY_POLICY, v);
+            }
+            // Unreachable: `csp` only emits ASCII from a filtered host.
+            Err(e) => tracing::error!(error = %e, "invalid CSP header"),
         }
-        // Unreachable: `csp` only emits ASCII from a filtered host.
-        Err(e) => tracing::error!(error = %e, "invalid CSP header"),
     }
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(

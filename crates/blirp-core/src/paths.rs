@@ -171,6 +171,23 @@ impl Paths {
     pub fn claude_token_file(&self) -> PathBuf {
         self.secrets_dir().join("claude_oauth_token")
     }
+    /// Local-only provider API keys and OAuth tokens (`BLIRP_HOME/secrets/providers/`).
+    /// Mode 0700/0600 on Unix; never stored in SQLite or replicated.
+    pub fn provider_secrets_dir(&self) -> PathBuf {
+        self.secrets_dir().join("providers")
+    }
+    pub fn provider_secret_file(&self, provider_id: &str) -> Result<PathBuf, PathsError> {
+        if !crate::is_safe_id(provider_id) {
+            return Err(PathsError::InvalidId(provider_id.into()));
+        }
+        Ok(self
+            .provider_secrets_dir()
+            .join(format!("{provider_id}.json")))
+    }
+    /// Local non-replicated caches (e.g. refreshed model catalog).
+    pub fn cache_dir(&self) -> PathBuf {
+        self.home.join("cache")
+    }
     /// `launch/<session_id>/`. Ids that are not a single safe path
     /// component are refused, so no id can reach outside `launch/`.
     pub fn launch_dir(&self, session_id: &str) -> Result<PathBuf, PathsError> {

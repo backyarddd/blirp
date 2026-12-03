@@ -193,17 +193,17 @@ pub async fn launch_remote(
     Ok(Response::from_parts(parts, Body::from(bytes)))
 }
 
-/// Open the terminal WebSocket of `session` on `machine` through the hub.
-pub async fn connect_terminal(
+/// Open a WebSocket at `ws_path` on `machine` through the hub.
+async fn connect_ws(
     state: &SharedState,
     machine: &str,
-    session: &str,
+    ws_path: &str,
     principal: &Principal,
 ) -> ApiResult<RemoteTerminal> {
     let stream = open(state, machine, principal).await?;
-    let req = format!("ws://blirp.remote/api/terminals/{session}/ws")
+    let req = format!("ws://blirp.remote{ws_path}")
         .into_client_request()
-        .map_err(|e| ApiError::internal("building terminal request", e))?;
+        .map_err(|e| ApiError::internal("building remote websocket request", e))?;
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_FRAME))
         .max_frame_size(Some(MAX_WS_FRAME));
@@ -221,6 +221,7 @@ pub async fn connect_terminal(
             );
             let code = match parsed.as_ref().map(|e| e.error.code.as_str()) {
                 Some("terminal_not_found") => "terminal_not_found",
+                Some("harness_session_not_found") => "harness_session_not_found",
                 Some("unauthorized") => "unauthorized",
                 _ => "remote_error",
             };
@@ -228,6 +229,37 @@ pub async fn connect_terminal(
         }
         Err(e) => Err(proxy_error(SyncError::Connection(e.to_string()))),
     }
+}
+
+/// Open the terminal WebSocket of `session` on `machine` through the hub.
+pub async fn connect_terminal(
+    state: &SharedState,
+    machine: &str,
+    session: &str,
+    principal: &Principal,
+) -> ApiResult<RemoteTerminal> {
+    connect_ws(
+        state,
+        machine,
+        &format!("/api/terminals/{session}/ws"),
+        principal,
+    )
+    .await
+}
+
+/// Open the native/runtime harness WebSocket of `session` on `machine` through the hub.
+pub async fn connect_harness(
+    state: &SharedState,
+    machine: &str,
+    session: &str,
+    after_seq: Option<i64>,
+    principal: &Principal,
+) -> ApiResult<RemoteTerminal> {
+    let path = match after_seq.filter(|&seq| seq > 0) {
+        Some(seq) => format!("/api/sessions/{session}/ws?after_seq={seq}"),
+        None => format!("/api/sessions/{session}/ws"),
+    };
+    connect_ws(state, machine, &path, principal).await
 }
 
 fn to_remote(m: Message) -> Option<tungstenite::Message> {

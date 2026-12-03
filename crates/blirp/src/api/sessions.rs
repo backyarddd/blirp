@@ -145,7 +145,7 @@ fn continuation_machine(
 
 /// The machine a session runs on when that is not this one.
 pub(super) async fn remote_machine(s: &SharedState, id: &str) -> ApiResult<Option<String>> {
-    if s.terminals.get(id).is_some() {
+    if s.terminals.get(id).is_some() || s.harness.get_live(id).is_some() {
         return Ok(None);
     }
     crate::sync::remote_machine_of(s, id).await
@@ -289,7 +289,7 @@ async fn remove(
         }
         return Ok(resp);
     }
-    if s.terminals.get(&id).is_some() {
+    if s.terminals.get(&id).is_some() || s.harness.get_live(&id).is_some() {
         return Err(ApiError::conflict(
             "session_live",
             "the session is running; stop it first",

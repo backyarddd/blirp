@@ -298,6 +298,10 @@ impl Daemon {
         crate::sessions::mark_detached(&state)?;
         crate::memory::distill::Distiller::start(state.clone());
         crate::uploads::start_pruning(state.clone());
+        let mcp_state = state.clone();
+        tokio::spawn(async move {
+            mcp_state.harness.sync_mcp().await;
+        });
 
         let app = crate::api::router(state.clone());
         let mut server_shutdown = shutdown_rx.clone();
@@ -310,6 +314,9 @@ impl Daemon {
                 })
                 .await
         });
+
+        let webhook_shutdown = shutdown_rx.clone();
+        spawn_webhook_watcher(state.clone(), webhook_shutdown);
 
         let monitor_state = state.clone();
         let mut monitor_shutdown = shutdown_rx;
@@ -333,7 +340,7 @@ impl Daemon {
                                 tracing::warn!(error = %e, "queueing events for replication failed");
                             }
                             st.keep_awake.update(
-                                st.terminals.all().len(),
+                                st.terminals.all().len() + st.harness.live_count(),
                                 st.config().keep_awake(),
                                 std::time::Instant::now(),
                             );
@@ -397,6 +404,7 @@ impl Daemon {
             t.kill_for_shutdown();
         }
         let _ = self.shutdown_tx.send(true);
+        self.state.harness.shutdown_all().await;
         crate::sync::stop(&self.state).await;
         if let Some(ingest) = self.ingest {
             ingest.shutdown().await;
@@ -426,6 +434,116 @@ impl Daemon {
         tracing::info!("blirp daemon stopped");
         Ok(())
     }
+}
+
+/// Background task watching `ServerEvent` session status transitions and
+/// dispatching fire-and-forget webhook alerts when `harness.webhook_url` is set.
+fn spawn_webhook_watcher(state: SharedState, mut shutdown_rx: watch::Receiver<bool>) {
+    let mut rx = state.events.subscribe();
+    tokio::spawn(async move {
+        let mut last_status: HashMap<String, SessionStatus> = HashMap::new();
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(blirp_core::model::ServerEvent::SessionCreated { session }) => {
+                            last_status.insert(session.id, session.status);
+                        }
+                        Ok(blirp_core::model::ServerEvent::SessionDeleted { session_id }) => {
+                            last_status.remove(&session_id);
+                        }
+                        Ok(blirp_core::model::ServerEvent::SessionUpdated { session }) => {
+                            let prev = last_status.insert(session.id.clone(), session.status);
+                            if !matches!(
+                                session.status,
+                                SessionStatus::Waiting | SessionStatus::Completed | SessionStatus::Failed
+                            ) || prev == Some(session.status)
+                            {
+                                continue;
+                            }
+                            let url = state
+                                .config()
+                                .harness
+                                .webhook_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                                .map(str::to_string);
+                            let Some(url) = url else {
+                                continue;
+                            };
+                            let Ok(parsed) = reqwest::Url::parse(&url) else {
+                                tracing::warn!("webhook URL is invalid; skipping notification");
+                                continue;
+                            };
+                            let raw_title = session
+                                .title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&session.agent);
+                            let title = blirp_core::redact::redact(raw_title).into_owned();
+                            let status = session.status.as_str().to_string();
+                            let message = format!("[blirp] {title} is {status}");
+                            let payload = serde_json::json!({
+                                "event": "session_status",
+                                "session_id": session.id,
+                                "title": title,
+                                "status": status,
+                                "machine_id": session.machine_id,
+                                "text": message,
+                                "content": message,
+                            });
+                            tokio::spawn(async move {
+                                let (host, addrs) = match blirp_agent::tools::web::resolve_and_validate_url(&parsed).await {
+                                    Ok(resolved) => resolved,
+                                    Err(_) => {
+                                        tracing::warn!("webhook URL blocked by SSRF validation");
+                                        return;
+                                    }
+                                };
+                                let http = match reqwest::Client::builder()
+                                    .timeout(Duration::from_secs(5))
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .no_proxy()
+                                    .resolve_to_addrs(&host, &addrs)
+                                    .build()
+                                {
+                                    Ok(c) => c,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e.without_url(),
+                                            "building webhook HTTP client failed"
+                                        );
+                                        return;
+                                    }
+                                };
+                                match http.post(parsed).json(&payload).send().await {
+                                    Ok(resp) if !resp.status().is_success() => {
+                                        tracing::warn!(
+                                            status = %resp.status(),
+                                            "webhook notification returned non-success status"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e.without_url(),
+                                            "webhook notification failed"
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+    });
 }
 
 /// Wait for Ctrl+C, SIGTERM (unix) or console close/shutdown (Windows).
