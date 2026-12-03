@@ -26,6 +26,7 @@
   }
 
   let query = $state('');
+  let selectedProviderFilter = $state('all');
   let activeIndex = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
 
@@ -37,12 +38,21 @@
     inputEl?.focus();
   });
 
+  const providerTabs: ProviderInfo[] = $derived.by(() =>
+    [...(overview?.providers ?? [])]
+      .filter((p) => p.models.length > 0)
+      .sort((a, b) => Number(b.configured) - Number(a.configured)),
+  );
+
+  const activeProviderFilter = $derived(
+    selectedProviderFilter === 'all' || providerTabs.some((p) => p.id === selectedProviderFilter)
+      ? selectedProviderFilter
+      : 'all',
+  );
+
   const allRows: ModelRow[] = $derived.by(() => {
     const out: ModelRow[] = [];
-    const sortedProviders = [...(overview?.providers ?? [])].sort(
-      (a, b) => Number(b.configured) - Number(a.configured),
-    );
-    for (const p of sortedProviders) {
+    for (const p of providerTabs) {
       const group: 'api' | 'subscription' = p.kind === 'native_api' ? 'api' : 'subscription';
       for (const m of p.models) {
         out.push({ provider: p, model: m, group });
@@ -53,14 +63,16 @@
 
   const filtered: ModelRow[] = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return allRows;
-    return allRows.filter(
-      (r) =>
+    return allRows.filter((r) => {
+      if (activeProviderFilter !== 'all' && r.provider.id !== activeProviderFilter) return false;
+      if (!q) return true;
+      return (
         r.model.display_name.toLowerCase().includes(q) ||
         r.model.model_id.toLowerCase().includes(q) ||
         r.provider.display_name.toLowerCase().includes(q) ||
-        r.provider.id.toLowerCase().includes(q),
-    );
+        r.provider.id.toLowerCase().includes(q)
+      );
+    });
   });
 
   const apiRows = $derived(filtered.filter((r) => r.group === 'api'));
@@ -69,6 +81,7 @@
 
   $effect(() => {
     void query;
+    void activeProviderFilter;
     activeIndex = 0;
   });
 
@@ -113,7 +126,10 @@
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (ordered.length > 0) activeIndex = (activeIndex - 1 + ordered.length) % ordered.length;
-    } else if (e.key === 'Enter') {
+    } else if (
+      e.key === 'Enter' &&
+      !(e.target instanceof HTMLButtonElement || e.target instanceof HTMLAnchorElement)
+    ) {
       e.preventDefault();
       const target = ordered[activeIndex];
       if (target) choose(target);
@@ -136,6 +152,42 @@
     />
     <kbd>Esc</kbd>
   </div>
+
+  {#if providerTabs.length > 0}
+    <div class="provider-tabs" role="tablist" aria-label="Filter by harness or provider">
+      <button
+        type="button"
+        role="tab"
+        class="prov-pill"
+        aria-selected={activeProviderFilter === 'all'}
+        class:active={activeProviderFilter === 'all'}
+        onclick={() => {
+          selectedProviderFilter = 'all';
+          inputEl?.focus();
+        }}
+      >
+        All
+      </button>
+      {#each providerTabs as p (p.id)}
+        <button
+          type="button"
+          role="tab"
+          class="prov-pill"
+          aria-selected={activeProviderFilter === p.id}
+          class:active={activeProviderFilter === p.id}
+          onclick={() => {
+            selectedProviderFilter = p.id;
+            inputEl?.focus();
+          }}
+        >
+          {#if p.configured}
+            <span class="ready-dot" aria-hidden="true"></span>
+          {/if}
+          <span>{p.display_name}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   <div class="scroll" role="listbox" aria-label="Models">
     {#if ordered.length === 0}
@@ -231,7 +283,7 @@
     left: 0;
     bottom: calc(100% + 6px);
     z-index: 46;
-    width: min(520px, calc(100vw - 32px));
+    width: min(520px, 100%);
     max-height: min(440px, 60vh);
     display: flex;
     flex-direction: column;
@@ -255,6 +307,57 @@
     font-size: 13px;
     outline: none;
     min-width: 0;
+  }
+  .provider-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex: none;
+  }
+  .provider-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .prov-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 0.08s ease,
+      border-color 0.08s ease,
+      color 0.08s ease;
+  }
+  .prov-pill:hover {
+    background: var(--panel-2);
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .prov-pill.active {
+    background: var(--selected);
+    border-color: var(--focus);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .ready-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--completed);
+    flex: none;
   }
   .scroll {
     flex: 1;

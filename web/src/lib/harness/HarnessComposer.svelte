@@ -1,11 +1,16 @@
 <script lang="ts">
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import AtSign from '@lucide/svelte/icons/at-sign';
-  import CornerDownLeft from '@lucide/svelte/icons/corner-down-left';
+  import Bot from '@lucide/svelte/icons/bot';
+  import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import Film from '@lucide/svelte/icons/film';
+  import Gauge from '@lucide/svelte/icons/gauge';
   import Mic from '@lucide/svelte/icons/mic';
   import MicOff from '@lucide/svelte/icons/mic-off';
   import Paperclip from '@lucide/svelte/icons/paperclip';
   import Play from '@lucide/svelte/icons/play';
+  import Shield from '@lucide/svelte/icons/shield';
+  import Sparkles from '@lucide/svelte/icons/sparkles';
   import Square from '@lucide/svelte/icons/square';
   import X from '@lucide/svelte/icons/x';
   import { api, errorMessage } from '../api/client';
@@ -208,7 +213,7 @@
     const el = textareaEl;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(200, Math.max(28, el.scrollHeight))}px`;
   });
 
   const allCommands: SlashCommand[] = $derived.by(() => {
@@ -410,11 +415,9 @@
       'Select model',
   );
 
-  // Segmented 20-block Context Window Meter
-  const BLOCKS = 20;
+  // Linear Context Window Meter
   const ctxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
   const ctxPct = $derived(ctxLimit > 0 ? Math.min(100, Math.round((stream.contextUsed / ctxLimit) * 100)) : 0);
-  const filledBlocks = $derived(ctxLimit > 0 ? Math.min(BLOCKS, Math.round((ctxPct / 100) * BLOCKS)) : 0);
   const ctxTone = $derived(ctxPct >= 90 ? 'crit' : ctxPct >= 75 ? 'warn' : 'ok');
 
   const cacheHitPct = $derived.by(() => {
@@ -424,7 +427,7 @@
   });
 
   const ctxTooltip = $derived(
-    `Input: ${formatTokens(stream.tokensIn)} · Output: ${formatTokens(stream.tokensOut)} · Cache read: ${formatTokens(stream.cacheRead)} (${cacheHitPct}% hit) · Cache write: ${formatTokens(stream.cacheWrite)}`,
+    `${ctxLimit > 0 ? `Context: ${formatTokens(stream.contextUsed)} / ${formatTokens(ctxLimit)} (${ctxPct}%) · ` : ''}Input: ${formatTokens(stream.tokensIn)} · Output: ${formatTokens(stream.tokensOut)} · Cache read: ${formatTokens(stream.cacheRead)} (${cacheHitPct}% hit) · Cache write: ${formatTokens(stream.cacheWrite)}`,
   );
 
   function runSlashCommand(raw: string): boolean {
@@ -655,6 +658,16 @@
     await uploadFiles(files, folders);
   }
 
+  export function fillPrompt(text: string): void {
+    if (disabled) return;
+    draft = text;
+    caretPos = text.length;
+    requestAnimationFrame(() => {
+      textareaEl?.focus();
+      textareaEl?.setSelectionRange(text.length, text.length);
+    });
+  }
+
   async function uploadFiles(files: File[], folders = 0): Promise<void> {
     if (folders > 0) app.toast("Folders aren't supported; drop the files inside instead.");
     if (files.length === 0 || disabled) return;
@@ -757,162 +770,196 @@
   ondragleave={() => (dragOver = false)}
   ondrop={onDrop}
 >
-  {#if stream.queuedPrompts.length > 0 && live}
-    <div class="queue-strip" role="status">
-      <span class="mono small queue-tag">Queued ({stream.queuedPrompts.length})</span>
-      <span class="queue-text ellipsis small">{stream.queuedPrompts[0]}</span>
-      <span class="spacer"></span>
-      <button type="button" class="btn sm ghost" onclick={() => steerQueued(0)}>Steer now</button>
-      <button type="button" class="btn sm ghost" onclick={() => stream.removeQueuedPrompt(0)}>Remove</button>
-    </div>
-  {/if}
+  <div class="composer-inner">
+    {#if stream.queuedPrompts.length > 0 && live}
+      <div class="queue-strip" role="status">
+        <span class="mono small queue-tag">Queued ({stream.queuedPrompts.length})</span>
+        <span class="queue-text ellipsis small">{stream.queuedPrompts[0]}</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn sm ghost" onclick={() => steerQueued(0)}>Steer now</button>
+        <button type="button" class="btn sm ghost" onclick={() => stream.removeQueuedPrompt(0)}>Remove</button>
+      </div>
+    {/if}
 
-  {#if !live}
-    <div class="ended-bar">
-      <span class="muted small">Session has ended ({stream.status}).</span>
-      {#if app.control && canResume(session)}
-        <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
-          <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
-        </button>
-      {/if}
-    </div>
-  {:else}
-    <div class="prompt-frame">
-      {#if matchingCommands.length > 0}
-        <div class="slash-popup card" role="listbox" aria-label="Slash commands">
-          {#each matchingCommands as cmd, idx (cmd.name)}
-            <button
-              type="button"
-              class="slash-item"
-              class:active={idx === cmdIndex}
-              role="option"
-              aria-selected={idx === cmdIndex}
-              onmouseenter={() => (cmdIndex = idx)}
-              onclick={() => {
-                if (cmd.prompt && cmd.prompt.includes('$ARGUMENTS')) {
-                  draft = `${cmd.name} `;
-                  caretPos = draft.length;
-                } else {
-                  draft = '';
-                  runSlashCommand(cmd.name);
-                }
-                textareaEl?.focus();
-              }}
-            >
-              <span class="slash-left">
-                <span class="mono slash-name">{cmd.usage}</span>
-                {#if cmd.source}
-                  <span class="badge mono cmd-src">{cmd.source}</span>
-                {/if}
-              </span>
-              <span class="faint small ellipsis">{cmd.desc}</span>
-            </button>
-          {/each}
-        </div>
-      {:else if mentionMatch && mentionItems.length > 0}
-        <div class="slash-popup mention-popup card" role="listbox" aria-label="Mention suggestions">
-          {#each mentionItems as item, idx (item.kind + ':' + item.value)}
-            <button
-              type="button"
-              class="slash-item"
-              class:active={idx === mentionIndex}
-              role="option"
-              aria-selected={idx === mentionIndex}
-              onmouseenter={() => (mentionIndex = idx)}
-              onclick={() => insertMention(item)}
-            >
-              <span class="slash-left ellipsis">
-                <AtSign size={11} class="faint" aria-hidden="true" />
-                <span class="mono slash-name ellipsis">{item.label}</span>
-                <span class="badge mono cmd-src">{item.kind}</span>
-              </span>
-              {#if item.detail}
-                <span class="faint small ellipsis">{item.detail}</span>
-              {/if}
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#if attachments.length > 0}
-        <div class="att-list">
-          {#each attachments as att, idx (att.path + idx)}
-            {#if att.kind === 'image' && att.previewUrl}
-              <div class="att-thumb">
-                <button
-                  type="button"
-                  class="thumb-open"
-                  title="Preview {att.name}"
-                  onclick={() =>
-                    onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'image' })}
-                >
-                  <img src={att.previewUrl} alt={att.name} />
-                </button>
-                <span class="att-meta mono ellipsis" title={att.name}>
-                  {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
-                </span>
-                <button
-                  type="button"
-                  class="att-rm thumb-rm"
-                  aria-label="Remove {att.name}"
-                  onclick={() => removeAttachment(idx)}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            {:else if att.kind === 'video' && att.previewUrl}
-              <div class="att-thumb video">
-                <button
-                  type="button"
-                  class="thumb-open"
-                  title="Preview video {att.name}"
-                  onclick={() =>
-                    onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'video' })}
-                >
-                  <!-- svelte-ignore a11y_media_has_caption -->
-                  <video src={att.previewUrl} muted preload="metadata" playsinline></video>
-                  <span class="vid-badge"><Film size={11} aria-hidden="true" /></span>
-                </button>
-                <span class="att-meta mono ellipsis" title={att.name}>
-                  {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
-                </span>
-                <button
-                  type="button"
-                  class="att-rm thumb-rm"
-                  aria-label="Remove {att.name}"
-                  onclick={() => removeAttachment(idx)}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            {:else}
-              <span class="att-chip mono">
-                <Paperclip size={11} aria-hidden="true" />
-                <span class="ellipsis">{att.name}</span>
-                {#if att.size > 0}<span class="faint">{formatFileSize(att.size)}</span>{/if}
-                <button
-                  type="button"
-                  class="att-rm"
-                  aria-label="Remove {att.name}"
-                  onclick={() => removeAttachment(idx)}
-                >
-                  <X size={11} />
-                </button>
-              </span>
+    {#if !live}
+      <div class="ended-bar">
+        <span class="muted small">Session has ended ({stream.status}).</span>
+        <div class="ended-actions">
+          <button
+            type="button"
+            class="ctrl-pill"
+            title="Toggle subagents (Alt+Left)"
+            onclick={ontoggleagents}
+          >
+            <Bot size={12} aria-hidden="true" />
+            <span>Agents</span>
+            {#if stream.subagents.length > 0}
+              <span class="sub-cnt num">{stream.subagents.length}</span>
             {/if}
-          {/each}
+          </button>
+          {#if ctxLimit > 0 || stream.contextUsed > 0}
+            <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
+              <span class="ctx-track" aria-label="Context usage {ctxPct}%">
+                <span class="ctx-fill" style:width="{ctxPct}%"></span>
+              </span>
+              <span class="ctx-num num">{ctxPct}%</span>
+            </div>
+          {/if}
+          {#if app.control && canResume(session)}
+            <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
+              <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
+            </button>
+          {/if}
         </div>
-      {/if}
+      </div>
+    {:else}
+      <div class="prompt-frame">
+        {#if modelPickerOpen && !disabled}
+          <ModelPicker
+            {overview}
+            providerId={stream.providerId || session.provider_id || ''}
+            modelId={stream.modelId || session.model_id || ''}
+            initialQuery={modelPickerQuery}
+            onselect={(pid, mid) => stream.switchModel(pid, mid)}
+            onclose={() => {
+              modelPickerQuery = '';
+              onmodelpickertoggle(false);
+            }}
+          />
+        {/if}
+        {#if matchingCommands.length > 0}
+          <div class="slash-popup card" role="listbox" aria-label="Slash commands">
+            {#each matchingCommands as cmd, idx (cmd.name)}
+              <button
+                type="button"
+                class="slash-item"
+                class:active={idx === cmdIndex}
+                role="option"
+                aria-selected={idx === cmdIndex}
+                onmouseenter={() => (cmdIndex = idx)}
+                onclick={() => {
+                  if (cmd.prompt && cmd.prompt.includes('$ARGUMENTS')) {
+                    draft = `${cmd.name} `;
+                    caretPos = draft.length;
+                  } else {
+                    draft = '';
+                    runSlashCommand(cmd.name);
+                  }
+                  textareaEl?.focus();
+                }}
+              >
+                <span class="slash-left">
+                  <span class="mono slash-name">{cmd.usage}</span>
+                  {#if cmd.source}
+                    <span class="badge mono cmd-src">{cmd.source}</span>
+                  {/if}
+                </span>
+                <span class="faint small ellipsis">{cmd.desc}</span>
+              </button>
+            {/each}
+          </div>
+        {:else if mentionMatch && mentionItems.length > 0}
+          <div class="slash-popup mention-popup card" role="listbox" aria-label="Mention suggestions">
+            {#each mentionItems as item, idx (item.kind + ':' + item.value)}
+              <button
+                type="button"
+                class="slash-item"
+                class:active={idx === mentionIndex}
+                role="option"
+                aria-selected={idx === mentionIndex}
+                onmouseenter={() => (mentionIndex = idx)}
+                onclick={() => insertMention(item)}
+              >
+                <span class="slash-left ellipsis">
+                  <AtSign size={11} class="faint" aria-hidden="true" />
+                  <span class="mono slash-name ellipsis">{item.label}</span>
+                  <span class="badge mono cmd-src">{item.kind}</span>
+                </span>
+                {#if item.detail}
+                  <span class="faint small ellipsis">{item.detail}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
 
-      <div class="input-row">
-        <span class="caret mono" aria-hidden="true">&gt;</span>
+        {#if attachments.length > 0}
+          <div class="att-list">
+            {#each attachments as att, idx (att.path + idx)}
+              {#if att.kind === 'image' && att.previewUrl}
+                <div class="att-thumb">
+                  <button
+                    type="button"
+                    class="thumb-open"
+                    title="Preview {att.name}"
+                    onclick={() =>
+                      onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'image' })}
+                  >
+                    <img src={att.previewUrl} alt={att.name} />
+                  </button>
+                  <span class="att-meta mono ellipsis" title={att.name}>
+                    {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
+                  </span>
+                  <button
+                    type="button"
+                    class="att-rm thumb-rm"
+                    aria-label="Remove {att.name}"
+                    onclick={() => removeAttachment(idx)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              {:else if att.kind === 'video' && att.previewUrl}
+                <div class="att-thumb video">
+                  <button
+                    type="button"
+                    class="thumb-open"
+                    title="Preview video {att.name}"
+                    onclick={() =>
+                      onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'video' })}
+                  >
+                    <!-- svelte-ignore a11y_media_has_caption -->
+                    <video src={att.previewUrl} muted preload="metadata" playsinline></video>
+                    <span class="vid-badge"><Film size={11} aria-hidden="true" /></span>
+                  </button>
+                  <span class="att-meta mono ellipsis" title={att.name}>
+                    {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
+                  </span>
+                  <button
+                    type="button"
+                    class="att-rm thumb-rm"
+                    aria-label="Remove {att.name}"
+                    onclick={() => removeAttachment(idx)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              {:else}
+                <span class="att-chip mono">
+                  <Paperclip size={11} aria-hidden="true" />
+                  <span class="ellipsis">{att.name}</span>
+                  {#if att.size > 0}<span class="faint">{formatFileSize(att.size)}</span>{/if}
+                  <button
+                    type="button"
+                    class="att-rm"
+                    aria-label="Remove {att.name}"
+                    onclick={() => removeAttachment(idx)}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+
         <textarea
           bind:this={textareaEl}
           class="prompt-input"
           rows="1"
           bind:value={draft}
           {disabled}
-          placeholder='Try "fix typecheck errors", @ to mention files, or / for commands'
+          placeholder="Ask anything, @ to mention files, or / for commands…"
           aria-label="Prompt input"
           oninput={syncCaret}
           onclick={syncCaret}
@@ -920,197 +967,173 @@
           onkeydown={onKeydown}
           onpaste={onPaste}
         ></textarea>
-        <div class="input-actions">
-          <input
-            bind:this={fileInputEl}
-            type="file"
-            multiple
-            class="sr-only"
-            onchange={(e) => {
-              const fl = e.currentTarget.files;
-              if (fl && fl.length > 0) void uploadFiles(Array.from(fl));
-              e.currentTarget.value = '';
-            }}
-          />
-          {#if speechCtor}
+
+        <div class="composer-bar">
+          <div class="bar-left">
             <button
               type="button"
-              class="icon-btn sm mic-btn"
-              class:listening
-              title={listening ? 'Stop voice dictation' : 'Voice dictation'}
-              aria-label={listening ? 'Stop voice dictation' : 'Voice dictation'}
-              aria-pressed={listening}
+              class="ctrl-pill model-pill"
               {disabled}
-              onclick={toggleVoice}
+              aria-expanded={modelPickerOpen}
+              title="Switch model or provider (Ctrl+M / /model)"
+              onclick={() => onmodelpickertoggle(!modelPickerOpen)}
             >
-              {#if listening}<MicOff size={14} />{:else}<Mic size={14} />{/if}
+              <Sparkles size={12} aria-hidden="true" />
+              <span class="ellipsis">{modelDisplayName}</span>
+              <ChevronDown size={12} class="faint" aria-hidden="true" />
             </button>
-          {/if}
-          <button
-            type="button"
-            class="icon-btn sm"
-            title="Attach files"
-            aria-label="Attach files"
-            disabled={disabled || uploading}
-            onclick={() => fileInputEl?.click()}
-          >
-            <Paperclip size={14} />
-          </button>
 
-          {#if stream.isWorking}
             <button
               type="button"
-              class="btn sm danger stop-btn"
-              title="Cancel active turn"
-              disabled={!app.control || stream.readonly}
-              onclick={() => stream.cancelTurn()}
+              class="ctrl-pill"
+              {disabled}
+              title="Cycle reasoning effort (/effort)"
+              onclick={cycleEffort}
             >
-              <Square size={10} fill="currentColor" aria-hidden="true" />Stop
+              <Gauge size={12} aria-hidden="true" />
+              <span>{stream.effort}</span>
             </button>
-          {/if}
 
-          <button
-            type="button"
-            class="btn sm primary send-btn"
-            title={stream.isWorking ? `Enter to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer` : 'Send prompt (Enter)'}
-            disabled={disabled || (!draft.trim() && attachments.length === 0)}
-            onclick={() => submit(false)}
-          >
-            <CornerDownLeft size={12} aria-hidden="true" />
-            <span>{stream.isWorking ? 'Queue' : 'Send'}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
+            <button
+              type="button"
+              class="ctrl-pill perm-pill"
+              class:bypass={stream.permissionMode === 'bypass'}
+              {disabled}
+              title="Cycle permission mode (Shift+Tab)"
+              onclick={cyclePermission}
+            >
+              <Shield size={12} aria-hidden="true" />
+              <span>{permissionLabel(stream.permissionMode)}</span>
+            </button>
 
-  <div class="hud">
-    <div class="hud-row">
-      <div class="hud-left">
-        <div class="model-anchor">
-          <button
-            type="button"
-            class="hud-btn model-btn mono"
-            disabled={disabled}
-            aria-expanded={modelPickerOpen}
-            title="Switch model or provider (/model)"
-            onclick={() => onmodelpickertoggle(!modelPickerOpen)}
-          >
-            <span class="diamond" aria-hidden="true">◆</span>
-            <span class="ellipsis">{modelDisplayName}</span>
-          </button>
-          {#if modelPickerOpen}
-            <ModelPicker
-              {overview}
-              providerId={stream.providerId || session.provider_id || ''}
-              modelId={stream.modelId || session.model_id || ''}
-              initialQuery={modelPickerQuery}
-              onselect={(pid, mid) => stream.switchModel(pid, mid)}
-              onclose={() => {
-                modelPickerQuery = '';
-                onmodelpickertoggle(false);
+            <button
+              type="button"
+              class="ctrl-pill"
+              title="Toggle subagents (Alt+Left)"
+              onclick={ontoggleagents}
+            >
+              <Bot size={12} aria-hidden="true" />
+              <span>Agents</span>
+              {#if stream.subagents.length > 0}
+                <span class="sub-cnt num">{stream.subagents.length}</span>
+              {/if}
+            </button>
+          </div>
+
+          <div class="bar-right">
+            <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
+              <span class="ctx-track" aria-label="Context usage {ctxPct}%">
+                <span class="ctx-fill" style:width="{ctxPct}%"></span>
+              </span>
+              <span class="ctx-num num">{ctxPct}%</span>
+              {#if ctxPct >= 75 && live && app.control && !stream.readonly}
+                <button
+                  type="button"
+                  class="compact-chip"
+                  onclick={() => {
+                    stream.compact(null);
+                    app.toast('Compacting context…', 'info');
+                  }}
+                >
+                  Compact
+                </button>
+              {/if}
+            </div>
+
+            <input
+              bind:this={fileInputEl}
+              type="file"
+              multiple
+              class="sr-only"
+              onchange={(e) => {
+                const fl = e.currentTarget.files;
+                if (fl && fl.length > 0) void uploadFiles(Array.from(fl));
+                e.currentTarget.value = '';
               }}
             />
-          {/if}
-        </div>
-
-        <span class="pipe" aria-hidden="true">|</span>
-
-        <div class="ctx-meter tone-{ctxTone}" title={ctxTooltip}>
-          <span class="blocks" aria-label="Context usage {ctxPct}%">
-            {#each Array.from({ length: BLOCKS }) as _, idx (idx)}
-              <span class="blk" class:filled={idx < filledBlocks}></span>
-            {/each}
-          </span>
-          <span class="mono num ctx-num">
-            {ctxPct}%
-            {#if ctxLimit > 0}
-              <span class="faint">| {formatTokens(stream.contextUsed)} / {formatTokens(ctxLimit)}</span>
+            {#if speechCtor}
+              <button
+                type="button"
+                class="icon-btn sm mic-btn"
+                class:listening
+                title={listening ? 'Stop voice dictation' : 'Voice dictation'}
+                aria-label={listening ? 'Stop voice dictation' : 'Voice dictation'}
+                aria-pressed={listening}
+                {disabled}
+                onclick={toggleVoice}
+              >
+                {#if listening}<MicOff size={14} />{:else}<Mic size={14} />{/if}
+              </button>
             {/if}
-          </span>
-          {#if ctxPct >= 75 && live && app.control && !stream.readonly}
             <button
               type="button"
-              class="compact-chip mono"
-              onclick={() => {
-                stream.compact(null);
-                app.toast('Compacting context…', 'info');
-              }}
+              class="icon-btn sm"
+              title="Attach files"
+              aria-label="Attach files"
+              disabled={disabled || uploading}
+              onclick={() => fileInputEl?.click()}
             >
-              Compact
+              <Paperclip size={14} />
             </button>
-          {/if}
+
+            {#if stream.isWorking}
+              <button
+                type="button"
+                class="btn sm danger stop-btn"
+                title="Cancel active turn"
+                disabled={!app.control || stream.readonly}
+                onclick={() => stream.cancelTurn()}
+              >
+                <Square size={10} fill="currentColor" aria-hidden="true" />Stop
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="btn sm primary send-btn"
+              title={stream.isWorking ? `Enter to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer` : 'Send prompt (Enter)'}
+              disabled={disabled || (!draft.trim() && attachments.length === 0)}
+              onclick={() => submit(false)}
+            >
+              <ArrowUp size={13} aria-hidden="true" />
+              <span>{stream.isWorking ? 'Queue' : 'Send'}</span>
+            </button>
+          </div>
         </div>
       </div>
-
-      <button
-        type="button"
-        class="hud-btn effort-btn mono"
-        {disabled}
-        title="Cycle reasoning effort (/effort)"
-        onclick={cycleEffort}
-      >
-        <span class="ef-dot" aria-hidden="true">•</span>
-        <span>{stream.effort}</span>
-        <span class="faint">· /effort</span>
-      </button>
-    </div>
-
-    <div class="hud-row secondary">
-      <div class="hud-left">
-        <button
-          type="button"
-          class="perm-btn mono"
-          class:bypass={stream.permissionMode === 'bypass'}
-          {disabled}
-          title="Click or press Shift+Tab to cycle permission mode"
-          onclick={cyclePermission}
-        >
-          {#if stream.permissionMode === 'bypass'}
-            <span>▸▸ bypass permissions on</span>
-          {:else}
-            <span>{permissionLabel(stream.permissionMode)}</span>
-          {/if}
-          <span class="faint">(shift+tab to cycle)</span>
-        </button>
-
-        <span class="faint" aria-hidden="true">·</span>
-
-        <button
-          type="button"
-          class="agents-btn mono"
-          title="Toggle subagent switcher (Alt+Left)"
-          onclick={ontoggleagents}
-        >
-          <span>← {session.parent_session_id ? 'parent / agents' : 'for agents'}</span>
-          {#if stream.subagents.length > 0}
-            <span class="sub-cnt num">{stream.subagents.length}</span>
-          {/if}
-        </button>
-      </div>
-    </div>
+    {/if}
   </div>
 </div>
 
 <style>
   .composer-shell {
     flex: none;
-    background: var(--panel);
+    background: var(--bg);
+    padding: 0 20px 14px;
     display: flex;
     flex-direction: column;
   }
+  .composer-inner {
+    width: 100%;
+    max-width: 880px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
   .composer-shell.drag-over .prompt-frame {
-    background: color-mix(in srgb, var(--focus) 7%, var(--panel));
-    border-top-color: var(--focus);
-    border-bottom-color: var(--focus);
+    background: color-mix(in srgb, var(--focus) 7%, var(--panel-2));
+    border-color: var(--focus);
   }
   .queue-strip {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 4px 12px;
-    border-top: 1px solid var(--border);
-    background: var(--panel-2);
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel);
+    box-shadow: var(--shadow);
   }
   .queue-tag {
     font-weight: 600;
@@ -1125,26 +1148,42 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    flex-wrap: wrap;
     padding: 10px 14px;
-    border-top: 1px solid var(--border);
-    border-bottom: 1px solid var(--border);
+    border: 1px solid var(--border);
+    border-radius: 10px;
     background: var(--panel-2);
+    box-shadow: var(--shadow);
+  }
+  .ended-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .prompt-frame {
     position: relative;
-    border-top: 1px solid var(--border);
-    border-bottom: 1px solid var(--border);
-    padding: 8px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 10px 12px 8px;
     display: grid;
     gap: 6px;
-    background: var(--panel);
+    background: var(--panel-2);
+    box-shadow: var(--shadow);
+    transition:
+      border-color 0.14s ease,
+      box-shadow 0.14s ease;
+  }
+  .prompt-frame:focus-within {
+    border-color: color-mix(in srgb, var(--focus) 55%, var(--border-strong));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 14%, transparent);
   }
   .slash-popup {
     position: absolute;
-    left: 12px;
-    right: 12px;
-    bottom: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);
     z-index: 40;
     max-width: 520px;
     max-height: 260px;
@@ -1201,7 +1240,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    padding-left: 18px;
   }
   .att-chip {
     display: inline-flex;
@@ -1211,7 +1249,7 @@
     padding: 2px 6px;
     border-radius: var(--radius-xs);
     border: 1px solid var(--border-strong);
-    background: var(--panel-2);
+    background: var(--panel);
     font-size: 11.5px;
   }
   .att-rm {
@@ -1233,7 +1271,7 @@
     width: 112px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--panel-2);
+    background: var(--panel);
     overflow: hidden;
   }
   .thumb-open {
@@ -1287,181 +1325,89 @@
     color: #fff;
   }
 
-  .input-row {
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-  }
-  .caret {
-    color: var(--text-2);
-    font-weight: 700;
-    line-height: 24px;
-    user-select: none;
-    flex: none;
-  }
   .prompt-input {
-    flex: 1;
+    width: 100%;
     min-width: 0;
-    min-height: 24px;
+    min-height: 28px;
     max-height: 200px;
-    padding: 2px 0;
+    padding: 2px 2px 6px;
     border: 0;
     background: transparent;
     resize: none;
     outline: none;
-    font-size: 13.5px;
-    line-height: 1.45;
+    font-size: 14px;
+    line-height: 1.5;
     color: var(--text);
   }
   .prompt-input::placeholder {
     color: var(--text-3);
   }
-  .input-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex: none;
-  }
-  .send-btn,
-  .stop-btn {
-    height: 26px;
-    padding: 0 9px;
-    font-size: 12px;
-  }
 
-  /* Telemetry HUD */
-  .hud {
-    padding: 6px 12px 8px;
-    background: var(--panel-2);
-    display: grid;
-    gap: 4px;
-    font-size: 11.5px;
-  }
-  .hud-row {
+  .composer-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .hud-left {
-    display: flex;
-    align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--hairline-soft);
+  }
+  .bar-left,
+  .bar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
     min-width: 0;
   }
-  .model-anchor {
-    position: relative;
-  }
-  .hud-btn {
+  .ctrl-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 2px 6px;
-    margin: -2px -6px;
-    border: 0;
-    border-radius: var(--radius-xs);
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: 999px;
     background: transparent;
-    color: var(--text);
-    font-size: 11.5px;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    max-width: 240px;
+    max-width: 220px;
+    white-space: nowrap;
+    transition:
+      background-color 0.12s ease,
+      border-color 0.12s ease,
+      color 0.12s ease;
   }
-  .hud-btn:hover:not(:disabled) {
-    background: var(--panel-3);
+  .ctrl-pill:hover:not(:disabled) {
+    background: var(--panel);
+    border-color: var(--border);
+    color: var(--text);
   }
-  .hud-btn:disabled {
-    opacity: 0.6;
+  .ctrl-pill:disabled {
+    opacity: 0.55;
     cursor: default;
   }
-  .diamond {
-    color: var(--focus);
-    font-size: 10px;
-  }
-  .pipe {
-    color: var(--border-strong);
-  }
-  .ctx-meter {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-  }
-  .blocks {
-    display: inline-flex;
-    align-items: center;
-    gap: 1.5px;
-  }
-  .blk {
-    width: 4px;
-    height: 10px;
-    border-radius: 1px;
-    background: var(--panel-3);
-    border: 1px solid var(--hairline-soft);
-  }
-  .ctx-meter.tone-ok .blk.filled {
-    background: var(--text-2);
-    border-color: var(--text-2);
-  }
-  .ctx-meter.tone-warn .blk.filled {
-    background: var(--waiting);
-    border-color: var(--waiting);
-  }
-  .ctx-meter.tone-crit .blk.filled {
-    background: var(--failed);
-    border-color: var(--failed);
-  }
-  .ctx-num {
-    font-size: 11.5px;
-    color: var(--text-2);
-    white-space: nowrap;
-  }
-  .ctx-meter.tone-warn .ctx-num {
-    color: var(--waiting);
-  }
-  .ctx-meter.tone-crit .ctx-num {
-    color: var(--failed);
-  }
-  .compact-chip {
-    height: 18px;
-    padding: 0 6px;
-    border: 1px solid var(--border-strong);
-    border-radius: 999px;
+  .model-pill {
     background: var(--panel);
+    border-color: var(--border);
     color: var(--text);
-    font-size: 10.5px;
-    cursor: pointer;
   }
-  .compact-chip:hover {
-    border-color: var(--focus);
-    color: var(--focus);
-  }
-  .ef-dot {
-    color: var(--text-3);
-  }
-  .perm-btn,
-  .agents-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 1px 4px;
-    margin: -1px -4px;
-    border: 0;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-2);
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-  .perm-btn:hover:not(:disabled),
-  .agents-btn:hover {
+  .model-pill:hover:not(:disabled) {
+    border-color: var(--border-strong);
     background: var(--panel-3);
-    color: var(--text);
   }
-  .perm-btn.bypass {
+  .perm-pill.bypass {
     color: var(--accent);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
     font-weight: 600;
+  }
+  .perm-pill.bypass:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .sub-cnt {
     display: inline-flex;
@@ -1471,9 +1417,81 @@
     height: 15px;
     padding: 0 4px;
     border-radius: 999px;
-    background: var(--focus);
-    color: #fff;
+    background: var(--primary);
+    color: var(--on-primary);
     font-size: 10px;
     font-weight: 600;
+  }
+
+  .ctx-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid var(--hairline-soft);
+  }
+  .ctx-track {
+    width: 48px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--panel-3);
+    overflow: hidden;
+    flex: none;
+  }
+  .ctx-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-2);
+    transition: width 0.2s ease;
+  }
+  .ctx-pill.tone-warn .ctx-fill {
+    background: var(--waiting);
+  }
+  .ctx-pill.tone-crit .ctx-fill {
+    background: var(--failed);
+  }
+  .ctx-num {
+    font-size: 11.5px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .ctx-pill.tone-warn .ctx-num {
+    color: var(--waiting);
+  }
+  .ctx-pill.tone-crit .ctx-num {
+    color: var(--failed);
+  }
+  .compact-chip {
+    height: 18px;
+    padding: 0 7px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--text);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .compact-chip:hover {
+    border-color: var(--focus);
+    color: var(--focus);
+  }
+
+  .send-btn,
+  .stop-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    font-size: 12px;
+  }
+
+  @media (max-width: 640px) {
+    .composer-shell {
+      padding: 0 10px 10px;
+    }
   }
 </style>

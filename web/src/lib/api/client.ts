@@ -234,7 +234,13 @@ export const api = {
     /** Another machine's answers are relayed through the hub. */
     health: (id: string) => request<Health>('GET', `/api/machines/${enc(id)}/health`),
     agents: (id: string) => request<AgentInfo[]>('GET', `/api/machines/${enc(id)}/agents`),
-    providers: (id: string) => request<ProvidersOverview>('GET', `/api/machines/${enc(id)}/providers`),
+    providers: (id: string, refresh = false) =>
+      request<ProvidersOverview>(
+        'GET',
+        `/api/machines/${enc(id)}/providers`,
+        undefined,
+        refresh ? { refresh: true } : undefined,
+      ),
     /** Folders (never files) inside that machine's home; `path` is absolute, empty for home. */
     dirs: (id: string, path: string, hidden: boolean) =>
       request<MachineDirs>('GET', `/api/machines/${enc(id)}/dirs`, undefined, { path, hidden }),
@@ -423,7 +429,8 @@ export const api = {
   /** Cross-project/machine sessions currently awaiting approval or user input. */
   attention: (): Promise<AttentionItem[]> => request<AttentionItem[]>('GET', '/api/attention'),
   providers: {
-    list: () => request<ProvidersOverview>('GET', '/api/providers'),
+    list: (refresh = false) =>
+      request<ProvidersOverview>('GET', '/api/providers', undefined, refresh ? { refresh: true } : undefined),
     setSecret: (id: string, body: SetProviderSecret) =>
       request<ProviderInfo>('PUT', `/api/providers/${enc(id)}/secret`, body),
     clearSecret: (id: string) => request<ProviderInfo>('DELETE', `/api/providers/${enc(id)}/secret`),

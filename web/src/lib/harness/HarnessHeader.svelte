@@ -1,6 +1,11 @@
 <script lang="ts">
+  import FileDiff from '@lucide/svelte/icons/file-diff';
   import GitBranch from '@lucide/svelte/icons/git-branch';
-  import Minus from '@lucide/svelte/icons/minus';
+  import Layers from '@lucide/svelte/icons/layers';
+  import ListTodo from '@lucide/svelte/icons/list-todo';
+  import PanelRightClose from '@lucide/svelte/icons/panel-right-close';
+  import ScrollText from '@lucide/svelte/icons/scroll-text';
+  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
   import type { Session } from '../api/types.gen';
   import { sessionStatusInfo } from '../status';
   import { formatElapsed } from '../time';
@@ -17,6 +22,7 @@
     stream: HarnessStreamStore;
     verbose: boolean;
     activeDrawer: DrawerTab | null;
+    canSwitchModel?: boolean;
     ontoggleverbose: () => void;
     ontoggledrawer: (tab: DrawerTab) => void;
     onopenmodelpicker?: () => void;
@@ -28,6 +34,7 @@
     stream,
     verbose,
     activeDrawer,
+    canSwitchModel = true,
     ontoggleverbose,
     ontoggledrawer,
     onopenmodelpicker,
@@ -69,7 +76,7 @@
       type="button"
       class="pill-btn verb"
       aria-pressed={verbose}
-      title={verbose ? 'Verbose stream: showing every tool call (click for compact)' : 'Compact stream: grouping read/search calls (click for full)'}
+      title={verbose ? 'Verbose stream: showing every tool call (click for compact)' : 'Compact stream: grouping read/search calls (click for verbose)'}
       onclick={ontoggleverbose}
     >
       <span
@@ -77,38 +84,38 @@
         class:pulse={statusMeta.pulse}
         aria-hidden="true"
       ></span>
-      <span class="mono">{verbose ? 'full' : 'compact'}</span>
+      <span>{verbose ? 'Verbose' : 'Compact'}</span>
     </button>
 
-    <span class="sep" aria-hidden="true">·</span>
-
-    <span class="metric mono num" title="Session API cost">{formatCost(stream.costUsd)}</span>
-
-    <span class="sep" aria-hidden="true">·</span>
-
-    <span
-      class="metric mono num"
-      class:active={stream.isWorking}
-      title={stream.isWorking ? 'Active turn elapsed time' : 'Idle'}
+    <button
+      type="button"
+      class="engine-badge"
+      class:clickable-badge={canSwitchModel}
+      disabled={!canSwitchModel}
+      title={canSwitchModel ? 'Switch model or provider (Ctrl+M / /model)' : `${engineLabel}${stream.modelId ? ` · ${stream.modelId}` : ''}`}
+      onclick={() => onopenmodelpicker?.()}
     >
-      {turnElapsed}
-    </span>
+      {engineLabel}{stream.modelId ? ` · ${stream.modelId}` : ''}
+    </button>
 
     {#if session.branch || session.worktree}
-      <span class="branch mono ellipsis" title={session.worktree ? `Worktree: ${session.worktree}` : `Branch: ${session.branch}`}>
+      <span class="branch ellipsis" title={session.worktree ? `Worktree: ${session.worktree}` : `Branch: ${session.branch}`}>
         <GitBranch size={11} aria-hidden="true" />
         <span class="ellipsis">{session.branch ?? 'worktree'}</span>
       </span>
     {/if}
 
-    <button
-      type="button"
-      class="engine-badge mono clickable-badge"
-      title="Switch model or provider (Ctrl+M / /model)"
-      onclick={() => onopenmodelpicker?.()}
-    >
-      {engineLabel}{stream.modelId ? ` · ${stream.modelId}` : ''}
-    </button>
+    <div class="metrics" aria-label="Session telemetry">
+      <span class="metric num" title="Session API cost">{formatCost(stream.costUsd)}</span>
+      <span class="metric-dot" aria-hidden="true">·</span>
+      <span
+        class="metric num"
+        class:active={stream.isWorking}
+        title={stream.isWorking ? 'Active turn elapsed time' : 'Idle'}
+      >
+        {turnElapsed}
+      </span>
+    </div>
 
     {#if stream.conn === 'reconnecting'}
       <span class="conn-pill warn">Reconnecting…</span>
@@ -127,9 +134,10 @@
       aria-pressed={activeDrawer === 'review'}
       onclick={() => ontoggledrawer('review')}
     >
+      <FileDiff size={13} aria-hidden="true" />
       <span>Review</span>
       {#if stream.changedFilesCount > 0}
-        <span class="cnt mono num">{stream.changedFilesCount}</span>
+        <span class="cnt num">{stream.changedFilesCount}</span>
       {/if}
     </button>
 
@@ -140,9 +148,10 @@
       aria-pressed={activeDrawer === 'audit'}
       onclick={() => ontoggledrawer('audit')}
     >
+      <ScrollText size={13} aria-hidden="true" />
       <span>Audit</span>
       {#if stream.auditLog.length > 0}
-        <span class="cnt mono num">{stream.auditLog.length}</span>
+        <span class="cnt num">{stream.auditLog.length}</span>
       {/if}
     </button>
 
@@ -153,9 +162,10 @@
       aria-pressed={activeDrawer === 'board'}
       onclick={() => ontoggledrawer('board')}
     >
+      <ListTodo size={13} aria-hidden="true" />
       <span>Board</span>
       {#if boardBadge > 0}
-        <span class="cnt mono num">{boardBadge}</span>
+        <span class="cnt num">{boardBadge}</span>
       {/if}
     </button>
 
@@ -166,6 +176,7 @@
       aria-pressed={activeDrawer === 'details'}
       onclick={() => ontoggledrawer('details')}
     >
+      <SlidersHorizontal size={13} aria-hidden="true" />
       <span>Details</span>
     </button>
 
@@ -176,7 +187,11 @@
       aria-label={activeDrawer ? 'Close drawer' : 'Toggle compact stream'}
       onclick={oncollapse}
     >
-      <Minus size={12} aria-hidden="true" />
+      {#if activeDrawer}
+        <PanelRightClose size={13} aria-hidden="true" />
+      {:else}
+        <Layers size={13} aria-hidden="true" />
+      {/if}
     </button>
   </div>
 </header>
@@ -186,11 +201,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 5px 10px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-2);
-    min-height: 32px;
+    gap: 10px;
+    padding: 7px 16px;
+    border-bottom: 1px solid var(--hairline-soft);
+    background: var(--bg);
+    min-height: 38px;
     flex: none;
     overflow-x: auto;
     scrollbar-width: none;
@@ -210,13 +225,13 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 22px;
-    padding: 0 8px;
+    height: 24px;
+    padding: 0 9px;
     border: 1px solid var(--border);
     border-radius: 999px;
     background: var(--panel);
     color: var(--text);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     transition:
@@ -225,7 +240,7 @@
   }
   .pill-btn:hover {
     border-color: var(--border-strong);
-    background: var(--panel-3);
+    background: var(--panel-2);
   }
   .dot {
     width: 7px;
@@ -254,7 +269,17 @@
   .tone-detached {
     background: var(--detached);
   }
-  .sep {
+  .metrics {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--hairline-soft);
+  }
+  .metric-dot {
     color: var(--text-3);
     font-size: 11px;
   }
@@ -272,42 +297,49 @@
     align-items: center;
     gap: 4px;
     max-width: 170px;
-    height: 20px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
     background: var(--panel);
     border: 1px solid var(--border);
     color: var(--text-2);
-    font-size: 11px;
+    font-size: 11.5px;
   }
   .engine-badge {
     display: inline-flex;
     align-items: center;
-    height: 20px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
     border: 1px solid var(--border);
-    background: var(--panel-3);
+    background: var(--panel);
     color: var(--text-2);
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    max-width: 220px;
+    font-size: 11.5px;
+    font-weight: 500;
+    max-width: 240px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .engine-badge:disabled {
+    cursor: default;
+    opacity: 0.85;
+  }
   .clickable-badge {
     cursor: pointer;
-    transition: border-color 0.1s ease, color 0.1s ease;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
   }
   .clickable-badge:hover {
     border-color: var(--border-strong);
+    background: var(--panel-2);
     color: var(--text);
   }
   .conn-pill {
     font-size: 11px;
-    padding: 1px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--idle-bg);
     color: var(--text-2);
@@ -320,23 +352,23 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 22px;
-    padding: 0 8px;
+    height: 26px;
+    padding: 0 9px;
     border: 1px solid transparent;
-    border-radius: var(--radius-xs);
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
     transition:
-      background-color 0.1s ease,
-      color 0.1s ease,
-      border-color 0.1s ease;
+      background-color 0.12s ease,
+      color 0.12s ease,
+      border-color 0.12s ease;
   }
   .tab-btn:hover {
-    background: var(--panel);
+    background: var(--panel-2);
     color: var(--text);
   }
   .tab-btn.on {
@@ -344,26 +376,32 @@
     border-color: var(--border-strong);
     color: var(--text);
     font-weight: 600;
+    box-shadow: var(--shadow);
   }
   .cnt {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 15px;
-    height: 15px;
+    min-width: 16px;
+    height: 16px;
     padding: 0 4px;
     border-radius: 999px;
     background: var(--panel-3);
     color: var(--text-2);
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 600;
   }
   .tab-btn.on .cnt {
-    background: var(--focus);
-    color: #fff;
+    background: var(--primary);
+    color: var(--on-primary);
   }
   .collapse-btn {
-    padding: 0 5px;
+    padding: 0 6px;
     border-color: var(--border);
+    background: var(--panel);
+  }
+  .collapse-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--panel-2);
   }
 </style>

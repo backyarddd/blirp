@@ -6,10 +6,13 @@
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import FileCode from '@lucide/svelte/icons/file-code';
+  import Folder from '@lucide/svelte/icons/folder';
+  import GitBranch from '@lucide/svelte/icons/git-branch';
   import MessageSquare from '@lucide/svelte/icons/message-square';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import Send from '@lucide/svelte/icons/send';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import Sparkles from '@lucide/svelte/icons/sparkles';
   import Split from '@lucide/svelte/icons/split';
   import TerminalIcon from '@lucide/svelte/icons/terminal';
   import X from '@lucide/svelte/icons/x';
@@ -21,6 +24,7 @@
   import { dialogs } from '../dialogs.svelte';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
+  import { isLive } from '../status';
   import { formatTime } from '../time';
   import { ansiClasses, ansiInlineStyle, parseAnsi } from './ansi';
   import { extractMediaPaths } from './media';
@@ -43,9 +47,26 @@
     oncloseagentsbar: () => void;
     onreverted?: () => void;
     onopenmedia?: (item: LightboxItem) => void;
+    onquickprompt?: (prompt: string) => void;
   }
 
-  let { session, stream, verbose, showAgentsBar, oncloseagentsbar, onreverted, onopenmedia }: Props = $props();
+  let {
+    session,
+    stream,
+    verbose,
+    showAgentsBar,
+    oncloseagentsbar,
+    onreverted,
+    onopenmedia,
+    onquickprompt,
+  }: Props = $props();
+
+  const QUICK_PROMPTS: readonly string[] = [
+    'Explain this codebase architecture',
+    'Review uncommitted git changes',
+    'Run tests and diagnose failures',
+    'Find recent TODOs or edge cases',
+  ];
 
   function onAssistantClick(e: MouseEvent): void {
     const target = e.target as HTMLElement | null;
@@ -367,24 +388,49 @@
   {/if}
 
   <div class="stream" bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
-    {#if entries.length === 0}
-      <div class="welcome">
-        <div class="welcome-line mono">
-          <span class="prompt-glyph">&gt;</span>
-          <span class="welcome-title">{stream.modelId || session.model_id || 'Native Harness'}</span>
-          {#if stream.providerId || session.provider_id}
-            <span class="faint">({stream.providerId || session.provider_id})</span>
+    <div class="stream-inner">
+      {#if entries.length === 0}
+        <div class="welcome">
+          <div class="welcome-icon" aria-hidden="true">
+            <Sparkles size={20} />
+          </div>
+          <div class="welcome-head">
+            <h2 class="welcome-title">{stream.modelId || session.model_id || 'Native Harness'}</h2>
+            {#if stream.providerId || session.provider_id}
+              <span class="provider-pill">{stream.providerId || session.provider_id}</span>
+            {/if}
+          </div>
+          <div class="welcome-meta">
+            <span class="meta-chip" title={session.cwd}>
+              <Folder size={12} aria-hidden="true" />
+              <span class="ellipsis">{session.cwd}</span>
+            </span>
+            {#if session.branch}
+              <span class="meta-chip" title="Branch: {session.branch}">
+                <GitBranch size={12} aria-hidden="true" />
+                <span class="ellipsis">{session.branch}</span>
+              </span>
+            {/if}
+          </div>
+          {#if app.control && !stream.readonly}
+            <div class="quick-grid">
+              {#each QUICK_PROMPTS as prompt (prompt)}
+                <button
+                  type="button"
+                  class="quick-card"
+                  disabled={!isLive(stream.status)}
+                  onclick={() => onquickprompt?.(prompt)}
+                >
+                  <span>{prompt}</span>
+                </button>
+              {/each}
+            </div>
           {/if}
+          <p class="welcome-hint">
+            Type <code class="mono">/</code> for slash commands or <code class="mono">@</code> to reference project files.
+          </p>
         </div>
-        <div class="welcome-meta mono small faint">
-          <span>cwd: {session.cwd}</span>
-          {#if session.branch}<span>· branch: {session.branch}</span>{/if}
-        </div>
-        <p class="muted small welcome-hint">
-          Send a task below or type <code class="mono">/</code> for slash commands (<code class="mono">/model</code>, <code class="mono">/effort</code>, <code class="mono">/compact</code>, <code class="mono">/terminal</code>).
-        </p>
-      </div>
-    {:else}
+      {:else}
       {#each entries as entry (entry.kind === 'item' ? entry.item.id : entry.id)}
         {#if entry.kind === 'tool_group'}
           {@const open = expandedGroups.has(entry.id)}
@@ -440,7 +486,6 @@
           {@const u = entry.item}
           <div class="user-prompt">
             <div class="user-head">
-              <span class="prompt-glyph mono">&gt;</span>
               <span class="user-text">{u.text}</span>
               {#if app.control && !stream.readonly && u.turnSeq >= 0}
                 <div class="rewind-anchor">
@@ -781,12 +826,13 @@
       {/each}
     {/if}
 
-    {#if stream.isWorking && entries.length > 0 && !hasActiveThinking}
-      <div class="working-foot mono small faint">
-        <span class="spin-dot"></span>
-        <span>Working…</span>
-      </div>
-    {/if}
+      {#if stream.isWorking && entries.length > 0 && !hasActiveThinking}
+        <div class="working-foot mono small faint">
+          <span class="spin-dot"></span>
+          <span>Working…</span>
+        </div>
+      {/if}
+    </div>
   </div>
 
   {#if !pinnedToBottom}
@@ -797,7 +843,8 @@
 
   {#if stream.pendingApprovals.length > 0}
     <div class="approvals-dock" role="region" aria-label="Pending tool approvals">
-      {#each stream.pendingApprovals as ap (ap.request_id)}
+      <div class="approvals-inner">
+        {#each stream.pendingApprovals as ap (ap.request_id)}
         {#if ap.tool === 'ask_user'}
           <div class="approval-card question-card">
             <div class="ap-head">
@@ -901,6 +948,7 @@
           </div>
         {/if}
       {/each}
+      </div>
     </div>
   {/if}
 </div>
@@ -912,7 +960,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: var(--panel);
+    background: var(--bg);
   }
   .agents-bar {
     display: flex;
@@ -971,82 +1019,169 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
-    padding: 14px 16px 20px;
+    padding: 20px 20px 24px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+  }
+  .stream-inner {
+    width: 100%;
+    max-width: 880px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    flex: 1;
   }
 
   .welcome {
-    padding: 20px 4px;
+    margin: auto;
+    width: 100%;
+    max-width: 580px;
+    padding: 32px 12px;
     display: grid;
-    gap: 6px;
-    max-width: 680px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    justify-items: center;
+    text-align: center;
   }
-  .welcome-line {
+  .welcome-icon {
+    width: 40px;
+    height: 40px;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    display: grid;
+    place-items: center;
+    box-shadow: var(--shadow);
+  }
+  .welcome-head {
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
-    font-size: 14px;
+    flex-wrap: wrap;
   }
   .welcome-title {
+    margin: 0;
+    font-size: 18px;
     font-weight: 600;
+    color: var(--text);
+    letter-spacing: -0.015em;
+  }
+  .provider-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
   }
   .welcome-meta {
     display: flex;
+    align-items: center;
+    justify-content: center;
     flex-wrap: wrap;
     gap: 6px;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text-2);
+    font-size: 11.5px;
+  }
+  .meta-chip :global(svg) {
+    flex: none;
+  }
+  .quick-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    width: 100%;
+    margin-top: 4px;
+  }
+  .quick-card {
+    display: flex;
+    align-items: center;
+    text-align: left;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel);
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .quick-card:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--panel-2);
+    color: var(--text);
+  }
+  .quick-card:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
   .welcome-hint {
-    margin: 4px 0 0;
-  }
-
-  .prompt-glyph {
-    color: var(--accent);
-    font-weight: 700;
-    flex: none;
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-3);
   }
 
   .user-prompt {
-    padding: 9px 10px;
-    border-top: 1px solid var(--border);
-    border-bottom: 1px solid var(--border);
+    padding: 12px 14px;
+    border: 1px solid var(--border);
     background: var(--panel-2);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-lg);
     display: grid;
-    gap: 6px;
+    gap: 8px;
+    box-shadow: var(--shadow);
   }
   .user-head {
     display: flex;
-    align-items: baseline;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
   }
   .user-text {
     flex: 1;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    font-size: 14px;
+    line-height: 1.5;
     font-weight: 500;
+    color: var(--text);
   }
   .ts {
     font-size: 10.5px;
     flex: none;
+    padding-top: 3px;
   }
   .attach-row {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    padding-left: 16px;
-  }
-  .attach-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border);
-    background: var(--panel);
-    font-size: 11px;
-    color: var(--text-2);
   }
 
   .thinking-block {
@@ -1087,8 +1222,9 @@
 
   .assistant-block {
     position: relative;
-    padding: 2px 2px;
-    font-size: 13.5px;
+    padding: 2px 4px;
+    font-size: 14px;
+    line-height: 1.62;
   }
   .asst-tools {
     position: absolute;
@@ -1177,9 +1313,10 @@
   /* Diff cards */
   .diff-card {
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     overflow: hidden;
     background: var(--panel);
+    box-shadow: var(--shadow);
   }
   .diff-card.reverted {
     opacity: 0.6;
@@ -1270,9 +1407,10 @@
   /* Shell cards */
   .shell-card {
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     overflow: hidden;
     background: var(--panel);
+    box-shadow: var(--shadow);
   }
   .shell-head {
     display: flex;
@@ -1463,10 +1601,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 10px;
+    padding: 8px 12px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--panel-2);
+    border-radius: var(--radius);
+    background: var(--panel);
+    box-shadow: var(--shadow);
   }
 
   .error-strip {
@@ -1515,21 +1654,27 @@
   /* Inline approvals */
   .approvals-dock {
     flex: none;
-    border-top: 1px solid var(--border-strong);
-    background: var(--panel-2);
-    padding: 10px 14px;
-    display: grid;
-    gap: 8px;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+    padding: 10px 20px;
     max-height: 45%;
     overflow: auto;
+  }
+  .approvals-inner {
+    width: 100%;
+    max-width: 880px;
+    margin: 0 auto;
+    display: grid;
+    gap: 8px;
   }
   .approval-card {
     display: grid;
     gap: 7px;
     padding: 10px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
     background: var(--panel);
+    box-shadow: var(--shadow);
   }
   .approval-card.risk-high {
     border-color: color-mix(in srgb, var(--failed) 55%, var(--border));
@@ -1645,4 +1790,16 @@
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-magenta) { color: #dcbcff; }
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-cyan) { color: #7fe0e8; }
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-white) { color: #ffffff; }
+
+  @media (max-width: 640px) {
+    .stream {
+      padding: 12px 12px 16px;
+    }
+    .approvals-dock {
+      padding: 8px 12px;
+    }
+    .quick-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
 </style>

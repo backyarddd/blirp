@@ -1,5 +1,11 @@
 <script lang="ts">
+  import Brain from '@lucide/svelte/icons/brain';
+  import Cpu from '@lucide/svelte/icons/cpu';
   import GitBranch from '@lucide/svelte/icons/git-branch';
+  import Info from '@lucide/svelte/icons/info';
+  import Laptop from '@lucide/svelte/icons/laptop';
+  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
+  import Terminal from '@lucide/svelte/icons/terminal';
   import { api } from '../lib/api/client';
   import type { SettingsView } from '../lib/api/types.gen';
   import { Resource } from '../lib/resource.svelte';
@@ -15,13 +21,27 @@
 
   let { section }: { section: SettingsSection } = $props();
 
-  const SECTIONS: { id: SettingsSection; label: string }[] = [
-    { id: 'providers', label: 'Providers & Models' },
-    { id: 'agents', label: 'Legacy CLIs & Hooks' },
-    { id: 'memory', label: 'Memory' },
-    { id: 'sync', label: 'Machines & Sync' },
-    { id: 'appearance', label: 'Appearance' },
-    { id: 'about', label: 'About' },
+  type NavIcon = typeof Cpu;
+  type NavItem = { id: SettingsSection; label: string; icon: NavIcon };
+  type NavGroup = { title: string; items: NavItem[] };
+
+  const NAV_GROUPS: NavGroup[] = [
+    {
+      title: 'Workspace',
+      items: [
+        { id: 'providers', label: 'Providers & Models', icon: Cpu },
+        { id: 'agents', label: 'CLI Hooks & Terminal', icon: Terminal },
+        { id: 'memory', label: 'Memory', icon: Brain },
+        { id: 'sync', label: 'Machines & Sync', icon: Laptop },
+      ],
+    },
+    {
+      title: 'Preferences',
+      items: [
+        { id: 'appearance', label: 'Appearance', icon: SlidersHorizontal },
+        { id: 'about', label: 'About', icon: Info },
+      ],
+    },
   ];
 
   const settings = new Resource(() => api.settings.get());
@@ -29,6 +49,7 @@
     void settings.load();
   });
 
+  const activeSection = $derived(section === 'portal' ? 'sync' : section);
   const needsSettings = $derived(
     section === 'providers' || section === 'agents' || section === 'memory' || section === 'portal' || section === 'sync',
   );
@@ -42,20 +63,30 @@
   <div class="page-inner layout">
     <nav class="nav" aria-label="Settings sections">
       <h1 class="page-title">Settings</h1>
-      <ul>
-        {#each SECTIONS as s (s.id)}
-          <li>
-            <a href={href.settings(s.id)} aria-current={s.id === (section === 'portal' ? 'sync' : section) ? 'page' : undefined}
-              >{s.label}</a
-            >
-          </li>
+      <ul class="nav-list">
+        {#each NAV_GROUPS as group, gi (group.title)}
+          <li class="nav-group-label" class:first={gi === 0} role="presentation">{group.title}</li>
+          {#each group.items as s (s.id)}
+            {@const Icon = s.icon}
+            <li>
+              <a href={href.settings(s.id)} aria-current={s.id === activeSection ? 'page' : undefined}>
+                <Icon size={15} class="nav-icon" aria-hidden="true" />
+                <span>{s.label}</span>
+              </a>
+            </li>
+          {/each}
         {/each}
         <li class="nav-sep" role="presentation"></li>
         <li>
-          <a href={href.worktrees()} class="ext-link"><GitBranch size={14} aria-hidden="true" /><span>Worktrees</span></a>
+          <a href={href.worktrees()} class="ext-link">
+            <GitBranch size={15} class="nav-icon" aria-hidden="true" />
+            <span>Worktrees</span>
+          </a>
         </li>
       </ul>
-      <p class="version faint small" data-testid="settings-version">blirp {app.health?.version ?? __APP_VERSION__}</p>
+      <div class="nav-foot">
+        <span class="version mono" data-testid="settings-version">blirp {app.health?.version ?? __APP_VERSION__}</span>
+      </div>
     </nav>
     <div class="content">
       {#if needsSettings}
@@ -85,21 +116,38 @@
 <style>
   .layout {
     display: grid;
-    grid-template-columns: 210px minmax(0, 1fr);
-    gap: 24px;
+    grid-template-columns: 224px minmax(0, 1fr);
+    gap: 28px;
     align-items: start;
   }
-  .nav ul {
+  .nav {
+    position: sticky;
+    top: 16px;
+    min-width: 0;
+  }
+  .nav-list {
     list-style: none;
-    margin: 12px 0 0;
+    margin: 14px 0 0;
     padding: 0;
     display: grid;
     gap: 2px;
   }
+  .nav-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    padding: 12px 10px 4px;
+    user-select: none;
+  }
+  .nav-group-label.first {
+    padding-top: 2px;
+  }
   .nav a {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     padding: 7px 10px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
@@ -112,48 +160,95 @@
       color 0.12s ease,
       border-color 0.12s ease;
   }
+  .nav a :global(.nav-icon) {
+    flex: none;
+    color: var(--text-3);
+    transition: color 0.12s ease;
+  }
   .nav a:hover {
     background: var(--panel);
     color: var(--text);
+  }
+  .nav a:hover :global(.nav-icon) {
+    color: var(--text-2);
   }
   .nav a[aria-current='page'] {
     background: var(--panel);
     color: var(--text);
     font-weight: 600;
     border-color: var(--border);
+    box-shadow: var(--shadow);
+  }
+  .nav a[aria-current='page'] :global(.nav-icon) {
+    color: var(--text);
   }
   .nav-sep {
     height: 1px;
-    margin: 6px 10px;
+    margin: 8px 10px;
     background: var(--border);
   }
+  .nav-foot {
+    margin: 14px 10px 0;
+  }
   .version {
-    margin: 12px 10px 0;
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text-3);
+    font-size: 11px;
   }
   .content {
     display: grid;
     gap: 16px;
+    max-width: 840px;
     min-width: 0;
   }
   @media (max-width: 760px) {
     .layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: 12px;
+      gap: 14px;
     }
-    .nav ul {
+    .nav {
+      position: static;
+    }
+    .nav-list {
       display: flex;
       overflow-x: auto;
-      margin-top: 4px;
-      gap: 4px;
+      margin-top: 8px;
+      padding-bottom: 2px;
+      gap: 6px;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .nav-list::-webkit-scrollbar {
+      display: none;
+    }
+    .nav-group-label,
+    .nav-sep,
+    .nav-foot {
+      display: none;
+    }
+    .nav li {
+      flex: none;
     }
     .nav a {
       white-space: nowrap;
+      padding: 6px 10px;
+      font-size: 13px;
+      border-radius: 999px;
+      border-color: var(--border);
+      background: var(--panel);
     }
-    .nav-sep {
-      display: none;
+    .nav a[aria-current='page'] {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--on-primary);
     }
-    .version {
-      display: none;
+    .nav a[aria-current='page'] :global(.nav-icon) {
+      color: var(--on-primary);
     }
   }
 </style>

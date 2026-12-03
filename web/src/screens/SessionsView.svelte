@@ -7,7 +7,7 @@
   import { closePane, followRoute } from '../lib/panes';
   import { navigate } from '../lib/router.svelte';
   import { href } from '../lib/router';
-  import { sessionTitle } from '../lib/status';
+  import { isHarnessSession, sessionTitle } from '../lib/status';
   import SessionSidebar from '../lib/components/SessionSidebar.svelte';
   import SessionToolbar from '../lib/components/SessionToolbar.svelte';
   import CompactionHint from '../lib/components/CompactionHint.svelte';
@@ -30,6 +30,7 @@
 
   // Two or more sessions tiled side by side; the routed one is the focused pane.
   const split = $derived(sessionId !== null && app.panes.length >= 2 && app.panes.includes(sessionId));
+  const isSingleHarness = $derived(!split && Boolean(session && isHarnessSession(session)));
   // A session opened while split (sidebar click) takes the focused pane's place.
   let prevRouted: string | null = null;
   $effect(() => {
@@ -117,7 +118,7 @@
     <button type="button" class="scrim" aria-label="Close sessions list" onclick={() => (app.sidebarOpen = false)}></button>
   {/if}
 
-  <section class="main">
+  <section class="main" class:harness-canvas={isSingleHarness}>
     <div class="bar">
       <button type="button" class="icon-btn drawer-btn" aria-label="Show sessions list" onclick={() => (app.sidebarOpen = true)}>
         <Menu size={18} />
@@ -157,7 +158,7 @@
       {#key session.id}<CompactionHint {session} />{/key}
     {/if}
 
-    <div class="frame card" class:split>
+    <div class="frame" class:card={!isSingleHarness && !split} class:split class:harness-frame={isSingleHarness}>
       {#if split}
         <div class="split-strip" role="tablist" aria-label="Split panes ({app.panes.length} open)">
           <span class="faint small split-label">{app.panes.length} panes:</span>
@@ -268,6 +269,16 @@
     min-height: 0;
     padding: 12px 16px 16px;
   }
+  .main.harness-canvas {
+    padding: 0;
+    gap: 0;
+  }
+  .main.harness-canvas > .bar {
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+    min-height: 44px;
+  }
   .bar {
     display: flex;
     align-items: center;
@@ -298,6 +309,12 @@
     min-height: 0;
     overflow: hidden;
     position: relative;
+  }
+  .frame.harness-frame {
+    border: 0;
+    border-radius: 0;
+    background: var(--bg);
+    box-shadow: none;
   }
   .frame.split {
     background: none;
@@ -429,8 +446,17 @@
     .main {
       padding: 8px;
     }
+    .main.harness-canvas {
+      padding: 0;
+    }
+    .main.harness-canvas > .bar {
+      padding: 6px 10px;
+    }
     .frame {
       border-radius: 8px;
+    }
+    .frame.harness-frame {
+      border-radius: 0;
     }
     .split-strip {
       display: flex;

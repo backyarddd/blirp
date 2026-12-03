@@ -3,6 +3,7 @@
   import Cloud from '@lucide/svelte/icons/cloud';
   import Laptop from '@lucide/svelte/icons/laptop';
   import Monitor from '@lucide/svelte/icons/monitor';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import TerminalIcon from '@lucide/svelte/icons/terminal';
   import { api, errorMessage } from '../api/client';
@@ -54,18 +55,22 @@
   let defaultAgent: string | undefined;
 
   // Native harness configuration state
+  const CUSTOM_MODEL_VALUE = '__custom__';
   let localProvidersOverview = $state.raw<ProvidersOverview | null>(null);
   let remoteProvidersOverview = $state.raw<ProvidersOverview | null>(null);
   let providersLoading = $state(false);
+  let refreshingProviders = $state(false);
   let providersError: string | null = $state(null);
   let providerId = $state('');
   let modelId = $state('');
+  let customModelMode = $state(false);
   let effort: EffortLevel = $state('medium');
   let permissionMode: PermissionMode = $state('ask');
   let presets: SessionPreset[] = $state.raw([]);
   let compareMode = $state(false);
   let secondProviderId = $state('');
   let secondModelId = $state('');
+  let secondCustomModelMode = $state(false);
 
   let formEl: HTMLFormElement | undefined = $state();
 
@@ -118,39 +123,82 @@
     ),
   );
   const selectedProvider: ProviderInfo | undefined = $derived(allProviders.find((p) => p.id === providerId));
+  const selectedProviderModels: ModelSpec[] = $derived(selectedProvider?.models ?? []);
   const selectedModel: ModelSpec | undefined = $derived(
-    selectedProvider?.models.find((m) => m.model_id === modelId),
+    selectedProviderModels.find((m) => m.model_id === modelId),
   );
   const availableEfforts = $derived(
     selectedModel && selectedModel.effort_levels.length > 0 ? selectedModel.effort_levels : EFFORT_ORDER,
   );
-  const selectedModelKey = $derived(providerId && modelId ? `${providerId}::${modelId}` : '');
   const secondProvider: ProviderInfo | undefined = $derived(allProviders.find((p) => p.id === secondProviderId));
-  const secondModelKey = $derived(secondProviderId && secondModelId ? `${secondProviderId}::${secondModelId}` : '');
+  const secondProviderModels: ModelSpec[] = $derived(secondProvider?.models ?? []);
 
-  function selectModelKey(key: string): void {
-    const sep = key.indexOf('::');
-    if (sep === -1) return;
-    const pid = key.slice(0, sep);
-    const mid = key.slice(sep + 2);
-    providerId = pid;
-    modelId = mid;
-    const p = allProviders.find((x) => x.id === pid);
+  function bestModelForProvider(pid: string, overview: ProvidersOverview | null): string {
+    const p = overview?.providers.find((x) => x.id === pid);
+    if (!p) return 'default';
+    if (overview && pid === overview.default_provider) {
+      const defMod = p.models.find((m) => m.model_id === overview.default_model);
+      if (defMod) return defMod.model_id;
+    }
+    return p.models[0]?.model_id ?? 'default';
+  }
+
+  function syncEffortForModel(p: ProviderInfo | undefined, mid: string): void {
     const m = p?.models.find((x) => x.model_id === mid);
     if (m && m.effort_levels.length > 0 && !m.effort_levels.includes(effort)) {
       effort = m.effort_levels[0] ?? 'medium';
     }
   }
 
-  function selectSecondModelKey(key: string): void {
-    const sep = key.indexOf('::');
-    if (sep === -1) return;
-    secondProviderId = key.slice(0, sep);
-    secondModelId = key.slice(sep + 2);
+  function selectProvider(pid: string): void {
+    providerId = pid;
+    customModelMode = false;
+    const nextModel = bestModelForProvider(pid, providersOverview);
+    modelId = nextModel;
+    const p = allProviders.find((x) => x.id === pid);
+    syncEffortForModel(p, nextModel);
+  }
+
+  function selectModel(val: string): void {
+    if (val === CUSTOM_MODEL_VALUE) {
+      customModelMode = true;
+      if (selectedProviderModels.some((m) => m.model_id === modelId) || modelId === 'default') {
+        modelId = '';
+      }
+      return;
+    }
+    customModelMode = false;
+    modelId = val;
+    syncEffortForModel(selectedProvider, val);
+  }
+
+  function selectSecondProvider(pid: string): void {
+    secondProviderId = pid;
+    secondCustomModelMode = false;
+    const p = allProviders.find((x) => x.id === pid);
+    if (!p) {
+      secondModelId = 'default';
+      return;
+    }
+    const alt = pid === providerId ? p.models.find((m) => m.model_id !== modelId) : undefined;
+    secondModelId = alt?.model_id ?? bestModelForProvider(pid, providersOverview);
+  }
+
+  function selectSecondModel(val: string): void {
+    if (val === CUSTOM_MODEL_VALUE) {
+      secondCustomModelMode = true;
+      if (secondProviderModels.some((m) => m.model_id === secondModelId) || secondModelId === 'default') {
+        secondModelId = '';
+      }
+      return;
+    }
+    secondCustomModelMode = false;
+    secondModelId = val;
   }
 
   function ensureSecondModel(): void {
     if (secondProviderId && secondModelId) return;
+    secondCustomModelMode = false;
     const candidates: { pid: string; mid: string; configured: boolean }[] = [];
     for (const p of allProviders) {
       for (const m of p.models) {
@@ -165,15 +213,64 @@
     if (pick) {
       secondProviderId = pick.pid;
       secondModelId = pick.mid;
+    } else if (allProviders[0]) {
+      secondProviderId = allProviders[0].id;
+      secondModelId = 'default';
     }
   }
 
   function applyPreset(preset: SessionPreset): void {
     providerId = preset.provider_id;
     modelId = preset.model_id;
+    const p = allProviders.find((x) => x.id === preset.provider_id);
+    customModelMode = Boolean(preset.model_id) && !(p?.models.some((m) => m.model_id === preset.model_id) ?? false);
     effort = preset.effort;
     permissionMode = preset.permission_mode;
     if (showWorktree) worktree = preset.worktree;
+  }
+
+  let refreshSeq = 0;
+  async function refreshProviders(): Promise<void> {
+    if (refreshingProviders) return;
+    refreshingProviders = true;
+    providersError = null;
+    const seq = ++refreshSeq;
+    const currentTarget = target;
+    try {
+      const overview = currentTarget
+        ? await api.machines.providers(currentTarget, true)
+        : await api.providers.list(true);
+      if (seq !== refreshSeq || currentTarget !== target) return;
+      if (currentTarget) {
+        remoteProvidersOverview = overview;
+      } else {
+        localProvidersOverview = overview;
+      }
+      const currentProv = overview.providers.find((p) => p.id === providerId);
+      if (!currentProv) {
+        pickDefaultHarnessModel(overview);
+      } else if (!customModelMode && !currentProv.models.some((m) => m.model_id === modelId)) {
+        modelId = bestModelForProvider(currentProv.id, overview);
+        syncEffortForModel(currentProv, modelId);
+      }
+      if (compareMode) {
+        const secProv = overview.providers.find((p) => p.id === secondProviderId);
+        if (!secProv) {
+          secondProviderId = '';
+          secondModelId = '';
+          ensureSecondModel();
+        } else if (!secondCustomModelMode && !secProv.models.some((m) => m.model_id === secondModelId)) {
+          secondModelId = bestModelForProvider(secProv.id, overview);
+        }
+      }
+    } catch (e) {
+      if (seq !== refreshSeq || currentTarget !== target) return;
+      providersError = currentTarget
+        ? `Could not refresh providers on ${app.machineName(currentTarget)}: ${errorMessage(e)}`
+        : errorMessage(e);
+    } finally {
+      if (seq === refreshSeq) refreshingProviders = false;
+    }
   }
 
   // Agents are detected on the machine that runs the session: another machine is asked through the hub.
@@ -288,12 +385,14 @@
       overview.providers.find((p) => p.id === overview.default_provider && p.configured && p.models.length > 0) ??
       overview.providers.find((p) => p.configured && p.models.length > 0) ??
       overview.providers.find((p) => p.id === overview.default_provider && p.models.length > 0) ??
-      overview.providers.find((p) => p.models.length > 0);
+      overview.providers.find((p) => p.models.length > 0) ??
+      overview.providers.find((p) => p.configured) ??
+      overview.providers[0];
     if (!defProv) return;
     providerId = defProv.id;
-    const defMod =
-      defProv.models.find((m) => m.model_id === overview.default_model) ?? defProv.models[0];
-    modelId = defMod?.model_id ?? '';
+    customModelMode = false;
+    modelId = bestModelForProvider(defProv.id, overview);
+    syncEffortForModel(defProv, modelId);
   }
 
   async function init(token: number): Promise<void> {
@@ -326,8 +425,14 @@
     bypass = false;
     presets = [];
     compareMode = false;
+    providerId = '';
+    modelId = '';
+    customModelMode = false;
     secondProviderId = '';
     secondModelId = '';
+    secondCustomModelMode = false;
+    ++refreshSeq;
+    refreshingProviders = false;
     remoteAgents = null;
     remoteProvidersOverview = null;
     providersError = null;
@@ -347,14 +452,14 @@
     ]);
     if (token !== opens) return;
     providersLoading = false;
-    if (overview) {
-      localProvidersOverview = overview;
-      pickDefaultHarnessModel(overview);
-    }
     if (settings?.config.harness) {
       effort = settings.config.harness.default_effort;
       permissionMode = settings.config.harness.default_permission_mode;
       presets = settings.config.harness.presets ?? [];
+    }
+    if (overview) {
+      localProvidersOverview = overview;
+      pickDefaultHarnessModel(overview);
     }
     // Defaults arrive after the dialog is usable; never overwrite a choice made meanwhile.
     defaultAgent = settings?.config.agents.default;
@@ -388,11 +493,20 @@
     remoteAgents = null;
     remoteAgentsError = null;
     remoteProvidersOverview = null;
+    providerId = '';
+    modelId = '';
+    secondProviderId = '';
+    secondModelId = '';
     providersError = null;
+    ++refreshSeq;
+    refreshingProviders = false;
+    customModelMode = false;
+    secondCustomModelMode = false;
     const mine = ++agentsSeq;
     if (id === '') {
       agent = installed.find((a) => a.id === agent)?.id ?? installed.find((a) => a.id === defaultAgent)?.id ?? installed[0]?.id ?? '';
       pickDefaultHarnessModel(localProvidersOverview);
+      if (compareMode) ensureSecondModel();
       return;
     }
     // A project without a folder there and nothing to clone: start from a folder on that machine.
@@ -415,6 +529,7 @@
     if (provRes.status === 'fulfilled') {
       remoteProvidersOverview = provRes.value;
       pickDefaultHarnessModel(provRes.value);
+      if (compareMode) ensureSecondModel();
     } else {
       providersError = `Could not load providers on ${app.machineName(id)}: ${errorMessage(provRes.reason)}`;
     }
@@ -462,10 +577,12 @@
     app.newSession = { open: false, projectId: null, machineId: null };
   }
 
+  const trimmedModelId = $derived(modelId.trim());
+  const trimmedSecondModelId = $derived(secondModelId.trim());
   const canSubmit = $derived(
     !submitting &&
       (engineTab === 'harness'
-        ? Boolean(providerId && modelId && (!compareMode || (secondProviderId && secondModelId)))
+        ? Boolean(providerId && trimmedModelId && (!compareMode || (secondProviderId && trimmedSecondModelId)))
         : Boolean(agent)),
   );
 
@@ -475,7 +592,7 @@
 
     let req: LaunchSession;
     if (engineTab === 'harness') {
-      if (!providerId || !modelId) {
+      if (!providerId || !trimmedModelId) {
         formError = 'Pick a provider and model.';
         return;
       }
@@ -483,7 +600,7 @@
         agent: providerId,
         engine_kind: selectedProvider?.engine_kind ?? 'native',
         provider_id: providerId,
-        model_id: modelId,
+        model_id: trimmedModelId,
         effort,
         permission_mode: permissionMode,
       };
@@ -537,7 +654,7 @@
     submitting = true;
     try {
       if (engineTab === 'harness' && compareMode) {
-        if (!secondProviderId || !secondModelId) {
+        if (!secondProviderId || !trimmedSecondModelId) {
           formError = 'Pick a second provider and model to compare.';
           return;
         }
@@ -550,7 +667,7 @@
           agent: secondProviderId,
           engine_kind: secondProvider?.engine_kind ?? 'native',
           provider_id: secondProviderId,
-          model_id: secondModelId,
+          model_id: trimmedSecondModelId,
           ...(showWorktree ? { worktree: true } : {}),
         };
         const [sA, sB] = await Promise.all([api.sessions.launch(reqA), api.sessions.launch(reqB)]);
@@ -892,42 +1009,99 @@
         </div>
       {/if}
 
-      <label class="field top">
-        <span>Provider &amp; Model{remote ? ` on ${targetName}` : ''}</span>
-        <select
-          class="select"
-          value={selectedModelKey}
-          required
-          onchange={(e) => selectModelKey(e.currentTarget.value)}
-        >
-          {#if providersLoading && allProviders.length === 0}
-            <option value="" disabled>Loading providers &amp; models{remote ? ` on ${targetName}` : ''}…</option>
-          {:else if allProviders.length === 0}
-            <option value="" disabled>{providersError ? 'Could not load providers' : 'No providers available'}</option>
-          {/if}
-          {#if subProviders.length > 0}
-            <optgroup label="Auto-Detected CLIs &amp; Subscriptions">
-              {#each subProviders as p (p.id)}
-                {#each p.models as m (m.model_id)}
-                  <option value="{p.id}::{m.model_id}">
-                    {p.display_name} · {m.display_name}{p.configured ? ' [Ready]' : ' [sign in needed]'}
+      <div class="provider-section top">
+        <div class="section-hdr">
+          <span class="section-title">Harness &amp; Model{remote ? ` on ${targetName}` : ''}</span>
+          <button
+            type="button"
+            class="btn sm refresh-btn"
+            title="Refresh installed CLIs and live model lists"
+            disabled={providersLoading || refreshingProviders}
+            onclick={() => void refreshProviders()}
+          >
+            <RefreshCw size={12} class={refreshingProviders ? 'spin' : ''} aria-hidden="true" />
+            <span>{refreshingProviders ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        <div class="provider-grid">
+          <div class="field">
+            <label class="label" for="ns-provider">Harness / Provider</label>
+            <select
+              id="ns-provider"
+              class="select"
+              value={providerId}
+              required
+              onchange={(e) => selectProvider(e.currentTarget.value)}
+            >
+              {#if providersLoading && allProviders.length === 0}
+                <option value="" disabled>Loading providers{remote ? ` on ${targetName}` : ''}…</option>
+              {:else if allProviders.length === 0}
+                <option value="" disabled>{providersError ? 'Could not load providers' : 'No providers available'}</option>
+              {/if}
+              {#if subProviders.length > 0}
+                <optgroup label="Auto-Detected CLIs &amp; Subscriptions">
+                  {#each subProviders as p (p.id)}
+                    <option value={p.id}>
+                      {p.display_name}{p.configured ? ' [Ready]' : ' [sign in needed]'}
+                    </option>
+                  {/each}
+                </optgroup>
+              {/if}
+              {#if apiProviders.length > 0}
+                <optgroup label="Direct APIs">
+                  {#each apiProviders as p (p.id)}
+                    <option value={p.id}>
+                      {p.display_name}{p.configured ? ' [Ready]' : ' [API key needed]'}
+                    </option>
+                  {/each}
+                </optgroup>
+              {/if}
+            </select>
+          </div>
+
+          <div class="field">
+            <label class="label" for="ns-model">Model</label>
+            <select
+              id="ns-model"
+              class="select"
+              value={customModelMode ? CUSTOM_MODEL_VALUE : modelId}
+              disabled={!providerId}
+              required
+              onchange={(e) => selectModel(e.currentTarget.value)}
+            >
+              {#if !providerId}
+                <option value="" disabled>{providersLoading ? 'Loading models…' : 'Select a provider first'}</option>
+              {:else}
+                {#if !customModelMode && modelId && !selectedProviderModels.some((m) => m.model_id === modelId)}
+                  <option value={modelId}>{modelId}</option>
+                {/if}
+                {#each selectedProviderModels as m (m.model_id)}
+                  <option value={m.model_id}>
+                    {m.display_name}{m.context_limit > 0 ? ` (${formatTokens(m.context_limit)})` : ''}
                   </option>
                 {/each}
-              {/each}
-            </optgroup>
-          {/if}
-          {#if apiProviders.length > 0}
-            <optgroup label="Direct APIs">
-              {#each apiProviders as p (p.id)}
-                {#each p.models as m (m.model_id)}
-                  <option value="{p.id}::{m.model_id}">
-                    {p.display_name} · {m.display_name} ({formatTokens(m.context_limit)}){p.configured ? ' [Ready]' : ' [API key needed]'}
-                  </option>
-                {/each}
-              {/each}
-            </optgroup>
-          {/if}
-        </select>
+                <option value={CUSTOM_MODEL_VALUE}>Custom model ID…</option>
+              {/if}
+            </select>
+          </div>
+        </div>
+
+        {#if customModelMode}
+          <div class="field custom-model-field">
+            <label class="label" for="ns-custom-model">Custom model ID</label>
+            <input
+              id="ns-custom-model"
+              class="input mono"
+              type="text"
+              bind:value={modelId}
+              placeholder="Enter model ID (e.g. claude-opus-4-1, o3, deepseek-chat)"
+              required
+              spellcheck="false"
+            />
+          </div>
+        {/if}
+
         {#if selectedProvider && !selectedProvider.configured}
           <span class="hint warn" role="alert">
             {selectedProvider.display_name} is not configured yet.
@@ -936,7 +1110,7 @@
         {:else if providersError}
           <span class="hint warn" role="alert">{providersError}</span>
         {/if}
-      </label>
+      </div>
 
       <label class="check field">
         <input
@@ -950,43 +1124,92 @@
       </label>
 
       {#if compareMode}
-        <label class="field">
-          <span>Second Provider &amp; Model{remote ? ` on ${targetName}` : ''}</span>
-          <select
-            class="select"
-            value={secondModelKey}
-            required
-            onchange={(e) => selectSecondModelKey(e.currentTarget.value)}
-          >
-            {#if subProviders.length > 0}
-              <optgroup label="Auto-Detected CLIs &amp; Subscriptions">
-                {#each subProviders as p (p.id)}
-                  {#each p.models as m (m.model_id)}
-                    <option value="{p.id}::{m.model_id}">
-                      {p.display_name} · {m.display_name}{p.configured ? ' [Ready]' : ' [sign in needed]'}
+        <div class="provider-section">
+          <div class="provider-grid">
+            <div class="field">
+              <label class="label" for="ns-second-provider">Second Harness / Provider{remote ? ` on ${targetName}` : ''}</label>
+              <select
+                id="ns-second-provider"
+                class="select"
+                value={secondProviderId}
+                required
+                onchange={(e) => selectSecondProvider(e.currentTarget.value)}
+              >
+                {#if subProviders.length > 0}
+                  <optgroup label="Auto-Detected CLIs &amp; Subscriptions">
+                    {#each subProviders as p (p.id)}
+                      <option value={p.id}>
+                        {p.display_name}{p.configured ? ' [Ready]' : ' [sign in needed]'}
+                      </option>
+                    {/each}
+                  </optgroup>
+                {/if}
+                {#if apiProviders.length > 0}
+                  <optgroup label="Direct APIs">
+                    {#each apiProviders as p (p.id)}
+                      <option value={p.id}>
+                        {p.display_name}{p.configured ? ' [Ready]' : ' [API key needed]'}
+                      </option>
+                    {/each}
+                  </optgroup>
+                {/if}
+              </select>
+            </div>
+
+            <div class="field">
+              <label class="label" for="ns-second-model">Second Model</label>
+              <select
+                id="ns-second-model"
+                class="select"
+                value={secondCustomModelMode ? CUSTOM_MODEL_VALUE : secondModelId}
+                disabled={!secondProviderId}
+                required
+                onchange={(e) => selectSecondModel(e.currentTarget.value)}
+              >
+                {#if !secondProviderId}
+                  <option value="" disabled>Select a provider first</option>
+                {:else}
+                  {#if !secondCustomModelMode && secondModelId && !secondProviderModels.some((m) => m.model_id === secondModelId)}
+                    <option value={secondModelId}>{secondModelId}</option>
+                  {/if}
+                  {#each secondProviderModels as m (m.model_id)}
+                    <option value={m.model_id}>
+                      {m.display_name}{m.context_limit > 0 ? ` (${formatTokens(m.context_limit)})` : ''}
                     </option>
                   {/each}
-                {/each}
-              </optgroup>
-            {/if}
-            {#if apiProviders.length > 0}
-              <optgroup label="Direct APIs">
-                {#each apiProviders as p (p.id)}
-                  {#each p.models as m (m.model_id)}
-                    <option value="{p.id}::{m.model_id}">
-                      {p.display_name} · {m.display_name} ({formatTokens(m.context_limit)}){p.configured ? ' [Ready]' : ' [API key needed]'}
-                    </option>
-                  {/each}
-                {/each}
-              </optgroup>
-            {/if}
-          </select>
+                  <option value={CUSTOM_MODEL_VALUE}>Custom model ID…</option>
+                {/if}
+              </select>
+            </div>
+          </div>
+
+          {#if secondCustomModelMode}
+            <div class="field custom-model-field">
+              <label class="label" for="ns-second-custom-model">Second custom model ID</label>
+              <input
+                id="ns-second-custom-model"
+                class="input mono"
+                type="text"
+                bind:value={secondModelId}
+                placeholder="Enter second model ID"
+                required
+                spellcheck="false"
+              />
+            </div>
+          {/if}
+
+          {#if secondProvider && !secondProvider.configured}
+            <span class="hint warn" role="alert">
+              {secondProvider.display_name} is not configured yet.
+              <a href={href.settings('providers')} onclick={close}>Configure in Settings &gt; Providers &amp; Models</a>
+            </span>
+          {/if}
           {#if showWorktree}
             <span class="hint">Both sessions launch in separate git worktrees side-by-side in Split View.</span>
           {:else}
             <span class="hint">Both sessions launch side-by-side in Split View with the same prompt.</span>
           {/if}
-        </label>
+        </div>
       {/if}
 
       <div class="harness-row">
@@ -1169,6 +1392,50 @@
   }
   .top-sm {
     margin: -4px 0 8px;
+  }
+  .provider-section {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-2);
+  }
+  .refresh-btn {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+  .refresh-btn :global(.spin) {
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .provider-grid .field,
+  .custom-model-field {
+    margin-bottom: 0;
+  }
+  @media (max-width: 540px) {
+    .provider-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
   .harness-row {
     display: flex;

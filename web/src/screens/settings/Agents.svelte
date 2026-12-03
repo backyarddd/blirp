@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GitBranch from '@lucide/svelte/icons/git-branch';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import { api } from '../../lib/api/client';
   import type { AgentInfo, AgentToken, Config, InjectMode, IntegrationState, SettingsView } from '../../lib/api/types.gen';
@@ -47,6 +48,11 @@
     flag: 'command-line flag',
     none: 'none (BLIRP_MEMORY_FILE only)',
   };
+
+  const sortedAgents = $derived([
+    ...app.agents.filter((a) => a.installed),
+    ...app.agents.filter((a) => !a.installed),
+  ]);
 
   const supported = (a: AgentInfo): boolean =>
     a.integration.global_hooks !== 'unsupported' || a.integration.mcp !== 'unsupported';
@@ -131,29 +137,30 @@
 </script>
 
 <section class="card panel-pad">
-  <div class="row">
-    <h2 class="h">Detected agents</h2>
-    <span class="spacer"></span>
-    <button type="button" class="btn sm" onclick={refresh} disabled={refreshing}><RefreshCw size={14} aria-hidden="true" />{refreshing ? 'Detecting…' : 'Re-detect'}</button>
+  <div class="card-head">
+    <div>
+      <h2 class="h">Detected agents</h2>
+      <p class="hint sub-gap">Optional global hooks &amp; MCP integrations for CLI sessions started outside blirp.</p>
+    </div>
+    <button type="button" class="btn sm" onclick={refresh} disabled={refreshing}>
+      <RefreshCw size={13} aria-hidden="true" />{refreshing ? 'Detecting…' : 'Re-detect'}
+    </button>
   </div>
-  <p class="hint">
-    Sessions started from blirp always get memory. The optional global integration covers sessions you start outside blirp: it
-    adds blirp's hooks and MCP server to the agent's own user config. The entries are clearly marked, other entries are kept, the
-    original file is backed up once, and Uninstall removes exactly what was added.
-  </p>
+
   {#if !app.admin}
-    <p class="small muted">Global integration can only be changed from this machine's own desktop app or CLI.</p>
+    <p class="small muted readonly-note">Global integration can only be changed from this machine's own desktop app or CLI.</p>
   {/if}
+
   {#if app.agentsError}
-    <p class="err" role="alert">{app.agentsError}</p>
-  {:else if app.agents.length === 0}
-    <p class="muted">{refreshing ? 'Detecting agents…' : 'No agents detected on PATH.'}</p>
+    <p class="err small" role="alert">{app.agentsError}</p>
+  {:else if sortedAgents.length === 0}
+    <p class="muted small top-sm">{refreshing ? 'Detecting agents…' : 'No agents detected on PATH.'}</p>
   {:else}
-    <ul class="list">
-      {#each app.agents as a (a.id)}
-        <li class="agent" data-agent={a.id}>
-          <div class="info">
-            <div class="row wrap">
+    <ul class="list top-sm">
+      {#each sortedAgents as a (a.id)}
+        <li class="agent" class:missing={!a.installed} data-agent={a.id}>
+          <div class="agent-head">
+            <div class="row wrap head-main">
               <strong>{nameOf(a)}</strong>
               {#if a.installed}
                 <span class="badge ok">installed{a.version ? ` · ${a.version}` : ''}</span>
@@ -161,33 +168,61 @@
                 <span class="badge">not found</span>
               {/if}
               {#if !a.builtin}<span class="badge">custom</span>{/if}
-            </div>
-            {#if a.path}<span class="mono small faint ellipsis" title={a.path}>{a.path}</span>{/if}
-            <dl class="integ small">
-              <dt>Global hooks</dt>
-              <dd class={a.integration.global_hooks} data-testid="hooks-state">{STATE[a.integration.global_hooks]}</dd>
-              <dt>MCP server</dt>
-              <dd class={a.integration.mcp} data-testid="mcp-state">{STATE[a.integration.mcp]}</dd>
-              <dt>Memory at launch</dt>
-              <dd>{INJECT[a.integration.inject]}</dd>
-              {#if a.token}
-                <dt>Login</dt>
-                <dd data-testid="login-state">{loginText(a)}</dd>
-                <dt>Login token</dt>
-                <dd data-testid="token-state">{tokenText(a.token)}</dd>
+              {#if a.path}
+                <span class="path-pill mono ellipsis" title={a.path}>{a.path}</span>
               {/if}
-            </dl>
-            {#if a.integration.detail}<span class="small muted">{a.integration.detail}</span>{/if}
+            </div>
+            <span class="spacer"></span>
+            {#if app.admin && supported(a)}
+              <div class="acts">
+                {#if anyIs(a, 'not_installed')}
+                  <button type="button" class="btn sm primary" disabled={busyAgent === a.id} onclick={() => (confirming = a)}>
+                    {anyIs(a, 'installed') ? 'Complete install' : 'Install'}
+                  </button>
+                {/if}
+                {#if anyIs(a, 'installed')}
+                  <button type="button" class="btn sm" disabled={busyAgent === a.id} onclick={() => uninstall(a)}>Uninstall</button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          <div class="meta-strip">
+            <span class="meta-item">
+              <span class="meta-k">Hooks</span>
+              <span class="meta-v {a.integration.global_hooks}" data-testid="hooks-state">{STATE[a.integration.global_hooks]}</span>
+            </span>
+            <span class="meta-item">
+              <span class="meta-k">MCP</span>
+              <span class="meta-v {a.integration.mcp}" data-testid="mcp-state">{STATE[a.integration.mcp]}</span>
+            </span>
+            <span class="meta-item">
+              <span class="meta-k">Memory</span>
+              <span class="meta-v">{INJECT[a.integration.inject]}</span>
+            </span>
             {#if a.token}
-              <p class="small muted token-help">
-                A hub without a desktop login (a LaunchAgent on a locked Mac, a daemon started over SSH) cannot reach the keychain,
-                so Claude Code hangs or reports it is logged out. Give it a long-lived login token instead: run
-                <code>claude setup-token</code> on any machine with a browser, then on this machine
-                <code>blirp agents set-token claude</code> and paste the token{app.admin ? ', or paste it below' : ''}. It applies to
-                this machine only and is never synced.
+              <span class="meta-item">
+                <span class="meta-k">Login</span>
+                <span class="meta-v" data-testid="login-state">{loginText(a)}</span>
+              </span>
+              <span class="meta-item">
+                <span class="meta-k">Token</span>
+                <span class="meta-v" data-testid="token-state">{tokenText(a.token)}</span>
+              </span>
+            {/if}
+          </div>
+
+          {#if a.integration.detail}
+            <p class="small muted m0">{a.integration.detail}</p>
+          {/if}
+
+          {#if a.token}
+            <div class="token-box">
+              <p class="hint m0">
+                Headless/SSH login token: run <code>claude setup-token</code> and paste below (local only, never synced).
               </p>
               {#if app.admin}
-                <form class="row wrap" onsubmit={saveToken}>
+                <form class="token-form" onsubmit={saveToken}>
                   <input
                     class="input mono grow"
                     type="password"
@@ -202,18 +237,6 @@
                     <button type="button" class="btn sm" disabled={savingToken} onclick={clearToken}>Remove token</button>
                   {/if}
                 </form>
-              {/if}
-            {/if}
-          </div>
-          {#if app.admin && supported(a)}
-            <div class="acts">
-              {#if anyIs(a, 'not_installed')}
-                <button type="button" class="btn sm primary" disabled={busyAgent === a.id} onclick={() => (confirming = a)}>
-                  {anyIs(a, 'installed') ? 'Complete install' : 'Install'}
-                </button>
-              {/if}
-              {#if anyIs(a, 'installed')}
-                <button type="button" class="btn sm" disabled={busyAgent === a.id} onclick={() => uninstall(a)}>Uninstall</button>
               {/if}
             </div>
           {/if}
@@ -244,94 +267,167 @@
 </Modal>
 
 <section class="card panel-pad">
-  <h2 class="h">Defaults</h2>
-  <label class="field top">
-    <span>Default agent for new sessions</span>
-    <select
-      class="select narrow"
-      disabled={!app.admin || savingDefaults}
-      value={settings.config.agents.default}
-      onchange={async (e) => {
-        const el = e.currentTarget;
-        const value = el.value;
-        if (!(await saveConfig((c) => ({ ...c, agents: { ...c.agents, default: value } })))) {
-          el.value = settings.config.agents.default;
-        }
-      }}
-    >
-      {#each app.agents.filter((a) => a.installed || a.id === settings.config.agents.default) as a (a.id)}
-        <option value={a.id}>{nameOf(a)}</option>
-      {/each}
-    </select>
-  </label>
-  <label class="check">
-    <input
-      type="checkbox"
-      disabled={!app.admin || savingDefaults}
-      checked={settings.config.sessions.worktree_default}
-      onchange={async (e) => {
-        const el = e.currentTarget;
-        const on = el.checked;
-        if (!(await saveConfig((c) => ({ ...c, sessions: { ...c.sessions, worktree_default: on } })))) {
-          el.checked = settings.config.sessions.worktree_default;
-        }
-      }}
-    />
-    <span>Start sessions in git projects in a new worktree by default</span>
-  </label>
-  <p class="small"><a href={href.worktrees()}>Session worktrees on this machine</a>: see their changes, prune or remove them.</p>
+  <h2 class="h">Session &amp; Terminal Defaults</h2>
+  <div class="defaults-grid">
+    <label class="field m0">
+      <span>Default agent for new sessions</span>
+      <select
+        class="select"
+        disabled={!app.admin || savingDefaults}
+        value={settings.config.agents.default}
+        onchange={async (e) => {
+          const el = e.currentTarget;
+          const value = el.value;
+          if (!(await saveConfig((c) => ({ ...c, agents: { ...c.agents, default: value } })))) {
+            el.value = settings.config.agents.default;
+          }
+        }}
+      >
+        {#each app.agents.filter((a) => a.installed || a.id === settings.config.agents.default) as a (a.id)}
+          <option value={a.id}>{nameOf(a)}</option>
+        {/each}
+      </select>
+    </label>
+
+    <div class="wt-wrap">
+      <label class="check">
+        <input
+          type="checkbox"
+          disabled={!app.admin || savingDefaults}
+          checked={settings.config.sessions.worktree_default}
+          onchange={async (e) => {
+            const el = e.currentTarget;
+            const on = el.checked;
+            if (!(await saveConfig((c) => ({ ...c, sessions: { ...c.sessions, worktree_default: on } })))) {
+              el.checked = settings.config.sessions.worktree_default;
+            }
+          }}
+        />
+        <span>Start sessions in git projects in a new worktree by default</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="wt-foot">
+    <GitBranch size={13} class="faint" aria-hidden="true" />
+    <span class="small muted">
+      <a href={href.worktrees()} class="wt-link">Session worktrees on this machine</a>: inspect changes, prune, or remove them.
+    </span>
+  </div>
 </section>
 
 <style>
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
   .h {
     font-size: 15px;
     margin: 0;
   }
-  .top {
-    margin-top: 12px;
+  .sub-gap {
+    margin: 2px 0 0;
   }
-  .agent {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 0;
+  .top-sm {
+    margin-top: 10px;
   }
-  .info {
-    display: grid;
-    gap: 3px;
-    flex: 1;
-    min-width: 0;
-  }
-  .integ {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: 2px 12px;
-    margin: 4px 0 0;
-  }
-  .integ dt {
-    color: var(--text-2);
-  }
-  .integ dd {
+  .m0 {
     margin: 0;
   }
-  .integ .installed {
-    color: var(--completed);
+  .readonly-note {
+    margin: 10px 0 0;
   }
-  .integ .unsupported {
+  .agent {
+    display: grid;
+    gap: 7px;
+    padding: 12px 0;
+    min-width: 0;
+  }
+  .agent.missing {
+    opacity: 0.78;
+    padding: 9px 0;
+  }
+  .agent-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .head-main {
+    min-width: 0;
+  }
+  .path-pill {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
     color: var(--text-3);
+    max-width: 240px;
   }
   .acts {
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
     justify-content: flex-end;
+    flex-shrink: 0;
   }
-  .token-help {
-    margin: 6px 0 0;
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 0;
+  }
+  .meta-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    line-height: 1.4;
+    max-width: 100%;
+  }
+  .meta-k {
+    color: var(--text-3);
+    font-weight: 500;
+  }
+  .meta-v {
+    color: var(--text-2);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+  .meta-v.installed {
+    color: var(--completed);
+  }
+  .meta-v.unsupported {
+    color: var(--text-3);
+  }
+  .token-box {
+    display: grid;
+    gap: 7px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    min-width: 0;
+  }
+  .token-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .grow {
-    flex: 1;
-    min-width: 200px;
+    flex: 1 1 200px;
+    min-width: 0;
   }
   .files {
     margin: 8px 0;
@@ -341,10 +437,41 @@
     background: var(--completed-bg);
     color: var(--completed);
   }
-  .narrow {
-    max-width: 320px;
+  .defaults-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    align-items: end;
+    margin-top: 12px;
+  }
+  .wt-wrap {
+    padding-bottom: 5px;
+  }
+  .wt-foot {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .wt-link {
+    color: var(--link);
+    text-decoration: none;
+    font-weight: 500;
+  }
+  .wt-link:hover {
+    text-decoration: underline;
   }
   .err {
     color: var(--danger);
+  }
+  @media (max-width: 600px) {
+    .defaults-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .path-pill {
+      max-width: 100%;
+    }
   }
 </style>

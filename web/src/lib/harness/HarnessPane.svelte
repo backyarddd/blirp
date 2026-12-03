@@ -59,7 +59,14 @@
   let diffTick = $state(0);
   let lightboxItem: LightboxItem | null = $state(null);
   let paneDragDepth = $state(0);
-  let composerRef: { attachFiles: (files: File[], folders?: number) => Promise<void> } | undefined = $state();
+  let composerRef:
+    | { attachFiles: (files: File[], folders?: number) => Promise<void>; fillPrompt: (text: string) => void }
+    | undefined = $state();
+
+  const canSwitchModel = $derived(isLive(stream.status) && !stream.readonly && app.control);
+  $effect(() => {
+    if (!canSwitchModel && modelPickerOpen) modelPickerOpen = false;
+  });
 
   // Inline auxiliary shell drawer (`/terminal`).
   let showAuxShell = $state(false);
@@ -204,9 +211,12 @@
     {stream}
     {verbose}
     {activeDrawer}
+    {canSwitchModel}
     ontoggleverbose={() => (verbose = !verbose)}
     ontoggledrawer={toggleDrawer}
-    onopenmodelpicker={() => (modelPickerOpen = !modelPickerOpen)}
+    onopenmodelpicker={() => {
+      if (canSwitchModel) modelPickerOpen = !modelPickerOpen;
+    }}
     oncollapse={() => {
       if (activeDrawer) activeDrawer = null;
       else verbose = !verbose;
@@ -222,6 +232,7 @@
         {showAgentsBar}
         oncloseagentsbar={() => (showAgentsBar = false)}
         onopenmedia={(it) => (lightboxItem = it)}
+        onquickprompt={(text) => composerRef?.fillPrompt(text)}
         onreverted={() => {
           diffTick++;
         }}
@@ -288,7 +299,7 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: var(--panel);
+    background: var(--bg);
     position: relative;
   }
   .harness-main {

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Check from '@lucide/svelte/icons/check';
+  import ChevronDown from '@lucide/svelte/icons/chevron-down';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Copy from '@lucide/svelte/icons/copy';
   import ExternalLink from '@lucide/svelte/icons/external-link';
   import KeyRound from '@lucide/svelte/icons/key-round';
@@ -15,6 +17,7 @@
     EffortLevel,
     HarnessConfig,
     McpServerConfig,
+    McpServerStatus,
     McpTransport,
     PermissionMode,
     ProviderInfo,
@@ -33,6 +36,9 @@
   } from '../../lib/harness/stream.svelte';
 
   let { settings, onsaved }: { settings: SettingsView; onsaved: (s: SettingsView) => void } = $props();
+
+  let activeTab: 'models' | 'safety' = $state('models');
+  let expandedProviders = $state<Record<string, boolean>>({});
 
   let overview = $state.raw<ProvidersOverview | null>(null);
   let usage = $state.raw<UsageSummary | null>(null);
@@ -76,6 +82,12 @@
       webhookUrl.trim() !== (h.webhook_url ?? '').trim()
     );
   });
+
+  const safetyBadgeCount = $derived(
+    settings.config.mcp.servers.length +
+      settings.config.harness.allow_rules.length +
+      settings.config.harness.deny_rules.length,
+  );
 
   async function saveSafety(e: SubmitEvent): Promise<void> {
     e.preventDefault();
@@ -127,12 +139,12 @@
   let mcpEnvText = $state('');
   let savingMcp = $state(false);
 
-  async function refresh(): Promise<void> {
+  async function refresh(force = false): Promise<void> {
     loading = true;
     loadError = null;
     try {
       const [data, usageData] = await Promise.all([
-        api.providers.list(),
+        api.providers.list(force),
         api.usage().catch(() => null),
       ]);
       overview = data;
@@ -152,16 +164,22 @@
   }
 
   $effect(() => {
-    void refresh();
+    void refresh(false);
   });
 
   const apiProviders = $derived((overview?.providers ?? []).filter((p) => p.kind === 'native_api'));
   const subProviders = $derived((overview?.providers ?? []).filter((p) => p.kind !== 'native_api'));
+  const installedSubs = $derived(subProviders.filter((p) => p.configured || Boolean(p.version)));
+  const uninstalledSubs = $derived(subProviders.filter((p) => !p.configured && !p.version));
   const allProviders = $derived(overview?.providers ?? []);
 
   const defaultProviderObj = $derived(
     allProviders.find((p) => p.id === settings.config.harness.default_provider),
   );
+
+  function toggleProvider(id: string): void {
+    expandedProviders = { ...expandedProviders, [id]: !expandedProviders[id] };
+  }
 
   async function saveConfig(change: (c: Config) => Config, msg = 'Saved'): Promise<boolean> {
     savingDefaults = true;
@@ -327,12 +345,12 @@
     if (saved) void refresh();
   }
 
-  function mcpStatusFor(name: string) {
+  function mcpStatusFor(name: string): McpServerStatus | undefined {
     return overview?.mcp_servers.find((s) => s.name === name);
   }
 
   async function setAsDefault(p: ProviderInfo): Promise<void> {
-    const firstModel = p.models[0]?.model_id ?? settings.config.harness.default_model;
+    const firstModel = p.models[0]?.model_id ?? 'default';
     await saveConfig(
       (c) => ({
         ...c,
@@ -362,8 +380,18 @@
 </script>
 
 <div class="stack">
+  <div class="page-head">
+    <div class="page-head-copy">
+      <h2 class="section-title">Providers &amp; Models</h2>
+      <p class="section-sub">Configure default harness models, auto-detected CLI subscriptions, and API keys.</p>
+    </div>
+    <button type="button" class="btn sm" disabled={loading} onclick={() => void refresh(true)}>
+      <RefreshCw size={13} aria-hidden="true" />{loading ? 'Refreshing…' : 'Refresh catalog'}
+    </button>
+  </div>
+
   {#if !app.admin}
-    <div class="card panel-pad">
+    <div class="card panel-pad readonly-note">
       <p class="small muted m0">
         Provider credentials and harness defaults can only be modified from this machine's desktop app or local UI.
       </p>
@@ -386,7 +414,7 @@
         <strong class="mono num">{formatCost(usage.total_usd)}</strong>
       </div>
       {#if usage.openrouter_remaining_usd !== null}
-        <div class="spend-cell or-cell">
+        <div class="spend-cell">
           <span class="faint small">OpenRouter credit</span>
           <strong class="mono num or-val">{formatCost(usage.openrouter_remaining_usd)}</strong>
         </div>
@@ -394,623 +422,864 @@
     </section>
   {/if}
 
-  <!-- Section 1: Default Harness Model & Behavior -->
-  <section class="card panel-pad">
-    <div class="row">
-      <h2 class="h m0">Default Harness Model &amp; Behavior</h2>
-      <span class="spacer"></span>
-      <button type="button" class="btn sm" disabled={loading} onclick={() => void refresh()}>
-        <RefreshCw size={13} aria-hidden="true" />{loading ? 'Refreshing…' : 'Refresh catalog'}
-      </button>
-    </div>
-    <p class="hint">
-      Applied to new Native Harness sessions. Models, effort, and permissions can always be switched mid-session.
-    </p>
-    {#if loadError}<p class="err small" role="alert">{loadError}</p>{/if}
+  <div class="tab-bar" role="tablist" aria-label="Provider settings sections">
+    <button
+      type="button"
+      class="tab-btn"
+      role="tab"
+      aria-selected={activeTab === 'models'}
+      onclick={() => (activeTab = 'models')}
+    >
+      Models &amp; Providers
+    </button>
+    <button
+      type="button"
+      class="tab-btn"
+      role="tab"
+      aria-selected={activeTab === 'safety'}
+      onclick={() => (activeTab = 'safety')}
+    >
+      <span>Safety, Fallbacks &amp; MCP</span>
+      {#if safetyBadgeCount > 0}
+        <span class="tab-count mono num">{safetyBadgeCount}</span>
+      {/if}
+    </button>
+  </div>
 
-    <div class="grid-2 top">
-      <label class="field">
-        <span>Default provider</span>
-        <select
-          class="select"
-          disabled={!app.admin || savingDefaults || allProviders.length === 0}
-          value={settings.config.harness.default_provider}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const pid = el.value;
-            const pObj = allProviders.find((x) => x.id === pid);
-            const firstModel = pObj?.models[0]?.model_id ?? settings.config.harness.default_model;
-            if (
-              !(await saveConfig(
-                (c) => ({
-                  ...c,
-                  harness: { ...c.harness, default_provider: pid, default_model: firstModel },
-                }),
-                'Default provider saved',
-              ))
-            ) {
-              el.value = settings.config.harness.default_provider;
-            }
-          }}
-        >
-          {#if !allProviders.some((p) => p.id === settings.config.harness.default_provider)}
-            <option value={settings.config.harness.default_provider}>{settings.config.harness.default_provider}</option>
-          {/if}
-          {#each allProviders as p (p.id)}
-            <option value={p.id}>{p.display_name}{p.configured ? '' : ' (not configured)'}</option>
-          {/each}
-        </select>
-      </label>
+  {#if loadError}<p class="err small m0" role="alert">{loadError}</p>{/if}
 
-      <label class="field">
-        <span>Default model</span>
-        <select
-          class="select"
-          disabled={!app.admin || savingDefaults}
-          value={settings.config.harness.default_model}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const mid = el.value;
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, default_model: mid } }),
-                'Default model saved',
-              ))
-            ) {
-              el.value = settings.config.harness.default_model;
-            }
-          }}
-        >
-          {#if !(defaultProviderObj?.models ?? []).some((m) => m.model_id === settings.config.harness.default_model)}
-            <option value={settings.config.harness.default_model}>{settings.config.harness.default_model}</option>
-          {/if}
-          {#each defaultProviderObj?.models ?? [] as m (m.model_id)}
-            <option value={m.model_id}>
-              {m.display_name}{m.context_limit > 0 ? ` (${formatTokens(m.context_limit)})` : ''}
-            </option>
-          {/each}
-        </select>
-      </label>
+  {#if activeTab === 'models'}
+    <!-- Card 1: Default Harness -->
+    <section class="card panel-pad">
+      <div class="card-head">
+        <div>
+          <h2 class="h m0">Default Harness</h2>
+          <p class="hint m0 sub-gap">Applied to new Native Harness sessions; always switchable mid-session.</p>
+        </div>
+      </div>
 
-      <label class="field">
-        <span>Default reasoning effort</span>
-        <select
-          class="select"
-          disabled={!app.admin || savingDefaults}
-          value={settings.config.harness.default_effort}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const val = el.value as EffortLevel;
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, default_effort: val } }),
-                'Default effort saved',
-              ))
-            ) {
-              el.value = settings.config.harness.default_effort;
-            }
-          }}
-        >
-          {#each EFFORT_ORDER as lvl (lvl)}
-            <option value={lvl}>{lvl}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="field">
-        <span>Default permission mode</span>
-        <select
-          class="select"
-          disabled={!app.admin || savingDefaults}
-          value={settings.config.harness.default_permission_mode}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const val = el.value as PermissionMode;
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, default_permission_mode: val } }),
-                'Default permission mode saved',
-              ))
-            ) {
-              el.value = settings.config.harness.default_permission_mode;
-            }
-          }}
-        >
-          {#each PERMISSION_ORDER as mode (mode)}
-            <option value={mode}>{permissionLabel(mode)}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="field">
-        <span>Auto-compact threshold ({Math.round(settings.config.harness.auto_compact_threshold * 100)}%)</span>
-        <input
-          class="input mono num"
-          type="number"
-          min="50"
-          max="98"
-          step="1"
-          disabled={!app.admin || savingDefaults}
-          value={Math.round(settings.config.harness.auto_compact_threshold * 100)}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const pct = Math.max(50, Math.min(98, Math.round(Number(el.value) || 85)));
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, auto_compact_threshold: pct / 100 } }),
-                'Auto-compact threshold saved',
-              ))
-            ) {
-              el.value = String(Math.round(settings.config.harness.auto_compact_threshold * 100));
-            }
-          }}
-        />
-      </label>
-
-      <label class="field">
-        <span>Max concurrent subagents</span>
-        <input
-          class="input mono num"
-          type="number"
-          min="1"
-          max="16"
-          step="1"
-          disabled={!app.admin || savingDefaults}
-          value={settings.config.harness.max_subagents}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const n = Math.max(1, Math.min(16, Math.round(Number(el.value) || 4)));
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, max_subagents: n } }),
-                'Max subagents saved',
-              ))
-            ) {
-              el.value = String(settings.config.harness.max_subagents);
-            }
-          }}
-        />
-      </label>
-    </div>
-
-    <div class="toggles">
-      <label class="check">
-        <input
-          type="checkbox"
-          disabled={!app.admin || savingDefaults}
-          checked={settings.config.harness.verbose_stream}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const on = el.checked;
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, verbose_stream: on } }),
-                'Stream verbosity saved',
-              ))
-            ) {
-              el.checked = settings.config.harness.verbose_stream;
-            }
-          }}
-        />
-        <span>Verbose stream by default (show every read/search call instead of grouping)</span>
-      </label>
-      <label class="check">
-        <input
-          type="checkbox"
-          disabled={!app.admin || savingDefaults}
-          checked={settings.config.harness.refresh_catalog}
-          onchange={async (e) => {
-            const el = e.currentTarget;
-            const on = el.checked;
-            if (
-              !(await saveConfig(
-                (c) => ({ ...c, harness: { ...c.harness, refresh_catalog: on } }),
-                'Catalog refresh preference saved',
-              ))
-            ) {
-              el.checked = settings.config.harness.refresh_catalog;
-            }
-          }}
-        />
-        <span>Refresh model pricing &amp; context catalog in the background (daily)</span>
-      </label>
-    </div>
-  </section>
-
-  <!-- Section 1b: Safety, Fallback & Alerts -->
-  <section class="card panel-pad">
-    <div class="row">
-      <Shield size={15} class="faint" aria-hidden="true" />
-      <h2 class="h m0">Safety, Fallback &amp; Alerts</h2>
-    </div>
-    <p class="hint">
-      Set per-session spend guardrails, provider failover chain, tool permission rules, and webhook notifications for waiting/completed sessions.
-    </p>
-    <form class="safety-form" onsubmit={(e) => void saveSafety(e)}>
-      <div class="grid-2">
+      <div class="grid-2 top">
         <label class="field">
-          <span>Max session spend (USD, 0 = unlimited)</span>
-          <input
-            class="input mono num"
-            type="number"
-            min="0"
-            step="0.25"
-            disabled={!app.admin || savingSafety}
-            bind:value={maxSessionUsd}
-          />
+          <span>Default provider</span>
+          <select
+            class="select"
+            disabled={!app.admin || savingDefaults || allProviders.length === 0}
+            value={settings.config.harness.default_provider}
+            onchange={async (e) => {
+              const el = e.currentTarget;
+              const pid = el.value;
+              const pObj = allProviders.find((x) => x.id === pid);
+              const firstModel = pObj?.models[0]?.model_id ?? 'default';
+              if (
+                !(await saveConfig(
+                  (c) => ({
+                    ...c,
+                    harness: { ...c.harness, default_provider: pid, default_model: firstModel },
+                  }),
+                  'Default provider saved',
+                ))
+              ) {
+                el.value = settings.config.harness.default_provider;
+              }
+            }}
+          >
+            {#if !allProviders.some((p) => p.id === settings.config.harness.default_provider)}
+              <option value={settings.config.harness.default_provider}>{settings.config.harness.default_provider}</option>
+            {/if}
+            {#each allProviders as p (p.id)}
+              <option value={p.id}>{p.display_name}{p.configured ? '' : ' (not configured)'}</option>
+            {/each}
+          </select>
         </label>
+
         <label class="field">
-          <span>Webhook URL <span class="faint">(Slack / Discord / custom)</span></span>
-          <input
-            class="input mono"
-            type="url"
-            spellcheck="false"
-            disabled={!app.admin || savingSafety}
-            bind:value={webhookUrl}
-            placeholder="https://hooks.slack.com/services/..."
-          />
+          <span>Default model</span>
+          <select
+            class="select"
+            disabled={!app.admin || savingDefaults}
+            value={settings.config.harness.default_model}
+            onchange={async (e) => {
+              const el = e.currentTarget;
+              const mid = el.value;
+              if (
+                !(await saveConfig(
+                  (c) => ({ ...c, harness: { ...c.harness, default_model: mid } }),
+                  'Default model saved',
+                ))
+              ) {
+                el.value = settings.config.harness.default_model;
+              }
+            }}
+          >
+            {#if !(defaultProviderObj?.models ?? []).some((m) => m.model_id === settings.config.harness.default_model)}
+              <option value={settings.config.harness.default_model}>{settings.config.harness.default_model}</option>
+            {/if}
+            {#each defaultProviderObj?.models ?? [] as m (m.model_id)}
+              <option value={m.model_id}>
+                {m.display_name}{m.context_limit > 0 ? ` (${formatTokens(m.context_limit)})` : ''}
+              </option>
+            {/each}
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Default reasoning effort</span>
+          <select
+            class="select"
+            disabled={!app.admin || savingDefaults}
+            value={settings.config.harness.default_effort}
+            onchange={async (e) => {
+              const el = e.currentTarget;
+              const val = el.value as EffortLevel;
+              if (
+                !(await saveConfig(
+                  (c) => ({ ...c, harness: { ...c.harness, default_effort: val } }),
+                  'Default effort saved',
+                ))
+              ) {
+                el.value = settings.config.harness.default_effort;
+              }
+            }}
+          >
+            {#each EFFORT_ORDER as lvl (lvl)}
+              <option value={lvl}>{lvl}</option>
+            {/each}
+          </select>
+        </label>
+
+        <label class="field">
+          <span>Default permission mode</span>
+          <select
+            class="select"
+            disabled={!app.admin || savingDefaults}
+            value={settings.config.harness.default_permission_mode}
+            onchange={async (e) => {
+              const el = e.currentTarget;
+              const val = el.value as PermissionMode;
+              if (
+                !(await saveConfig(
+                  (c) => ({ ...c, harness: { ...c.harness, default_permission_mode: val } }),
+                  'Default permission mode saved',
+                ))
+              ) {
+                el.value = settings.config.harness.default_permission_mode;
+              }
+            }}
+          >
+            {#each PERMISSION_ORDER as mode (mode)}
+              <option value={mode}>{permissionLabel(mode)}</option>
+            {/each}
+          </select>
         </label>
       </div>
 
-      <label class="field">
-        <span>Fallback providers <span class="faint">(comma or newline separated <code>provider/model</code>)</span></span>
-        <textarea
-          class="textarea mono"
-          rows="2"
-          spellcheck="false"
-          disabled={!app.admin || savingSafety}
-          bind:value={fallbackText}
-          placeholder="openrouter/anthropic/claude-sonnet-4&#10;deepseek/deepseek-reasoner"
-        ></textarea>
-      </label>
-
-      <div class="grid-2">
-        <label class="field">
-          <span>Allow rules <span class="faint">(one glob/pattern per line)</span></span>
-          <textarea
-            class="textarea mono"
-            rows="3"
-            spellcheck="false"
-            disabled={!app.admin || savingSafety}
-            bind:value={allowRulesText}
-            placeholder="shell:git status*&#10;shell:pnpm test*"
-          ></textarea>
-        </label>
-        <label class="field">
-          <span>Deny rules <span class="faint">(one glob/pattern per line)</span></span>
-          <textarea
-            class="textarea mono"
-            rows="3"
-            spellcheck="false"
-            disabled={!app.admin || savingSafety}
-            bind:value={denyRulesText}
-            placeholder="shell:rm -rf /*&#10;shell:git push --force*"
-          ></textarea>
-        </label>
-      </div>
-
-      {#if safetyError}<p class="err small m0" role="alert">{safetyError}</p>{/if}
-
-      {#if app.admin}
-        <div class="row">
-          <span class="spacer"></span>
-          <button type="submit" class="btn sm primary" disabled={savingSafety || !safetyDirty}>
-            {savingSafety ? 'Saving…' : 'Save safety & alerts'}
-          </button>
-        </div>
-      {/if}
-    </form>
-  </section>
-
-  <!-- Section 2: Direct API Providers -->
-  <section class="card panel-pad">
-    <h2 class="h">Direct API Providers</h2>
-    <p class="hint">
-      API keys and OAuth tokens are stored locally on this machine in <code>BLIRP_HOME/secrets/providers/</code> and are never synced.
-    </p>
-    {#if loading && apiProviders.length === 0}
-      <p class="muted small">Loading providers…</p>
-    {:else if apiProviders.length === 0}
-      <p class="muted small">No direct API providers available.</p>
-    {:else}
-      <ul class="list">
-        {#each apiProviders as p (p.id)}
-          <li class="prov-item">
-            <div class="prov-head">
-              <div class="row wrap">
-                <strong>{p.display_name}</strong>
-                {#if p.configured}
-                  <span class="badge ok">Configured · {p.auth_source}</span>
-                {:else}
-                  <span class="badge">Not configured</span>
-                {/if}
-                {#if p.auth_hint}
-                  <span class="mono small faint">{p.auth_hint}</span>
-                {/if}
-                <span class="faint small mono">{p.models.length} {p.models.length === 1 ? 'model' : 'models'}</span>
-              </div>
-              {#if p.supports_oauth && app.admin}
-                <button
-                  type="button"
-                  class="btn sm primary"
-                  disabled={oauthBusy}
-                  onclick={() => void startOpenRouterOAuth()}
-                >
-                  <ExternalLink size={12} aria-hidden="true" />
-                  {oauthBusy ? 'Starting…' : 'Connect with OpenRouter (OAuth)'}
-                </button>
-              {/if}
-            </div>
-
-            {#if p.detail}<p class="hint m0">{p.detail}</p>{/if}
-
-            {#if app.admin}
-              <form class="prov-form" onsubmit={(e) => void saveProviderSecret(p, e)}>
-                <input
-                  class="input mono grow"
-                  type="password"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-label="{p.display_name} API key"
-                  placeholder={p.configured ? 'Paste a new API key to replace…' : `Enter ${p.display_name} API key…`}
-                  value={keyInputs[p.id] ?? ''}
-                  oninput={(e) => {
-                    keyInputs = { ...keyInputs, [p.id]: e.currentTarget.value };
-                  }}
-                />
-                <input
-                  class="input mono base-url"
-                  type="url"
-                  spellcheck="false"
-                  aria-label="{p.display_name} Base URL (optional)"
-                  placeholder="Base URL (optional)"
-                  value={baseUrlInputs[p.id] ?? ''}
-                  oninput={(e) => {
-                    baseUrlInputs = { ...baseUrlInputs, [p.id]: e.currentTarget.value };
-                  }}
-                />
-                <button
-                  type="submit"
-                  class="btn sm primary"
-                  disabled={busyProvider === p.id || (!(keyInputs[p.id] ?? '').trim() && (baseUrlInputs[p.id] ?? '').trim() === (p.base_url ?? ''))}
-                >
-                  <KeyRound size={12} aria-hidden="true" />Save
-                </button>
-                {#if p.configured && (p.auth_source === 'secret' || p.auth_source === 'oauth')}
-                  <button
-                    type="button"
-                    class="btn sm"
-                    disabled={busyProvider === p.id}
-                    onclick={() => void removeProviderSecret(p)}
-                  >
-                    Remove
-                  </button>
-                {/if}
-              </form>
-            {/if}
-
-            {#if p.models.length > 0}
-              <div class="model-chips">
-                {#each p.models.slice(0, 6) as m (m.model_id)}
-                  <span class="mchip mono" title="{m.model_id} · {formatTokens(m.context_limit)} ctx">{m.display_name}</span>
-                {/each}
-                {#if p.models.length > 6}
-                  <span class="faint small">+{p.models.length - 6} more</span>
-                {/if}
-              </div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </section>
-
-  <!-- Section 3: Subscription Runtimes (Headless — Zero PTY) -->
-  <section class="card panel-pad">
-    <div class="row">
-      <h2 class="h m0">Auto-Detected CLIs &amp; Subscriptions (Zero PTY)</h2>
-      <span class="spacer"></span>
-      <button type="button" class="btn sm" disabled={loading} onclick={() => void refresh()}>
-        <RefreshCw size={12} aria-hidden="true" />{loading ? 'Scanning…' : 'Re-scan CLIs'}
-      </button>
-    </div>
-    <p class="hint">
-      blirp automatically detects installed CLIs (Codex, Claude Code, OpenCode, GitHub Copilot, Gemini CLI) and connects them straight into the structured Native Harness with zero terminal emulation overhead.
-    </p>
-    {#if subProviders.length === 0 && !loading}
-      <p class="muted small">No subscription runtimes detected.</p>
-    {:else}
-      <ul class="list">
-        {#each subProviders as p (p.id)}
-          {@const isDefault = settings.config.harness.default_provider === p.id}
-          {@const loginCmd = cliLoginCommand(p.id)}
-          <li class="prov-item">
-            <div class="prov-head">
-              <div class="row wrap">
-                <strong>{p.display_name}</strong>
-                {#if p.configured}
-                  <span class="badge ok">Ready{p.auth_source !== 'none' ? ` · ${p.auth_source}` : ''}</span>
-                {:else}
-                  <span class="badge">{p.version ? 'Not signed in' : 'Not installed'}</span>
-                {/if}
-                {#if p.version}
-                  <span class="mono small faint">{p.version}</span>
-                {/if}
-                {#if p.auth_hint}
-                  <span class="mono small muted">{p.auth_hint}</span>
-                {/if}
-              </div>
-              <div class="row">
-                {#if p.configured && app.admin}
-                  {#if isDefault}
-                    <span class="badge accent"><Check size={11} aria-hidden="true" /> Default</span>
-                  {:else}
-                    <button type="button" class="btn sm" disabled={savingDefaults} onclick={() => void setAsDefault(p)}>
-                      Use as default
-                    </button>
-                  {/if}
-                {/if}
-                {#if ((p.version && !p.configured) || (p.kind === 'acp_runtime' && p.configured)) && loginCmd}
-                  <button type="button" class="btn sm" onclick={() => void copyCmd(loginCmd)}>
-                    <Copy size={11} aria-hidden="true" />Copy <code>{loginCmd}</code>
-                  </button>
-                {/if}
-                <span class="badge mono">{p.kind === 'acp_runtime' ? 'ACP' : 'Runtime'}</span>
-              </div>
-            </div>
-            {#if p.detail}<p class="small muted m0">{p.detail}</p>{/if}
-            {#if p.models.length > 0}
-              <div class="model-chips">
-                {#each p.models as m (m.model_id)}
-                  <span class="mchip mono">{m.display_name}</span>
-                {/each}
-              </div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </section>
-
-  <!-- Section 4: MCP Servers -->
-  <section class="card panel-pad">
-    <div class="row">
-      <h2 class="h m0">MCP Servers</h2>
-      <span class="spacer"></span>
-      {#if app.admin}
-        <button type="button" class="btn sm" onclick={() => (addingMcp = !addingMcp)}>
-          <Plus size={13} aria-hidden="true" />{addingMcp ? 'Cancel' : 'Add MCP server'}
-        </button>
-      {/if}
-    </div>
-    <p class="hint">
-      Model Context Protocol servers expose extra tools to Native Harness sessions via <code>stdio</code> or <code>streamable_http</code>.
-    </p>
-
-    {#if addingMcp && app.admin}
-      <form class="mcp-form" onsubmit={(e) => void addMcpServer(e)}>
-        <div class="grid-2">
-          <label class="field">
-            <span>Server name</span>
-            <input class="input mono" bind:value={mcpName} placeholder="e.g. linear" required spellcheck="false" />
-          </label>
-          <label class="field">
-            <span>Transport</span>
-            <select class="select" bind:value={mcpTransport}>
-              <option value="stdio">stdio (local command)</option>
-              <option value="streamable_http">streamable_http (remote URL)</option>
-            </select>
-          </label>
-        </div>
-        {#if mcpTransport === 'stdio'}
+      <details class="adv-details">
+        <summary>
+          <ChevronRight size={14} class="chev" aria-hidden="true" />
+          <span>Advanced harness options</span>
+        </summary>
+        <div class="adv-body">
           <div class="grid-2">
             <label class="field">
-              <span>Command</span>
-              <input class="input mono" bind:value={mcpCommand} placeholder="npx" required spellcheck="false" />
+              <span>Auto-compact threshold ({Math.round(settings.config.harness.auto_compact_threshold * 100)}%)</span>
+              <input
+                class="input mono num"
+                type="number"
+                min="50"
+                max="98"
+                step="1"
+                disabled={!app.admin || savingDefaults}
+                value={Math.round(settings.config.harness.auto_compact_threshold * 100)}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const pct = Math.max(50, Math.min(98, Math.round(Number(el.value) || 85)));
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, auto_compact_threshold: pct / 100 } }),
+                      'Auto-compact threshold saved',
+                    ))
+                  ) {
+                    el.value = String(Math.round(settings.config.harness.auto_compact_threshold * 100));
+                  }
+                }}
+              />
             </label>
+
             <label class="field">
-              <span>Arguments <span class="faint">(space-separated)</span></span>
-              <input class="input mono" bind:value={mcpArgs} placeholder="-y @modelcontextprotocol/server-github" spellcheck="false" />
+              <span>Max concurrent subagents</span>
+              <input
+                class="input mono num"
+                type="number"
+                min="1"
+                max="16"
+                step="1"
+                disabled={!app.admin || savingDefaults}
+                value={settings.config.harness.max_subagents}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const n = Math.max(1, Math.min(16, Math.round(Number(el.value) || 4)));
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, max_subagents: n } }),
+                      'Max subagents saved',
+                    ))
+                  ) {
+                    el.value = String(settings.config.harness.max_subagents);
+                  }
+                }}
+              />
             </label>
           </div>
-        {:else}
-          <label class="field">
-            <span>Server URL</span>
-            <input class="input mono" type="url" bind:value={mcpUrl} placeholder="https://mcp.example.com/v1" required spellcheck="false" />
-          </label>
-        {/if}
-        <label class="field">
-          <span>Environment variables <span class="faint">(optional, KEY=VALUE per line)</span></span>
-          <textarea class="textarea mono" rows="2" bind:value={mcpEnvText} placeholder="API_KEY=..." spellcheck="false"></textarea>
-        </label>
-        <div class="row">
-          <span class="spacer"></span>
-          <button type="button" class="btn sm" onclick={() => (addingMcp = false)}>Cancel</button>
-          <button type="submit" class="btn sm primary" disabled={savingMcp || !mcpName.trim()}>
-            {savingMcp ? 'Adding…' : 'Add server'}
-          </button>
-        </div>
-      </form>
-    {/if}
 
-    {#if settings.config.mcp.servers.length === 0 && (overview?.mcp_servers.length ?? 0) === 0}
-      <p class="muted small">No MCP servers configured yet.</p>
-    {:else}
-      <ul class="list">
-        {#each settings.config.mcp.servers as srv (srv.name)}
-          {@const st = mcpStatusFor(srv.name)}
-          <li class="mcp-row">
-            <div class="mcp-info">
-              <div class="row wrap">
-                <Plug size={13} class="faint" aria-hidden="true" />
-                <strong class="mono">{srv.name}</strong>
-                <span class="badge mono">{srv.transport}</span>
-                {#if st?.connected}
-                  <span class="badge ok mono num">connected · {st.tool_count} tools</span>
-                {:else if srv.enabled}
-                  <span class="badge">disconnected</span>
-                {:else}
-                  <span class="badge">disabled</span>
+          <div class="toggles">
+            <label class="check">
+              <input
+                type="checkbox"
+                disabled={!app.admin || savingDefaults}
+                checked={settings.config.harness.verbose_stream}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const on = el.checked;
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, verbose_stream: on } }),
+                      'Stream verbosity saved',
+                    ))
+                  ) {
+                    el.checked = settings.config.harness.verbose_stream;
+                  }
+                }}
+              />
+              <span>Verbose stream by default (show every read/search call instead of grouping)</span>
+            </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                disabled={!app.admin || savingDefaults}
+                checked={settings.config.harness.refresh_catalog}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const on = el.checked;
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, refresh_catalog: on } }),
+                      'Catalog refresh preference saved',
+                    ))
+                  ) {
+                    el.checked = settings.config.harness.refresh_catalog;
+                  }
+                }}
+              />
+              <span>Refresh model pricing &amp; context catalog in the background (daily)</span>
+            </label>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Card 2: Auto-Detected CLIs & Subscriptions -->
+    <section class="card panel-pad">
+      <div class="card-head">
+        <div>
+          <h2 class="h m0">Auto-Detected CLIs &amp; Subscriptions</h2>
+          <p class="hint m0 sub-gap">Installed CLIs connect straight into the structured harness with zero PTY overhead.</p>
+        </div>
+        <button type="button" class="btn sm" disabled={loading} onclick={() => void refresh(true)}>
+          <RefreshCw size={12} aria-hidden="true" />{loading ? 'Scanning…' : 'Re-scan CLIs'}
+        </button>
+      </div>
+
+      {#if loading && subProviders.length === 0}
+        <p class="muted small top-sm m0">Scanning installed CLIs…</p>
+      {:else if subProviders.length === 0}
+        <p class="muted small top-sm m0">No subscription runtimes detected.</p>
+      {:else}
+        {#if installedSubs.length > 0}
+          <ul class="list top-sm">
+            {#each installedSubs as p (p.id)}
+              {@const isDefault = settings.config.harness.default_provider === p.id}
+              {@const loginCmd = cliLoginCommand(p.id)}
+              <li class="prov-item">
+                <div class="prov-head">
+                  <div class="row wrap">
+                    <strong>{p.display_name}</strong>
+                    {#if p.configured}
+                      <span class="badge ok">Ready{p.auth_source !== 'none' ? ` · ${p.auth_source}` : ''}</span>
+                    {:else}
+                      <span class="badge warn-badge">Not signed in</span>
+                    {/if}
+                    {#if p.version}
+                      <span class="mono small faint">{p.version}</span>
+                    {/if}
+                    {#if p.auth_hint}
+                      <span class="mono small muted">{p.auth_hint}</span>
+                    {/if}
+                  </div>
+                  <div class="row wrap acts-row">
+                    {#if p.configured && app.admin}
+                      {#if isDefault}
+                        <span class="badge accent"><Check size={11} aria-hidden="true" /> Default</span>
+                      {:else}
+                        <button type="button" class="btn sm" disabled={savingDefaults} onclick={() => void setAsDefault(p)}>
+                          Use as default
+                        </button>
+                      {/if}
+                    {/if}
+                    {#if ((p.version && !p.configured) || (p.kind === 'acp_runtime' && p.configured)) && loginCmd}
+                      <button type="button" class="btn sm" onclick={() => void copyCmd(loginCmd)}>
+                        <Copy size={11} aria-hidden="true" />Copy <code>{loginCmd}</code>
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                {#if p.detail}<p class="small muted m0">{p.detail}</p>{/if}
+                {#if p.models.length > 0}
+                  <div class="model-chips">
+                    {#each p.models.slice(0, 6) as m (m.model_id)}
+                      <span class="mchip mono" title="{m.model_id} · {formatTokens(m.context_limit)} ctx">{m.display_name}</span>
+                    {/each}
+                    {#if p.models.length > 6}
+                      <span class="faint small">+{p.models.length - 6} more</span>
+                    {/if}
+                  </div>
                 {/if}
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="muted small top-sm m0">No installed subscription CLIs detected on PATH.</p>
+        {/if}
+
+        {#if uninstalledSubs.length > 0}
+          <details class="uninstalled-details">
+            <summary>
+              <ChevronRight size={14} class="chev" aria-hidden="true" />
+              <span>Not installed on this machine ({uninstalledSubs.length})</span>
+            </summary>
+            <ul class="list uninstalled-list">
+              {#each uninstalledSubs as p (p.id)}
+                <li class="uninstalled-row">
+                  <span class="muted">{p.display_name}</span>
+                  <span class="badge">Not installed</span>
+                  <span class="spacer"></span>
+                  {#if p.detail}
+                    <span class="faint small ellipsis">{p.detail}</span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      {/if}
+    </section>
+
+    <!-- Card 3: Direct API Providers -->
+    <section class="card panel-pad">
+      <div class="card-head">
+        <div>
+          <h2 class="h m0">Direct API Providers</h2>
+          <p class="hint m0 sub-gap">
+            Keys are stored locally in <code>BLIRP_HOME/secrets/providers/</code> and never synced.
+          </p>
+        </div>
+      </div>
+
+      {#if loading && apiProviders.length === 0}
+        <p class="muted small top-sm m0">Loading providers…</p>
+      {:else if apiProviders.length === 0}
+        <p class="muted small top-sm m0">No direct API providers available.</p>
+      {:else}
+        <ul class="list top-sm">
+          {#each apiProviders as p (p.id)}
+            {@const isExpanded = Boolean(expandedProviders[p.id])}
+            <li class="prov-item">
+              <div class="prov-head">
+                <div class="row wrap">
+                  <strong>{p.display_name}</strong>
+                  {#if p.configured}
+                    <span class="badge ok">Configured · {p.auth_source}</span>
+                  {:else}
+                    <span class="badge">Not configured</span>
+                  {/if}
+                  {#if p.auth_hint}
+                    <span class="mono small faint">{p.auth_hint}</span>
+                  {/if}
+                  <span class="faint small mono">{p.models.length} {p.models.length === 1 ? 'model' : 'models'}</span>
+                </div>
+                <div class="row wrap acts-row">
+                  {#if p.supports_oauth && app.admin}
+                    <button
+                      type="button"
+                      class="btn sm primary"
+                      disabled={oauthBusy}
+                      onclick={() => void startOpenRouterOAuth()}
+                    >
+                      <ExternalLink size={12} aria-hidden="true" />
+                      {oauthBusy ? 'Starting…' : 'Connect with OpenRouter (OAuth)'}
+                    </button>
+                  {/if}
+                  {#if app.admin}
+                    <button
+                      type="button"
+                      class="btn sm"
+                      aria-expanded={isExpanded}
+                      onclick={() => toggleProvider(p.id)}
+                    >
+                      {#if isExpanded}
+                        <ChevronDown size={13} aria-hidden="true" />Done
+                      {:else}
+                        {p.configured ? 'Edit' : 'Configure'}
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
               </div>
-              <span class="mono small faint ellipsis">
-                {srv.transport === 'stdio' ? `${srv.command ?? ''} ${srv.args.join(' ')}`.trim() : (srv.url ?? '')}
-              </span>
-              {#if st?.error}<span class="err small">{st.error}</span>{/if}
+
+              {#if p.detail && !isExpanded}<p class="hint m0">{p.detail}</p>{/if}
+
+              {#if !isExpanded && p.configured && p.models.length > 0}
+                <div class="model-chips">
+                  {#each p.models.slice(0, 5) as m (m.model_id)}
+                    <span class="mchip mono" title="{m.model_id} · {formatTokens(m.context_limit)} ctx">{m.display_name}</span>
+                  {/each}
+                  {#if p.models.length > 5}
+                    <span class="faint small">+{p.models.length - 5} more</span>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if isExpanded && app.admin}
+                <div class="prov-inset">
+                  {#if p.detail}<p class="hint m0">{p.detail}</p>{/if}
+                  <form class="prov-form" onsubmit={(e) => void saveProviderSecret(p, e)}>
+                    <input
+                      class="input mono grow"
+                      type="password"
+                      autocomplete="off"
+                      spellcheck="false"
+                      aria-label="{p.display_name} API key"
+                      placeholder={p.configured ? 'Paste a new API key to replace…' : `Enter ${p.display_name} API key…`}
+                      value={keyInputs[p.id] ?? ''}
+                      oninput={(e) => {
+                        keyInputs = { ...keyInputs, [p.id]: e.currentTarget.value };
+                      }}
+                    />
+                    <input
+                      class="input mono base-url"
+                      type="url"
+                      spellcheck="false"
+                      aria-label="{p.display_name} Base URL (optional)"
+                      placeholder="Base URL (optional)"
+                      value={baseUrlInputs[p.id] ?? ''}
+                      oninput={(e) => {
+                        baseUrlInputs = { ...baseUrlInputs, [p.id]: e.currentTarget.value };
+                      }}
+                    />
+                    <div class="row">
+                      <button
+                        type="submit"
+                        class="btn sm primary"
+                        disabled={busyProvider === p.id ||
+                          (!(keyInputs[p.id] ?? '').trim() && (baseUrlInputs[p.id] ?? '').trim() === (p.base_url ?? ''))}
+                      >
+                        <KeyRound size={12} aria-hidden="true" />Save
+                      </button>
+                      {#if p.configured && (p.auth_source === 'secret' || p.auth_source === 'oauth')}
+                        <button
+                          type="button"
+                          class="btn sm"
+                          disabled={busyProvider === p.id}
+                          onclick={() => void removeProviderSecret(p)}
+                        >
+                          Remove
+                        </button>
+                      {/if}
+                    </div>
+                  </form>
+                  {#if p.models.length > 0}
+                    <div class="model-chips">
+                      {#each p.models.slice(0, 8) as m (m.model_id)}
+                        <span class="mchip mono" title="{m.model_id} · {formatTokens(m.context_limit)} ctx">{m.display_name}</span>
+                      {/each}
+                      {#if p.models.length > 8}
+                        <span class="faint small">+{p.models.length - 8} more</span>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {:else}
+    <!-- Tab 2: Safety, Fallback & Alerts + MCP Servers -->
+    <section class="card panel-pad">
+      <div class="row">
+        <Shield size={15} class="faint" aria-hidden="true" />
+        <h2 class="h m0">Safety, Fallback &amp; Alerts</h2>
+      </div>
+      <p class="hint sub-gap">
+        Per-session spend guardrails, provider failover chain, tool permission rules, and webhook notifications.
+      </p>
+      <form class="safety-form" onsubmit={(e) => void saveSafety(e)}>
+        <div class="grid-2">
+          <label class="field">
+            <span>Max session spend (USD, 0 = unlimited)</span>
+            <input
+              class="input mono num"
+              type="number"
+              min="0"
+              step="0.25"
+              disabled={!app.admin || savingSafety}
+              bind:value={maxSessionUsd}
+            />
+          </label>
+          <label class="field">
+            <span>Webhook URL <span class="faint">(Slack / Discord / custom)</span></span>
+            <input
+              class="input mono"
+              type="url"
+              spellcheck="false"
+              disabled={!app.admin || savingSafety}
+              bind:value={webhookUrl}
+              placeholder="https://hooks.slack.com/services/..."
+            />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Fallback providers <span class="faint">(comma or newline separated <code>provider/model</code>)</span></span>
+          <textarea
+            class="textarea mono"
+            rows="2"
+            spellcheck="false"
+            disabled={!app.admin || savingSafety}
+            bind:value={fallbackText}
+            placeholder="openrouter/anthropic/claude-sonnet-4&#10;deepseek/deepseek-reasoner"
+          ></textarea>
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Allow rules <span class="faint">(one glob/pattern per line)</span></span>
+            <textarea
+              class="textarea mono"
+              rows="3"
+              spellcheck="false"
+              disabled={!app.admin || savingSafety}
+              bind:value={allowRulesText}
+              placeholder="shell:git status*&#10;shell:pnpm test*"
+            ></textarea>
+          </label>
+          <label class="field">
+            <span>Deny rules <span class="faint">(one glob/pattern per line)</span></span>
+            <textarea
+              class="textarea mono"
+              rows="3"
+              spellcheck="false"
+              disabled={!app.admin || savingSafety}
+              bind:value={denyRulesText}
+              placeholder="shell:rm -rf /*&#10;shell:git push --force*"
+            ></textarea>
+          </label>
+        </div>
+
+        {#if safetyError}<p class="err small m0" role="alert">{safetyError}</p>{/if}
+
+        {#if app.admin}
+          <div class="row">
+            {#if safetyDirty}<span class="faint small">Unsaved changes</span>{/if}
+            <span class="spacer"></span>
+            <button type="submit" class="btn sm primary" disabled={savingSafety || !safetyDirty}>
+              {savingSafety ? 'Saving…' : 'Save safety & alerts'}
+            </button>
+          </div>
+        {/if}
+      </form>
+    </section>
+
+    <section class="card panel-pad">
+      <div class="card-head">
+        <div>
+          <h2 class="h m0">MCP Servers</h2>
+          <p class="hint m0 sub-gap">
+            Expose extra tools to Native Harness sessions via <code>stdio</code> or <code>streamable_http</code>.
+          </p>
+        </div>
+        {#if app.admin}
+          <button type="button" class="btn sm" onclick={() => (addingMcp = !addingMcp)}>
+            <Plus size={13} aria-hidden="true" />{addingMcp ? 'Cancel' : 'Add MCP server'}
+          </button>
+        {/if}
+      </div>
+
+      {#if addingMcp && app.admin}
+        <form class="mcp-form" onsubmit={(e) => void addMcpServer(e)}>
+          <div class="grid-2">
+            <label class="field">
+              <span>Server name</span>
+              <input class="input mono" bind:value={mcpName} placeholder="e.g. linear" required spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>Transport</span>
+              <select class="select" bind:value={mcpTransport}>
+                <option value="stdio">stdio (local command)</option>
+                <option value="streamable_http">streamable_http (remote URL)</option>
+              </select>
+            </label>
+          </div>
+          {#if mcpTransport === 'stdio'}
+            <div class="grid-2">
+              <label class="field">
+                <span>Command</span>
+                <input class="input mono" bind:value={mcpCommand} placeholder="npx" required spellcheck="false" />
+              </label>
+              <label class="field">
+                <span>Arguments <span class="faint">(space-separated)</span></span>
+                <input class="input mono" bind:value={mcpArgs} placeholder="-y @modelcontextprotocol/server-github" spellcheck="false" />
+              </label>
             </div>
-            {#if app.admin}
-              <div class="row">
-                <label class="check small">
-                  <input
-                    type="checkbox"
-                    checked={srv.enabled}
-                    onchange={(e) => void toggleMcpServer(srv.name, e.currentTarget.checked)}
-                  />
-                  <span>Enabled</span>
-                </label>
-                <button
-                  type="button"
-                  class="icon-btn sm"
-                  aria-label="Remove {srv.name}"
-                  title="Remove MCP server"
-                  onclick={() => void removeMcpServer(srv.name)}
-                >
-                  <Trash2 size={14} />
-                </button>
+          {:else}
+            <label class="field">
+              <span>Server URL</span>
+              <input class="input mono" type="url" bind:value={mcpUrl} placeholder="https://mcp.example.com/v1" required spellcheck="false" />
+            </label>
+          {/if}
+          <label class="field">
+            <span>Environment variables <span class="faint">(optional, KEY=VALUE per line)</span></span>
+            <textarea class="textarea mono" rows="2" bind:value={mcpEnvText} placeholder="API_KEY=..." spellcheck="false"></textarea>
+          </label>
+          <div class="row">
+            <span class="spacer"></span>
+            <button type="button" class="btn sm" onclick={() => (addingMcp = false)}>Cancel</button>
+            <button type="submit" class="btn sm primary" disabled={savingMcp || !mcpName.trim()}>
+              {savingMcp ? 'Adding…' : 'Add server'}
+            </button>
+          </div>
+        </form>
+      {/if}
+
+      {#if settings.config.mcp.servers.length === 0 && (overview?.mcp_servers.length ?? 0) === 0}
+        <p class="muted small top-sm m0">No MCP servers configured yet.</p>
+      {:else}
+        <ul class="list top-sm">
+          {#each settings.config.mcp.servers as srv (srv.name)}
+            {@const st = mcpStatusFor(srv.name)}
+            <li class="mcp-row">
+              <div class="mcp-info">
+                <div class="row wrap">
+                  <Plug size={13} class="faint" aria-hidden="true" />
+                  <strong class="mono">{srv.name}</strong>
+                  <span class="badge mono">{srv.transport}</span>
+                  {#if st?.connected}
+                    <span class="badge ok mono num">connected · {st.tool_count} tools</span>
+                  {:else if srv.enabled}
+                    <span class="badge">disconnected</span>
+                  {:else}
+                    <span class="badge">disabled</span>
+                  {/if}
+                </div>
+                <span class="mono small faint ellipsis">
+                  {srv.transport === 'stdio' ? `${srv.command ?? ''} ${srv.args.join(' ')}`.trim() : (srv.url ?? '')}
+                </span>
+                {#if st?.error}<span class="err small">{st.error}</span>{/if}
               </div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {/if}
-  </section>
+              {#if app.admin}
+                <div class="row">
+                  <label class="check small">
+                    <input
+                      type="checkbox"
+                      checked={srv.enabled}
+                      onchange={(e) => void toggleMcpServer(srv.name, e.currentTarget.checked)}
+                    />
+                    <span>Enabled</span>
+                  </label>
+                  <button
+                    type="button"
+                    class="icon-btn sm"
+                    aria-label="Remove {srv.name}"
+                    title="Remove MCP server"
+                    onclick={() => void removeMcpServer(srv.name)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
 </div>
 
 <style>
   .stack {
     display: grid;
     gap: 16px;
+    min-width: 0;
+  }
+  .page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .page-head-copy {
+    min-width: 0;
+  }
+  .section-title {
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    text-transform: none;
+    color: var(--text);
+    margin: 0;
+  }
+  .section-sub {
+    margin: 3px 0 0;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .sub-gap {
+    margin-top: 2px;
   }
   .m0 {
     margin: 0;
   }
   .top {
-    margin-top: 12px;
+    margin-top: 14px;
+  }
+  .top-sm {
+    margin-top: 10px;
+  }
+  .readonly-note {
+    background: var(--panel-2);
+  }
+  .tab-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--radius);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    justify-self: start;
+    max-width: 100%;
+  }
+  .tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .tab-btn:hover {
+    color: var(--text);
+  }
+  .tab-btn[aria-selected='true'] {
+    background: var(--panel);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow);
+  }
+  .tab-count {
+    font-size: 11px;
+    padding: 0 6px;
+    height: 17px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    background: var(--panel-3);
+    color: var(--text-2);
   }
   .grid-2 {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0 14px;
+  }
+  .adv-details,
+  .uninstalled-details {
+    margin-top: 8px;
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+  }
+  .adv-details summary,
+  .uninstalled-details summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    list-style: none;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-2);
+    user-select: none;
+  }
+  .adv-details summary::-webkit-details-marker,
+  .uninstalled-details summary::-webkit-details-marker {
+    display: none;
+  }
+  .adv-details summary:hover,
+  .uninstalled-details summary:hover {
+    color: var(--text);
+  }
+  .adv-details summary :global(.chev),
+  .uninstalled-details summary :global(.chev) {
+    transition: transform 0.14s ease;
+    color: var(--text-3);
+  }
+  .adv-details[open] summary :global(.chev),
+  .uninstalled-details[open] summary :global(.chev) {
+    transform: rotate(90deg);
+  }
+  .adv-body {
+    margin-top: 12px;
   }
   .toggles {
     display: grid;
     gap: 8px;
-    margin-top: 6px;
+    margin-top: 4px;
+  }
+  .uninstalled-list {
+    margin-top: 8px;
+  }
+  .uninstalled-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 0;
+    font-size: 13px;
+    opacity: 0.78;
+    min-width: 0;
   }
   .prov-item {
     display: grid;
-    gap: 8px;
-    padding: 12px 0;
+    gap: 7px;
+    padding: 11px 0;
+    min-width: 0;
   }
   .prov-head {
     display: flex;
@@ -1018,25 +1287,41 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
+    min-width: 0;
+  }
+  .acts-row {
+    flex-shrink: 0;
+  }
+  .prov-inset {
+    display: grid;
+    gap: 9px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    min-width: 0;
   }
   .prov-form {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+    min-width: 0;
   }
   .grow {
-    flex: 1;
-    min-width: 190px;
+    flex: 1 1 200px;
+    min-width: 0;
   }
   .base-url {
-    width: 210px;
+    flex: 1 1 170px;
+    max-width: 220px;
+    min-width: 0;
   }
   .model-chips {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
   }
   .mchip {
     font-size: 11px;
@@ -1046,9 +1331,16 @@
     border: 1px solid var(--border);
     color: var(--text-2);
   }
+  .prov-inset .mchip {
+    background: var(--panel);
+  }
   .badge.ok {
     background: var(--completed-bg);
     color: var(--completed);
+  }
+  .badge.warn-badge {
+    background: var(--waiting-bg);
+    color: var(--waiting);
   }
   .err {
     color: var(--danger);
@@ -1068,23 +1360,25 @@
     justify-content: space-between;
     gap: 12px;
     padding: 10px 0;
+    flex-wrap: wrap;
   }
   .mcp-info {
     display: grid;
     gap: 3px;
     min-width: 0;
+    flex: 1 1 200px;
   }
   .spend-strip {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
     gap: 10px;
-    padding: 12px 14px;
+    padding: 11px 14px;
     background: var(--panel);
   }
   .spend-cell {
     display: grid;
     gap: 2px;
-    padding: 4px 8px;
+    padding: 2px 10px;
     border-left: 1px solid var(--border);
   }
   .spend-cell:first-child {
@@ -1100,6 +1394,18 @@
   .safety-form {
     display: grid;
     gap: 8px;
-    margin-top: 10px;
+    margin-top: 12px;
+  }
+  @media (max-width: 600px) {
+    .grid-2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .base-url {
+      max-width: none;
+    }
+    .spend-cell {
+      border-left: 0;
+      padding-left: 0;
+    }
   }
 </style>
