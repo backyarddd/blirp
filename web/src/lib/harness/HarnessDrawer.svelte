@@ -55,11 +55,21 @@
     overview: ProvidersOverview | null;
     tab: DrawerTab;
     diffTick: number;
+    compact?: boolean;
     onselecttab: (tab: DrawerTab) => void;
     onclose: () => void;
   }
 
-  let { session, stream, overview, tab, diffTick, onselecttab, onclose }: Props = $props();
+  let {
+    session,
+    stream,
+    overview,
+    tab,
+    diffTick,
+    compact = false,
+    onselecttab,
+    onclose,
+  }: Props = $props();
 
   interface ReviewComment {
     id: string;
@@ -465,7 +475,7 @@
   });
 </script>
 
-<aside class="drawer" class:wide={tab === 'review' && diffMode === 'split'} aria-label="Harness inspector">
+<aside class="drawer" class:wide={tab === 'review' && diffMode === 'split'} class:compact aria-label="Harness inspector">
   <header class="drawer-head">
     <div class="drawer-tabs" role="tablist">
       <button type="button" role="tab" class="dtab" aria-selected={tab === 'review'} class:on={tab === 'review'} onclick={() => onselecttab('review')}>
@@ -1185,6 +1195,16 @@
   }
   .drawer.wide {
     width: min(680px, 60vw);
+  }
+  .drawer.compact,
+  .drawer.wide.compact {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    max-width: 100%;
+    border-left: 0;
+    z-index: 20;
+    box-shadow: var(--shadow-lg);
   }
   .drawer-head {
     display: flex;

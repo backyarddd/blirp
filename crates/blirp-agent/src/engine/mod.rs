@@ -14,7 +14,8 @@ use crate::catalog::{
 use crate::compact::{self, CompactError};
 use crate::diff::compute_diff_default;
 use crate::engine::native::{
-    NativeEngine, NativeTurnParams, build_handoff_markdown, render_project_memory_block,
+    NativeEngine, NativeTurnParams, SteeringMessage, build_handoff_markdown,
+    render_project_memory_block,
 };
 use crate::engine::runtime::{RuntimeEngine, RuntimeTurnParams};
 use crate::ir::{CanonicalMessage, CanonicalRole, ContentPart};
@@ -85,6 +86,22 @@ struct QueuedPrompt {
     attachments: Vec<String>,
 }
 
+fn queued_prompt_labels(queued: &VecDeque<QueuedPrompt>) -> Vec<String> {
+    queued
+        .iter()
+        .map(|q| {
+            let t = q.text.trim();
+            if !t.is_empty() {
+                q.text.clone()
+            } else if !q.attachments.is_empty() {
+                format!("[{} attachment(s)]", q.attachments.len())
+            } else {
+                String::new()
+            }
+        })
+        .collect()
+}
+
 struct SessionRuntimeState {
     engine_kind: EngineKind,
     provider_id: String,
@@ -126,7 +143,7 @@ pub struct LiveHarnessSession {
     pub project_id: String,
     pub cwd: PathBuf,
     state: Mutex<SessionRuntimeState>,
-    steering_queue: Arc<Mutex<Vec<String>>>,
+    steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
     wake: Notify,
@@ -388,23 +405,24 @@ impl LiveHarnessSession {
         self.events_tx.subscribe()
     }
 
-    /// Push a [`HarnessEvent`] into the replay ring buffer, coalesce streaming
-    /// deltas into `snapshot_events`, and broadcast it.
-    pub fn emit(&self, event: HarnessEvent) -> SequencedHarnessEvent {
-        let entry = {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let seq = st.next_seq;
-            st.next_seq = seq.saturating_add(1);
-            let entry = SequencedHarnessEvent {
-                seq,
-                ts: blirp_core::now_ms(),
-                event,
-            };
-            if st.ring.len() >= REPLAY_RING_CAPACITY {
-                let _ = st.ring.pop_front();
-            }
-            st.ring.push_back(entry.clone());
+    fn emit_locked(
+        &self,
+        st: &mut SessionRuntimeState,
+        event: HarnessEvent,
+    ) -> SequencedHarnessEvent {
+        let seq = st.next_seq;
+        st.next_seq = seq.saturating_add(1);
+        let entry = SequencedHarnessEvent {
+            seq,
+            ts: blirp_core::now_ms(),
+            event,
+        };
+        if st.ring.len() >= REPLAY_RING_CAPACITY {
+            let _ = st.ring.pop_front();
+        }
+        st.ring.push_back(entry.clone());
 
+        if !matches!(entry.event, HarnessEvent::QueueUpdated { .. }) {
             let coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
                 (
                     Some(SequencedHarnessEvent {
@@ -477,10 +495,16 @@ impl LiveHarnessSession {
                 }
                 st.snapshot_events.push_back(entry.clone());
             }
-            entry
-        };
+        }
         let _ = self.events_tx.send(entry.clone());
         entry
+    }
+
+    /// Push a [`HarnessEvent`] into the replay ring buffer, coalesce streaming
+    /// deltas into `snapshot_events`, and broadcast it.
+    pub fn emit(&self, event: HarnessEvent) -> SequencedHarnessEvent {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.emit_locked(&mut st, event)
     }
 
     /// Build a full initial [`HarnessServerMessage::Snapshot`] for a connecting WS client.
@@ -496,7 +520,7 @@ impl LiveHarnessSession {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let events: Vec<SequencedHarnessEvent> = st.snapshot_events.iter().cloned().collect();
             let last_seq = st.next_seq.saturating_sub(1);
-            let queued_prompts: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
+            let queued_prompts = queued_prompt_labels(&st.queued);
             let subagent_ids = st.subagent_ids.clone();
             (events, last_seq, queued_prompts, subagent_ids)
         };
@@ -535,26 +559,139 @@ impl LiveHarnessSession {
     /// Queue a user prompt (or steer an active turn if `mode == Steer`).
     pub fn enqueue_prompt(&self, text: String, attachments: Vec<String>, mode: PromptQueueMode) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if mode == PromptQueueMode::Steer && st.running_turn && st.engine_kind == EngineKind::Native
-        {
+        if mode == PromptQueueMode::Steer && st.running_turn {
+            if st.engine_kind == EngineKind::Native {
+                let mut steer = self
+                    .steering_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                steer.push(SteeringMessage {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                });
+                drop(steer);
+                self.emit_locked(
+                    &mut st,
+                    HarnessEvent::UserMessage {
+                        turn_id: blirp_core::new_id(),
+                        turn_seq: None,
+                        text,
+                        attachments,
+                    },
+                );
+                drop(st);
+                return;
+            }
+            st.queued.push_front(QueuedPrompt { text, attachments });
+            let labels = queued_prompt_labels(&st.queued);
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::QueueUpdated {
+                    queued_prompts: labels,
+                },
+            );
+            let cancel_tok = st.active_turn_cancel.clone();
+            drop(st);
+            if let Some(t) = cancel_tok {
+                t.cancel();
+            }
+            self.gate.cancel_all();
+            self.wake.notify_one();
+            return;
+        }
+        st.queued.push_back(QueuedPrompt { text, attachments });
+        let labels = queued_prompt_labels(&st.queued);
+        self.emit_locked(
+            &mut st,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: labels,
+            },
+        );
+        drop(st);
+        self.wake.notify_one();
+    }
+
+    /// Remove a queued prompt at `index` and broadcast the updated queue.
+    pub fn remove_queued_prompt(&self, index: usize) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.queued.remove(index).is_none() {
+            return false;
+        }
+        let labels = queued_prompt_labels(&st.queued);
+        self.emit_locked(
+            &mut st,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: labels,
+            },
+        );
+        drop(st);
+        true
+    }
+
+    /// Atomically pop the queued prompt at `index` and steer it immediately.
+    pub fn steer_queued_prompt(&self, index: usize) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(item) = st.queued.remove(index) else {
+            return false;
+        };
+        if st.running_turn && st.engine_kind == EngineKind::Native {
             let mut steer = self
                 .steering_queue
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            steer.push(text.clone());
-            drop(steer);
-            drop(st);
-            self.emit(HarnessEvent::UserMessage {
-                turn_id: blirp_core::new_id(),
-                turn_seq: None,
-                text,
-                attachments,
+            steer.push(SteeringMessage {
+                text: item.text.clone(),
+                attachments: item.attachments.clone(),
             });
-            return;
+            drop(steer);
+            let labels = queued_prompt_labels(&st.queued);
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::QueueUpdated {
+                    queued_prompts: labels,
+                },
+            );
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::UserMessage {
+                    turn_id: blirp_core::new_id(),
+                    turn_seq: None,
+                    text: item.text,
+                    attachments: item.attachments,
+                },
+            );
+            drop(st);
+            return true;
         }
-        st.queued.push_back(QueuedPrompt { text, attachments });
+        if st.running_turn {
+            st.queued.push_front(item);
+            let labels = queued_prompt_labels(&st.queued);
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::QueueUpdated {
+                    queued_prompts: labels,
+                },
+            );
+            let cancel_tok = st.active_turn_cancel.clone();
+            drop(st);
+            if let Some(t) = cancel_tok {
+                t.cancel();
+            }
+            self.gate.cancel_all();
+            self.wake.notify_one();
+            return true;
+        }
+        st.queued.push_front(item);
+        let labels = queued_prompt_labels(&st.queued);
+        self.emit_locked(
+            &mut st,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: labels,
+            },
+        );
         drop(st);
         self.wake.notify_one();
+        true
     }
 
     /// Cancel the currently running turn (leaving the session alive & idle).
@@ -885,6 +1022,14 @@ impl HarnessManager {
             }
             HarnessClientMessage::Compact { focus } => {
                 self.compact_session(session_id, focus.as_deref()).await
+            }
+            HarnessClientMessage::RemoveQueuedPrompt { index } => {
+                let _ = live.remove_queued_prompt(index);
+                Ok(())
+            }
+            HarnessClientMessage::SteerQueuedPrompt { index } => {
+                let _ = live.steer_queued_prompt(index);
+                Ok(())
             }
         }
     }
@@ -1729,25 +1874,42 @@ impl HarnessManager {
         let mgr = self.clone();
         tokio::spawn(async move {
             loop {
-                let next_prompt = {
+                let next_turn = {
                     let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.queued.pop_front()
+                    if let Some(queued) = st.queued.pop_front() {
+                        let turn_id = blirp_core::new_id();
+                        let turn_cancel = live.session_cancel.child_token();
+                        st.running_turn = true;
+                        st.active_turn_cancel = Some(turn_cancel.clone());
+                        let remaining = queued_prompt_labels(&st.queued);
+                        live.emit_locked(
+                            &mut st,
+                            HarnessEvent::QueueUpdated {
+                                queued_prompts: remaining,
+                            },
+                        );
+                        Some((
+                            queued,
+                            turn_id,
+                            turn_cancel,
+                            st.engine_kind,
+                            st.provider_id.clone(),
+                            st.model_id.clone(),
+                            st.effort,
+                            st.permission_mode,
+                            st.inject_memory,
+                            st.pending_handoff.take(),
+                            st.external_session_id.clone(),
+                        ))
+                    } else {
+                        None
+                    }
                 };
 
-                let Some(queued) = next_prompt else {
-                    if live.session_cancel.is_cancelled() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = live.session_cancel.cancelled() => break,
-                        _ = live.wake.notified() => continue,
-                    }
-                };
-
-                let turn_id = blirp_core::new_id();
-                let turn_cancel = live.session_cancel.child_token();
-
-                let (
+                let Some((
+                    queued,
+                    turn_id,
+                    turn_cancel,
                     engine_kind,
                     provider_id,
                     model_id,
@@ -1756,20 +1918,15 @@ impl HarnessManager {
                     inject_memory,
                     handoff_prefix,
                     external_session_id,
-                ) = {
-                    let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.running_turn = true;
-                    st.active_turn_cancel = Some(turn_cancel.clone());
-                    (
-                        st.engine_kind,
-                        st.provider_id.clone(),
-                        st.model_id.clone(),
-                        st.effort,
-                        st.permission_mode,
-                        st.inject_memory,
-                        st.pending_handoff.take(),
-                        st.external_session_id.clone(),
-                    )
+                )) = next_turn
+                else {
+                    if live.session_cancel.is_cancelled() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = live.session_cancel.cancelled() => break,
+                        _ = live.wake.notified() => continue,
+                    }
                 };
 
                 let expected_turn_seq = mgr
@@ -2894,6 +3051,198 @@ mod tests {
                     vec!["new.png".to_string()]
                 ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_queued_prompt_removes_item_and_emits_queue_updated() {
+        let (_dir, _paths, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = LiveHarnessSession::new(&store, &session, work.clone(), false, None);
+        let mut rx = live.subscribe();
+
+        live.enqueue_prompt("first".into(), Vec::new(), PromptQueueMode::Queue);
+        let ev1 = rx.try_recv().unwrap();
+        assert_eq!(
+            ev1.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["first".to_string()],
+            }
+        );
+
+        live.enqueue_prompt("second".into(), Vec::new(), PromptQueueMode::Queue);
+        let ev2 = rx.try_recv().unwrap();
+        assert_eq!(
+            ev2.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["first".to_string(), "second".to_string()],
+            }
+        );
+
+        assert!(!live.remove_queued_prompt(5));
+        assert!(rx.try_recv().is_err());
+
+        assert!(live.remove_queued_prompt(0));
+        let ev3 = rx.try_recv().unwrap();
+        assert_eq!(
+            ev3.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["second".to_string()],
+            }
+        );
+
+        let snap = live.snapshot(&store).unwrap();
+        let HarnessServerMessage::Snapshot {
+            events,
+            queued_prompts,
+            ..
+        } = snap
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(queued_prompts, vec!["second".to_string()]);
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e.event, HarnessEvent::QueueUpdated { .. })),
+            "QueueUpdated should not be stored in snapshot_events"
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_queued_prompt_native_steers_without_duplicating() {
+        let (_dir, _paths, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = LiveHarnessSession::new(&store, &session, work.clone(), false, None);
+
+        {
+            let mut st = live.state.lock().unwrap();
+            st.running_turn = true;
+            st.engine_kind = EngineKind::Native;
+        }
+        live.enqueue_prompt("first".into(), Vec::new(), PromptQueueMode::Queue);
+        live.enqueue_prompt(
+            "second".into(),
+            vec!["uploads/pic.png".into()],
+            PromptQueueMode::Queue,
+        );
+
+        let mut rx = live.subscribe();
+        assert!(live.steer_queued_prompt(1));
+
+        {
+            let st = live.state.lock().unwrap();
+            let remaining: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
+            assert_eq!(remaining, vec!["first".to_string()]);
+        }
+        {
+            let steer = live.steering_queue.lock().unwrap();
+            assert_eq!(
+                *steer,
+                vec![SteeringMessage {
+                    text: "second".to_string(),
+                    attachments: vec!["uploads/pic.png".to_string()],
+                }]
+            );
+        }
+
+        let ev_q = rx.try_recv().unwrap();
+        assert_eq!(
+            ev_q.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["first".to_string()],
+            }
+        );
+        let ev_u = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev_u.event,
+            HarnessEvent::UserMessage {
+                ref text,
+                ref attachments,
+                turn_seq: None,
+                ..
+            } if text == "second" && attachments == &vec!["uploads/pic.png".to_string()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn steer_queued_prompt_runtime_promotes_to_front_and_cancels_active_turn() {
+        let (_dir, _paths, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        session.engine_kind = EngineKind::Runtime;
+        session.provider_id = Some("codex".into());
+        store.insert_session(&session).unwrap();
+        let live = LiveHarnessSession::new(&store, &session, work.clone(), false, None);
+
+        let cancel_tok = CancellationToken::new();
+        {
+            let mut st = live.state.lock().unwrap();
+            st.running_turn = true;
+            st.engine_kind = EngineKind::Runtime;
+            st.active_turn_cancel = Some(cancel_tok.clone());
+        }
+        live.enqueue_prompt("first".into(), Vec::new(), PromptQueueMode::Queue);
+        live.enqueue_prompt("second".into(), Vec::new(), PromptQueueMode::Queue);
+
+        let mut rx = live.subscribe();
+        assert!(live.steer_queued_prompt(1));
+
+        {
+            let st = live.state.lock().unwrap();
+            let queued: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
+            assert_eq!(queued, vec!["second".to_string(), "first".to_string()]);
+        }
+        assert!(cancel_tok.is_cancelled());
+
+        let ev_q = rx.try_recv().unwrap();
+        assert_eq!(
+            ev_q.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["second".to_string(), "first".to_string()],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn enqueue_prompt_steer_runtime_promotes_to_front_and_cancels_active_turn() {
+        let (_dir, _paths, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        session.engine_kind = EngineKind::Runtime;
+        session.provider_id = Some("codex".into());
+        store.insert_session(&session).unwrap();
+        let live = LiveHarnessSession::new(&store, &session, work.clone(), false, None);
+
+        let cancel_tok = CancellationToken::new();
+        {
+            let mut st = live.state.lock().unwrap();
+            st.running_turn = true;
+            st.engine_kind = EngineKind::Runtime;
+            st.active_turn_cancel = Some(cancel_tok.clone());
+        }
+        live.enqueue_prompt("queued".into(), Vec::new(), PromptQueueMode::Queue);
+
+        let mut rx = live.subscribe();
+        live.enqueue_prompt("urgent".into(), Vec::new(), PromptQueueMode::Steer);
+
+        {
+            let st = live.state.lock().unwrap();
+            let queued: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
+            assert_eq!(queued, vec!["urgent".to_string(), "queued".to_string()]);
+        }
+        assert!(cancel_tok.is_cancelled());
+
+        let ev_q = rx.try_recv().unwrap();
+        assert_eq!(
+            ev_q.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec!["urgent".to_string(), "queued".to_string()],
+            }
         );
     }
 }

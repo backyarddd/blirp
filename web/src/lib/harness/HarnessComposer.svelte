@@ -53,12 +53,14 @@
     stream: HarnessStreamStore;
     overview: ProvidersOverview | null;
     autofocus?: boolean;
+    compact?: boolean;
     modelPickerOpen: boolean;
     onmodelpickertoggle: (open: boolean) => void;
     onopendrawer: (tab: DrawerTab) => void;
     ontoggleterminal: () => void;
     ontoggleagents: () => void;
     onopenmedia?: (item: LightboxItem) => void;
+    onsent?: () => void;
   }
 
   let {
@@ -66,12 +68,14 @@
     stream,
     overview,
     autofocus = false,
+    compact = false,
     modelPickerOpen,
     onmodelpickertoggle,
     onopendrawer,
     ontoggleterminal,
     ontoggleagents,
     onopenmedia,
+    onsent,
   }: Props = $props();
 
   interface SlashCommand {
@@ -562,7 +566,11 @@
           : arg
             ? `${custom.prompt}\n\n${arg}`
             : custom.prompt;
-        return stream.sendPrompt(expanded, [], 'queue');
+        if (stream.sendPrompt(expanded, [], 'queue')) {
+          onsent?.();
+          return true;
+        }
+        return false;
       }
     }
   }
@@ -587,14 +595,13 @@
       revokeAttachments(attachments);
       attachments = [];
       nextImageIndex = 1;
+      onsent?.();
     }
   }
 
   function steerQueued(index: number): void {
-    const text = stream.queuedPrompts[index];
-    if (!text) return;
-    stream.removeQueuedPrompt(index);
-    stream.sendPrompt(text, [], 'steer');
+    if (!stream.queuedPrompts[index]) return;
+    stream.steerQueuedPrompt(index);
   }
 
   function onKeydown(e: KeyboardEvent): void {
@@ -817,6 +824,7 @@
 
 <div
   class="composer-shell"
+  class:compact
   class:drag-over={dragOver}
   role="region"
   aria-label="Prompt composer"
@@ -874,6 +882,7 @@
             providerId={stream.providerId || session.provider_id || ''}
             modelId={stream.modelId || session.model_id || ''}
             initialQuery={modelPickerQuery}
+            {compact}
             onselect={(pid, mid) => stream.switchModel(pid, mid)}
             onclose={() => {
               modelPickerQuery = '';
@@ -1571,6 +1580,45 @@
     padding: 0 11px;
     border-radius: 999px;
     font-size: 12px;
+  }
+
+  .composer-shell.compact {
+    padding: 0 8px 8px;
+  }
+  .composer-shell.compact .prompt-frame {
+    padding: 7px 9px 6px;
+    border-radius: 10px;
+    gap: 4px;
+  }
+  .composer-shell.compact .prompt-input {
+    font-size: 13px;
+    min-height: 24px;
+    max-height: 120px;
+    padding: 1px 2px 4px;
+  }
+  .composer-shell.compact .composer-bar {
+    padding-top: 4px;
+    gap: 5px;
+  }
+  .composer-shell.compact .ctrl-pill {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+    max-width: 150px;
+  }
+  .composer-shell.compact .ctx-pill {
+    height: 22px;
+    padding: 0 6px;
+    gap: 4px;
+  }
+  .composer-shell.compact .ctx-track {
+    width: 32px;
+  }
+  .composer-shell.compact .send-btn,
+  .composer-shell.compact .stop-btn {
+    height: 24px;
+    padding: 0 9px;
+    font-size: 11.5px;
   }
 
   @media (max-width: 640px) {

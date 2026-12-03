@@ -19,9 +19,11 @@
   interface Props {
     session: Session;
     autofocus?: boolean;
+    compact?: boolean;
+    sharedOverview?: ProvidersOverview | null;
   }
 
-  let { session, autofocus = false }: Props = $props();
+  let { session, autofocus = false, compact = false, sharedOverview }: Props = $props();
 
   const stream = untrack(() => new HarnessStreamStore(session));
 
@@ -37,7 +39,9 @@
   });
 
   let overview: ProvidersOverview | null = $state.raw(null);
+  const resolvedOverview = $derived(sharedOverview !== undefined ? sharedOverview : overview);
   $effect(() => {
+    if (sharedOverview !== undefined) return;
     let cancelled = false;
     api.providers
       .list()
@@ -76,6 +80,7 @@
   let composerRef:
     | { attachFiles: (files: File[], folders?: number) => Promise<void>; fillPrompt: (text: string) => void }
     | undefined = $state();
+  let streamRef: { scrollToBottom: () => void } | undefined = $state();
 
   const canSwitchModel = $derived(isLive(stream.status) && !stream.readonly && app.control);
   $effect(() => {
@@ -220,29 +225,33 @@
     </div>
   {/if}
 
-  <HarnessHeader
-    {session}
-    {stream}
-    {verbose}
-    {activeDrawer}
-    {canSwitchModel}
-    ontoggleverbose={() => (verbose = !verbose)}
-    ontoggledrawer={toggleDrawer}
-    onopenmodelpicker={() => {
-      if (canSwitchModel) modelPickerOpen = !modelPickerOpen;
-    }}
-    oncollapse={() => {
-      if (activeDrawer) activeDrawer = null;
-      else verbose = !verbose;
-    }}
-  />
+  {#if !compact}
+    <HarnessHeader
+      {session}
+      {stream}
+      {verbose}
+      {activeDrawer}
+      {canSwitchModel}
+      ontoggleverbose={() => (verbose = !verbose)}
+      ontoggledrawer={toggleDrawer}
+      onopenmodelpicker={() => {
+        if (canSwitchModel) modelPickerOpen = !modelPickerOpen;
+      }}
+      oncollapse={() => {
+        if (activeDrawer) activeDrawer = null;
+        else verbose = !verbose;
+      }}
+    />
+  {/if}
 
   <div class="harness-main">
     <div class="stream-col">
       <HarnessStream
+        bind:this={streamRef}
         {session}
         {stream}
         {verbose}
+        {compact}
         {showAgentsBar}
         oncloseagentsbar={() => (showAgentsBar = false)}
         onopenmedia={(it) => (lightboxItem = it)}
@@ -280,14 +289,16 @@
         bind:this={composerRef}
         {session}
         {stream}
-        {overview}
+        overview={resolvedOverview}
         {autofocus}
+        {compact}
         {modelPickerOpen}
         onmodelpickertoggle={(open) => (modelPickerOpen = open)}
         onopendrawer={(tab) => (activeDrawer = tab)}
         ontoggleterminal={() => void toggleAuxTerminal()}
         ontoggleagents={() => (showAgentsBar = !showAgentsBar)}
         onopenmedia={(it) => (lightboxItem = it)}
+        onsent={() => streamRef?.scrollToBottom()}
       />
     </div>
 
@@ -295,9 +306,10 @@
       <HarnessDrawer
         {session}
         {stream}
-        {overview}
+        overview={resolvedOverview}
         tab={activeDrawer}
         {diffTick}
+        {compact}
         onselecttab={(t) => (activeDrawer = t)}
         onclose={() => (activeDrawer = null)}
       />

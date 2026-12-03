@@ -2194,6 +2194,9 @@ pub enum HarnessEvent {
     BoardUpdated {
         items: Vec<BoardItem>,
     },
+    QueueUpdated {
+        queued_prompts: Vec<String>,
+    },
     SubagentSpawned {
         child_session_id: String,
         role: String,
@@ -2301,6 +2304,12 @@ pub enum HarnessClientMessage {
     Compact {
         #[serde(default)]
         focus: Option<String>,
+    },
+    RemoveQueuedPrompt {
+        index: usize,
+    },
+    SteerQueuedPrompt {
+        index: usize,
     },
 }
 

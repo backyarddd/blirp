@@ -766,4 +766,154 @@ describe('HarnessStreamStore', () => {
 
     store.dispose();
   });
+
+  it('syncs queuedPrompts from server queue_updated events', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['a', 'b'],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['a', 'b']);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2000, {
+        type: 'queue_updated',
+        queued_prompts: [],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual([]);
+
+    store.dispose();
+  });
+
+  it('dispatches remove_queued_prompt over WS and optimistically removes the entry', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['first', 'second'],
+      }),
+    });
+
+    expect(store.removeQueuedPrompt(0)).toBe(true);
+    expect(store.queuedPrompts).toEqual(['second']);
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toEqual([
+      { type: 'remove_queued_prompt', index: 0 },
+    ]);
+
+    store.dispose();
+  });
+
+  it('dispatches only steer_queued_prompt over WS without duplicate send_prompt frames', async () => {
+    const { store: runtimeStore, ws: runtimeWs } = await openStore(
+      makeSession({ status: 'working', engine_kind: 'runtime' }),
+    );
+
+    runtimeWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['first', 'second', 'third'],
+      }),
+    });
+
+    expect(runtimeStore.steerQueuedPrompt(1)).toBe(true);
+    expect(runtimeStore.queuedPrompts).toEqual(['second', 'first', 'third']);
+    const runtimeFrames = runtimeWs.sent.map((raw) => JSON.parse(raw) as { type: string });
+    expect(runtimeFrames).toEqual([{ type: 'steer_queued_prompt', index: 1 }]);
+    expect(runtimeFrames.some((f) => f.type === 'send_prompt')).toBe(false);
+
+    runtimeStore.dispose();
+
+    const { store: nativeStore, ws: nativeWs } = await openStore(
+      makeSession({ id: 'sess-native', status: 'working', engine_kind: 'native' }),
+    );
+
+    nativeWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['first', 'second'],
+      }),
+    });
+
+    expect(nativeStore.steerQueuedPrompt(1)).toBe(true);
+    expect(nativeStore.queuedPrompts).toEqual(['first']);
+    const nativeFrames = nativeWs.sent.map((raw) => JSON.parse(raw) as { type: string });
+    expect(nativeFrames).toEqual([{ type: 'steer_queued_prompt', index: 1 }]);
+    expect(nativeFrames.some((f) => f.type === 'send_prompt')).toBe(false);
+
+    nativeStore.dispose();
+  });
+
+  it('does not double-pop identical queued prompts after server queue_updated', async () => {
+    const { store, ws } = await openStore(
+      makeSession({ status: 'working', engine_kind: 'runtime' }),
+    );
+
+    expect(store.sendPrompt('run tests', [], 'queue')).toBe(true);
+    expect(store.sendPrompt('run tests', [], 'queue')).toBe(true);
+    expect(store.queuedPrompts).toEqual(['run tests', 'run tests']);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['run tests'],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['run tests']);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: 'run tests',
+        attachments: [],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['run tests']);
+
+    store.dispose();
+  });
+
+  it('does not pop queuedPrompts on Native direct steer user_message with turn_seq null', async () => {
+    const session = makeSession({ status: 'working', engine_kind: 'native' });
+    const { store, ws } = await openStore(session);
+
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [],
+      last_seq: 0,
+      queued_prompts: ['fix bug'],
+      subagent_ids: [],
+    });
+    expect(store.queuedPrompts).toEqual(['fix bug']);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: null,
+        text: 'fix bug',
+        attachments: [],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['fix bug']);
+
+    store.dispose();
+  });
 });

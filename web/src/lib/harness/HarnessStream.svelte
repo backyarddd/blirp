@@ -50,6 +50,7 @@
     session: Session;
     stream: HarnessStreamStore;
     verbose: boolean;
+    compact?: boolean;
     showAgentsBar: boolean;
     oncloseagentsbar: () => void;
     onreverted?: () => void;
@@ -61,6 +62,7 @@
     session,
     stream,
     verbose,
+    compact = false,
     showAgentsBar,
     oncloseagentsbar,
     onreverted,
@@ -92,7 +94,11 @@
   }
 
   let scrollEl: HTMLDivElement | undefined = $state();
+  let innerEl: HTMLDivElement | undefined = $state();
   let pinnedToBottom = $state(true);
+  let lastClientHeight = 0;
+  let lastScrollHeight = 0;
+  let lastScrollTop = 0;
 
   const expandedThinking = new SvelteSet<string>();
   const collapsedThinking = new SvelteSet<string>();
@@ -168,17 +174,40 @@
     return parts.join(' · ');
   }
 
+  function pinNow(el: HTMLDivElement): void {
+    el.scrollTop = el.scrollHeight;
+    lastClientHeight = el.clientHeight;
+    lastScrollHeight = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
+  }
+
   function onScroll(): void {
     const el = scrollEl;
     if (!el) return;
+    const geomChanged =
+      el.clientHeight !== lastClientHeight || el.scrollHeight !== lastScrollHeight;
+    const scrolledUp = el.scrollTop < lastScrollTop - 1;
+    lastClientHeight = el.clientHeight;
+    lastScrollHeight = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
+
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (pinnedToBottom && geomChanged && !scrolledUp) {
+      pinNow(el);
+      return;
+    }
     pinnedToBottom = distance < 48;
   }
 
-  function scrollToBottom(): void {
-    if (!scrollEl) return;
-    scrollEl.scrollTop = scrollEl.scrollHeight;
+  export function scrollToBottom(): void {
     pinnedToBottom = true;
+    if (!scrollEl) return;
+    pinNow(scrollEl);
+    requestAnimationFrame(() => {
+      if (scrollEl && pinnedToBottom) {
+        pinNow(scrollEl);
+      }
+    });
   }
 
   // Keep pinned to bottom when new stream content or approvals arrive.
@@ -188,10 +217,33 @@
     if (pinnedToBottom && scrollEl) {
       requestAnimationFrame(() => {
         if (scrollEl && pinnedToBottom) {
-          scrollEl.scrollTop = scrollEl.scrollHeight;
+          pinNow(scrollEl);
         }
       });
     }
+  });
+
+  // Keep pinned to bottom when either the stream viewport or its inner content resizes
+  // (e.g., composer/queue/attachments height changes, markdown/image loads, thinking collapse).
+  $effect(() => {
+    const el = scrollEl;
+    const inner = innerEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    lastClientHeight = el.clientHeight;
+    lastScrollHeight = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
+    const ro = new ResizeObserver(() => {
+      if (pinnedToBottom) {
+        pinNow(el);
+      } else {
+        lastClientHeight = el.clientHeight;
+        lastScrollHeight = el.scrollHeight;
+        lastScrollTop = el.scrollTop;
+      }
+    });
+    ro.observe(el);
+    if (inner) ro.observe(inner);
+    return () => ro.disconnect();
   });
 
   function toggleSet(set: SvelteSet<string>, id: string): void {
@@ -363,7 +415,7 @@
 
   // Tactile y/a/n keyboard shortcuts when an approval is pending and focus isn't in an input.
   $effect(() => {
-    if (stream.pendingApprovals.length === 0) return;
+    if (compact || stream.pendingApprovals.length === 0) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
@@ -409,7 +461,7 @@
 
 <svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
 
-<div class="stream-wrap">
+<div class="stream-wrap" class:compact>
   {#if showAgentsStrip}
     <div class="agents-bar" role="region" aria-label="Agent stack">
       <div class="agents-left">
@@ -455,7 +507,7 @@
   {/if}
 
   <div class="stream" bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
-    <div class="stream-inner">
+    <div class="stream-inner" bind:this={innerEl}>
       {#if entries.length === 0}
         <div class="welcome">
           <div class="welcome-icon" aria-hidden="true">
@@ -1093,6 +1145,7 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    overflow-anchor: none;
     padding: 20px 20px 24px;
     display: flex;
     flex-direction: column;
@@ -1891,6 +1944,29 @@
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-magenta) { color: #dcbcff; }
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-cyan) { color: #7fe0e8; }
   :global(:root[data-theme='dark']) .shell-out :global(.ansi-fg-bright-white) { color: #ffffff; }
+
+  .stream-wrap.compact .stream {
+    padding: 10px 12px 12px;
+  }
+  .stream-wrap.compact .stream-inner {
+    gap: 10px;
+  }
+  .stream-wrap.compact .welcome {
+    padding: 16px 8px;
+    gap: 10px;
+  }
+  .stream-wrap.compact .quick-grid {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .stream-wrap.compact .user-prompt {
+    padding: 8px 10px;
+  }
+  .stream-wrap.compact .user-text,
+  .stream-wrap.compact .assistant-block {
+    font-size: 13px;
+    line-height: 1.5;
+  }
 
   @media (max-width: 640px) {
     .stream {

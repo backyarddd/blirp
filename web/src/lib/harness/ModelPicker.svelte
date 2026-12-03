@@ -13,11 +13,20 @@
     providerId: string;
     modelId: string;
     initialQuery?: string;
+    compact?: boolean;
     onselect: (providerId: string, modelId: string) => void;
     onclose: () => void;
   }
 
-  let { overview, providerId, modelId, initialQuery = '', onselect, onclose }: Props = $props();
+  let {
+    overview,
+    providerId,
+    modelId,
+    initialQuery = '',
+    compact = false,
+    onselect,
+    onclose,
+  }: Props = $props();
 
   interface ModelRow {
     provider: ProviderInfo;
@@ -138,7 +147,7 @@
 </script>
 
 <div class="picker-backdrop" role="presentation" onclick={onclose}></div>
-<div class="picker card" role="dialog" aria-label="Select model" tabindex="-1" onkeydown={onKeydown}>
+<div class="picker card" class:compact role="dialog" aria-label="Select model" tabindex="-1" onkeydown={onKeydown}>
   <div class="search-row">
     <Search size={14} class="faint" aria-hidden="true" />
     <input
@@ -299,6 +308,12 @@
     gap: 8px;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border);
+  }
+  .picker.compact {
+    max-height: min(260px, 50vh);
+  }
+  .picker.compact .search-row {
+    padding: 6px 8px;
   }
   .search-input {
     flex: 1;

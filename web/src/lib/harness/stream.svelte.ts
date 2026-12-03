@@ -382,6 +382,7 @@ export class HarnessStreamStore {
   #turnCounter = 0;
   #turnSeqById = new Map<string, number>();
   #pendingUserSeq = 0;
+  #sawQueueUpdated = false;
 
   #finalizeOpenThinking(items: StreamItem[], ts: number, turnId?: string): void {
     for (let i = 0; i < items.length; i++) {
@@ -714,7 +715,12 @@ export class HarnessStreamStore {
         } else {
           items.push(authoritative);
         }
-        if (!replayingSnapshot && this.queuedPrompts.length > 0) {
+        if (
+          !replayingSnapshot &&
+          !this.#sawQueueUpdated &&
+          ev.turn_seq !== null &&
+          this.queuedPrompts.length > 0
+        ) {
           const head = this.queuedPrompts[0];
           const attachLabel =
             ev.text === '' && ev.attachments.length > 0
@@ -965,6 +971,13 @@ export class HarnessStreamStore {
         this.board = ev.items;
         break;
       }
+      case 'queue_updated': {
+        if (!replayingSnapshot) {
+          this.#sawQueueUpdated = true;
+          this.queuedPrompts = ev.queued_prompts;
+        }
+        break;
+      }
       case 'subagent_spawned': {
         items.push({
           kind: 'subagent',
@@ -1167,7 +1180,11 @@ export class HarnessStreamStore {
             sentAfterSeq: this.#lastSeq,
           },
         ];
-      } else if (mode === 'queue' || this.session.engine_kind === 'runtime') {
+      } else if (mode === 'steer' && this.session.engine_kind === 'runtime') {
+        const label =
+          trimmed || (attachments.length > 0 ? `[${attachments.length} attachment(s)]` : '');
+        this.queuedPrompts = [label, ...this.queuedPrompts];
+      } else if (mode === 'queue') {
         const label =
           trimmed || (attachments.length > 0 ? `[${attachments.length} attachment(s)]` : '');
         this.queuedPrompts = [...this.queuedPrompts, label];
@@ -1176,8 +1193,28 @@ export class HarnessStreamStore {
     return sent;
   }
 
-  removeQueuedPrompt(index: number): void {
-    this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
+  removeQueuedPrompt(index: number): boolean {
+    const sent = this.#send({ type: 'remove_queued_prompt', index });
+    if (sent) {
+      this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
+    }
+    return sent;
+  }
+
+  steerQueuedPrompt(index: number): boolean {
+    const sent = this.#send({ type: 'steer_queued_prompt', index });
+    if (sent) {
+      if (this.session.engine_kind === 'runtime') {
+        const target = this.queuedPrompts[index];
+        if (target !== undefined) {
+          const rest = this.queuedPrompts.filter((_, i) => i !== index);
+          this.queuedPrompts = [target, ...rest];
+        }
+      } else {
+        this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
+      }
+    }
+    return sent;
   }
 
   cancelTurn(): boolean {

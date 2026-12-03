@@ -38,6 +38,13 @@ Always read relevant files before editing them. Prefer targeted `edit_file` chan
 Use `update_board` to track multi-step tasks and `mem_record` to capture durable decisions or gotchas.\n\
 Verify changes with tests or build commands when appropriate, and never fabricate outputs.";
 
+/// A user steering message queued mid-turn for [`NativeEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteeringMessage {
+    pub text: String,
+    pub attachments: Vec<String>,
+}
+
 /// Parameters for executing one turn in [`NativeEngine`].
 pub struct NativeTurnParams {
     pub session_id: String,
@@ -52,7 +59,7 @@ pub struct NativeTurnParams {
     pub attachments: Vec<String>,
     pub inject_memory: bool,
     pub handoff_prefix: Option<String>,
-    pub steering_queue: Arc<Mutex<Vec<String>>>,
+    pub steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     pub subagent_spawner: Option<SubagentSpawner>,
 }
 
@@ -131,6 +138,48 @@ impl NativeEngine {
         }
     }
 
+    fn build_user_message(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        text: &str,
+        attachments: &[String],
+        handoff_prefix: Option<&str>,
+    ) -> CanonicalMessage {
+        let mut user_parts = Vec::new();
+        let mut prompt_text = String::new();
+        if let Some(handoff) = handoff_prefix
+            && !handoff.trim().is_empty()
+        {
+            prompt_text.push_str(handoff.trim());
+            prompt_text.push_str("\n\n");
+        }
+        prompt_text.push_str(text);
+        prompt_text = crate::runtimes::format_prompt_with_attachments(&prompt_text, attachments);
+        let mut attached_images = Vec::new();
+        for att in attachments {
+            if let Some((_path, media_type, base64)) =
+                crate::runtimes::load_runtime_image_attachment(
+                    cwd,
+                    self.paths.home(),
+                    session_id,
+                    att,
+                )
+            {
+                attached_images.push(ContentPart::Image {
+                    media_type: media_type.to_string(),
+                    base64,
+                });
+            }
+        }
+        user_parts.push(ContentPart::Text { text: prompt_text });
+        user_parts.extend(attached_images);
+        CanonicalMessage {
+            role: CanonicalRole::User,
+            parts: user_parts,
+        }
+    }
+
     /// Execute one full user turn (potentially spanning multiple ReAct tool steps).
     pub async fn run_turn(
         &self,
@@ -149,39 +198,13 @@ impl NativeEngine {
         });
 
         // Build and persist the user turn.
-        let mut user_parts = Vec::new();
-        let mut prompt_text = String::new();
-        if let Some(ref handoff) = params.handoff_prefix
-            && !handoff.trim().is_empty()
-        {
-            prompt_text.push_str(handoff.trim());
-            prompt_text.push_str("\n\n");
-        }
-        prompt_text.push_str(&params.prompt);
-        prompt_text =
-            crate::runtimes::format_prompt_with_attachments(&prompt_text, &params.attachments);
-        let mut attached_images = Vec::new();
-        for att in &params.attachments {
-            if let Some((_path, media_type, base64)) =
-                crate::runtimes::load_runtime_image_attachment(
-                    &params.cwd,
-                    self.paths.home(),
-                    &params.session_id,
-                    att,
-                )
-            {
-                attached_images.push(ContentPart::Image {
-                    media_type: media_type.to_string(),
-                    base64,
-                });
-            }
-        }
-        user_parts.push(ContentPart::Text { text: prompt_text });
-        user_parts.extend(attached_images);
-        let user_msg = CanonicalMessage {
-            role: CanonicalRole::User,
-            parts: user_parts,
-        };
+        let user_msg = self.build_user_message(
+            &params.session_id,
+            &params.cwd,
+            &params.prompt,
+            &params.attachments,
+            params.handoff_prefix.as_deref(),
+        );
 
         let mut messages = self.load_messages(&params.session_id);
         let segment_id = blirp_core::new_id();
@@ -249,7 +272,7 @@ impl NativeEngine {
             }
 
             // Inject any user steering messages queued mid-turn before calling the model.
-            let steered: Vec<String> = {
+            let steered: Vec<SteeringMessage> = {
                 let mut q = params
                     .steering_queue
                     .lock()
@@ -257,7 +280,13 @@ impl NativeEngine {
                 std::mem::take(&mut *q)
             };
             for s in steered {
-                let steer_msg = CanonicalMessage::user_text(s.clone());
+                let steer_msg = self.build_user_message(
+                    &params.session_id,
+                    &params.cwd,
+                    &s.text,
+                    &s.attachments,
+                    None,
+                );
                 last_turn_seq = self.persist_turn(
                     &params.session_id,
                     &segment_id,
@@ -266,7 +295,16 @@ impl NativeEngine {
                     &steer_msg,
                 );
                 messages.push(steer_msg);
-                self.persist_event(&params.session_id, EventKind::User, &s, None);
+                self.persist_event(
+                    &params.session_id,
+                    EventKind::User,
+                    &s.text,
+                    if s.attachments.is_empty() {
+                        None
+                    } else {
+                        Some(json!({ "attachments": s.attachments }))
+                    },
+                );
             }
 
             let req = CompletionRequest {
@@ -430,6 +468,15 @@ impl NativeEngine {
             }
 
             if step.tool_calls.is_empty() {
+                let has_steering = !cancel.is_cancelled()
+                    && !params
+                        .steering_queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty();
+                if has_steering {
+                    continue;
+                }
                 stop_reason = step.stop_reason;
                 break;
             }
@@ -1654,6 +1701,214 @@ mod tests {
                 ..
             }
         )));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn native_engine_continues_on_steering_message_after_no_tool_call_step() {
+        #[derive(Clone)]
+        struct MockSteerState {
+            counter: Arc<AtomicUsize>,
+            steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
+            captured_bodies: Arc<Mutex<Vec<String>>>,
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let steering_queue = Arc::new(Mutex::new(Vec::<SteeringMessage>::new()));
+        let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(state): State<MockSteerState>, body: String| async move {
+                    state.captured_bodies.lock().unwrap().push(body);
+                    let step = state.counter.fetch_add(1, Ordering::SeqCst);
+                    let sse_body = if step == 0 {
+                        state
+                            .steering_queue
+                            .lock()
+                            .unwrap()
+                            .push(SteeringMessage {
+                                text: "Follow up with the screenshot".into(),
+                                attachments: vec!["uploads/pic.png".into()],
+                            });
+                        concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Initial reply\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        )
+                    } else {
+                        concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Handled steered follow-up\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        )
+                    };
+                    ([("content-type", "text/event-stream")], sse_body).into_response()
+                }),
+            )
+            .with_state(MockSteerState {
+                counter: counter.clone(),
+                steering_queue: steering_queue.clone(),
+                captured_bodies: captured_bodies.clone(),
+            });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        store_provider_secret(
+            &paths,
+            "anthropic",
+            &ProviderSecretPayload {
+                api_key: Some("sk-ant-test-key-12345678".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let now = blirp_core::now_ms();
+        let session = Session {
+            id: blirp_core::new_id(),
+            project_id: project.id.clone(),
+            machine_id: "m1".into(),
+            agent: "native".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: work.to_string_lossy().into_owned(),
+            title: Some("Test native steer".into()),
+            status: SessionStatus::Working,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: now,
+            ended_at: None,
+            last_activity_at: now,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: -1,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Native,
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            effort: Some(EffortLevel::Medium),
+            permission_mode: Some(PermissionMode::Ask),
+            context_used: 0,
+            context_limit: 1_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        store.insert_session(&session).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "anthropic".into(),
+            ProviderConfig {
+                enabled: true,
+                base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        );
+
+        let http = providers::build_http_client().unwrap();
+        let engine = NativeEngine::new(
+            paths,
+            store.clone(),
+            http,
+            ToolRegistry::new(McpManager::new()),
+        );
+        let gate = Arc::new(ApprovalGate::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let res = engine
+            .run_turn(
+                &cfg,
+                NativeTurnParams {
+                    session_id: session.id.clone(),
+                    project_id: project.id.clone(),
+                    turn_id: "turn_steer".into(),
+                    cwd: work,
+                    provider_id: "anthropic".into(),
+                    model_id: "claude-sonnet-4-6".into(),
+                    effort: EffortLevel::Medium,
+                    permission_mode: PermissionMode::Ask,
+                    prompt: "Initial prompt".into(),
+                    attachments: Vec::new(),
+                    inject_memory: false,
+                    handoff_prefix: None,
+                    steering_queue: steering_queue.clone(),
+                    subagent_spawner: None,
+                },
+                gate,
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert_eq!(res.stop_reason, StopReason::EndTurn);
+        assert_eq!(res.final_text, "Handled steered follow-up");
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert!(steering_queue.lock().unwrap().is_empty());
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("Follow up with the screenshot"));
+        assert!(bodies[1].contains("uploads/pic.png"));
+
+        let turns = store.list_harness_turns(&session.id).unwrap();
+        assert_eq!(turns.len(), 4); // user, assistant, steered user, assistant
+        assert!(turns[2].canonical_json.contains("uploads/pic.png"));
+
+        let (events, _) = store.events_page(&session.id, -1, 50).unwrap();
+        let steered_ev = events
+            .iter()
+            .find(|e| e.kind == EventKind::User && e.text == "Follow up with the screenshot")
+            .expect("steered user event persisted");
+        assert_eq!(
+            steered_ev
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("attachments"))
+                .cloned(),
+            Some(json!(["uploads/pic.png"]))
+        );
 
         server_task.abort();
     }
