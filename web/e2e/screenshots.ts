@@ -10,6 +10,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { type Browser, chromium, type Page } from '@playwright/test';
@@ -243,10 +244,151 @@ async function main(): Promise<void> {
   let exited = false;
   let log: WriteStream | undefined;
   let browser: Browser | undefined;
+  let mockServer: Server | undefined;
   try {
     mkdirSync(blirpHome, { recursive: true });
     mkdirSync(join(userHome, '.claude', 'projects'), { recursive: true });
     mkdirSync(join(userHome, 'AppData', 'Local', 'Temp'), { recursive: true });
+
+    let mockStep = 0;
+    mockServer = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        mockStep++;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        if (mockStep === 1) {
+          const chunks = [
+            {
+              choices: [
+                {
+                  delta: {
+                    reasoning_content:
+                      'Auditing src/orders.js: paginate should validate limit bounds and handle missing cursors cleanly before returning next_cursor.',
+                  },
+                },
+              ],
+            },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_board_1',
+                        type: 'function',
+                        function: {
+                          name: 'update_board',
+                          arguments: JSON.stringify({
+                            items: [
+                              { id: '1', title: 'Audit cursor bounds in src/orders.js', status: 'done' },
+                              { id: '2', title: 'Clamp page limit to 1..100', status: 'done' },
+                              { id: '3', title: 'Verify node test suite passes', status: 'in_progress' },
+                            ],
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 1,
+                        id: 'call_edit_1',
+                        type: 'function',
+                        function: {
+                          name: 'edit_file',
+                          arguments: JSON.stringify({
+                            path: 'src/orders.js',
+                            old_string: '  const start = cursor === null ? 0 : items.findIndex((o) => o.id === cursor) + 1;',
+                            new_string:
+                              '  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));\n  const idx = cursor === null ? -1 : items.findIndex((o) => o.id === cursor);\n  const start = idx === -1 ? 0 : idx + 1;',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 18420, completion_tokens: 310, prompt_cache_hit_tokens: 14200 },
+            },
+          ];
+          for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        if (mockStep === 2) {
+          const cmd =
+            process.platform === 'win32'
+              ? "Write-Host \"`e[32mPASS`e[0m test/orders.test.js (5/5 tests) `e[90m18ms`e[0m\"; Write-Host \"`e[36mOK`e[0m cursor bounds verified\""
+              : "printf '\\033[32mPASS\\033[0m test/orders.test.js (5/5 tests) \\033[90m18ms\\033[0m\\n'";
+          const chunks = [
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_sh_1',
+                        type: 'function',
+                        function: { name: 'run_shell', arguments: JSON.stringify({ command: cmd }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+              usage: { prompt_tokens: 19240, completion_tokens: 95, prompt_cache_hit_tokens: 16800 },
+            },
+          ];
+          for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        const chunks = [
+          {
+            choices: [
+              {
+                delta: {
+                  content:
+                    'Hardened `paginate()` in `src/orders.js` so `limit` is clamped to `1..100` and unknown cursors safely start from index `0`.\n\n- **File changed:** `src/orders.js` (`+3 -1`)\n- **Verification:** `PASS test/orders.test.js (5/5 tests)`',
+                },
+              },
+            ],
+          },
+          {
+            choices: [{ delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 21450, completion_tokens: 142, prompt_cache_hit_tokens: 18900 },
+          },
+        ];
+        for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise<void>((resolveListen) => mockServer!.listen(0, '127.0.0.1', () => resolveListen()));
+    const addr = mockServer.address();
+    const mockPort = typeof addr === 'object' && addr ? addr.port : 0;
+
     seedDisk(code);
 
     // Agents installed under the real home (npm globals, ~/.local/bin, ...) stay out of PATH, so
@@ -256,9 +398,16 @@ async function main(): Promise<void> {
       .split(delimiter)
       .filter((p) => p && !p.toLowerCase().startsWith(realHome))
       .join(delimiter);
+    mkdirSync(join(blirpHome, 'secrets', 'providers'), { recursive: true });
+    writeFileSync(
+      join(blirpHome, 'secrets', 'providers', 'deepseek.json'),
+      JSON.stringify({ api_key: 'sk-demo-local-mock' }),
+    );
     writeFileSync(
       join(blirpHome, 'config.toml'),
       '[machine]\nname = "workstation"\n\n[memory]\nsummarizer = "none"\n\n[sync]\nrelay = "disabled"\n\n[update]\ncheck = false\n\n' +
+        '[harness]\ndefault_provider = "deepseek"\ndefault_model = "deepseek-reasoner"\ndefault_permission_mode = "bypass"\n\n' +
+        `[providers.deepseek]\nenabled = true\nbase_url = "http://127.0.0.1:${mockPort}/v1"\n\n` +
         demoShell(path),
     );
     // Allowlist, not the parent environment: anything else (SHELL, ZDOTDIR, HISTFILE, BASH_ENV,
@@ -358,11 +507,25 @@ async function main(): Promise<void> {
     await waitFor('the notes session to end', 30_000, async () => (LIVE.includes((await api<Session>('GET', `/api/sessions/${ended.id}`)).status) ? undefined : true));
     await launch(infra, 'Review staging network changes');
     const tests = await launch(acme, 'Run the test suite');
+    const harness = await api<Session>('POST', '/api/sessions', {
+      project_id: acme,
+      agent: 'deepseek',
+      engine_kind: 'native',
+      provider_id: 'deepseek',
+      model_id: 'deepseek-reasoner',
+      permission_mode: 'bypass',
+      prompt: 'Harden paginate() cursor bounds in src/orders.js and run tests.',
+    });
+    await api('PATCH', `/api/sessions/${harness.id}`, { title: 'Harden cursor pagination bounds' });
+    await waitFor('the demo harness turn to finish', 30_000, async () => {
+      const s = await api<Session>('GET', `/api/sessions/${harness.id}`);
+      return s.status === 'idle' && mockStep >= 3 ? true : undefined;
+    });
 
     // Only what this script seeded may exist: proves nothing from the real home was ingested.
     const all = await api<{ items: Session[] }>('GET', '/api/sessions?limit=200&include_children=true');
     const projects = await api<Project[]>('GET', '/api/projects');
-    if (all.items.length !== 4) throw new Error(`expected 4 demo sessions, found ${all.items.length}`);
+    if (all.items.length !== 5) throw new Error(`expected 5 demo sessions, found ${all.items.length}`);
     const names = projects.map((p) => p.name).sort();
     if (names.join() !== 'acme-api,design-notes,infra') throw new Error(`unexpected projects: ${names.join(', ')}`);
 
@@ -406,7 +569,17 @@ async function main(): Promise<void> {
       console.log(`wrote docs/images/${name}.png`);
     };
 
-    // 1. Workspace: live terminal with the memory panel showing what the session was given.
+    // 1. Native Harness workspace with Review-to-Ship drawer open.
+    await page.goto(`${url}/sessions/${harness.id}`);
+    await page.getByText('Hardened').first().waitFor({ timeout: 15_000 });
+    // Close Memory panel if open so the Review-to-Ship drawer takes center stage cleanly.
+    const memToggle = page.getByRole('button', { name: 'Memory panel', exact: true });
+    if ((await memToggle.getAttribute('aria-pressed')) === 'true') await memToggle.click();
+    await page.getByRole('button', { name: /^Review\s+\d/ }).first().click();
+    await page.getByRole('button', { name: /Cross-Model Review/i }).waitFor({ timeout: 10_000 });
+    await shot('harness');
+
+    // 2. Terminal workspace: live terminal with the memory panel showing what the session was given.
     await page.goto(`${url}/sessions/${tests.id}`);
     await page.locator('.xterm').waitFor();
     const toggle = page.getByRole('button', { name: 'Memory panel', exact: true });
@@ -421,29 +594,39 @@ async function main(): Promise<void> {
     await shot('memory');
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // 4. New session dialog.
-    await page.goto(`${url}/sessions/${tests.id}`);
-    await page.locator('.xterm').waitFor();
+    // 4. New session dialog (Native Harness tab).
+    await page.goto(`${url}/sessions/${harness.id}`);
     await page.getByRole('button', { name: 'New session' }).first().click();
     const dialog = page.getByRole('dialog', { name: 'New session' });
     await dialog.waitFor();
     await dialog.getByLabel('Project').selectOption({ label: 'acme-api' });
+    await dialog.locator('option', { hasText: 'Loading providers' }).waitFor({ state: 'detached', timeout: 15_000 }).catch(() => {});
     await dialog.getByPlaceholder('What should the agent work on?').fill('Paginate /invoices the same way as /orders, with tests.');
-    await sleep(1500);
+    await sleep(600);
     await shot('new-session');
     await page.keyboard.press('Escape');
 
-    // 5. Machines & Sync with this machine as the hub and a pairing invite.
+    // 5. Providers & Models settings.
+    await page.goto(`${url}/settings/providers`);
+    await page.setViewportSize({ width: 1440, height: 1280 });
+    await page.getByRole('button', { name: 'Refresh catalog' }).waitFor({ timeout: 15_000 });
+    await page.getByText('Direct API Providers').first().waitFor({ timeout: 10_000 });
+    await shot('providers');
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // 6. Machines & Sync with this machine as the hub and a pairing invite.
     await page.goto(`${url}/settings/sync`);
-    page.once('dialog', (d) => void d.accept());
     await page.getByRole('button', { name: 'Enable hub' }).click();
+    const confirmDialog = page.getByRole('dialog');
+    await confirmDialog.waitFor();
+    await confirmDialog.getByRole('button', { name: 'Enable hub' }).click();
     await page.getByTestId('sync-role').filter({ hasText: 'hub' }).waitFor();
     await page.getByRole('button', { name: 'Create invite' }).click();
     await page.getByText('Pairing code').waitFor();
     for (const b of await page.locator('.toast').getByRole('button', { name: 'Dismiss' }).all()) await b.click();
     await shot('sync');
 
-    // 6. Phone width.
+    // 7. Phone width.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${url}/projects/${acme}`);
     await page.locator('.page-title').first().waitFor();
@@ -451,6 +634,9 @@ async function main(): Promise<void> {
     await context.close();
   } finally {
     await browser?.close();
+    if (mockServer) {
+      await new Promise<void>((r) => mockServer!.close(() => r()));
+    }
     if (daemon && !exited) {
       const d = daemon;
       const done = new Promise((r) => d.once('exit', r));
