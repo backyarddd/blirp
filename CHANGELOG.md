@@ -10,6 +10,24 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-03
+
+### Added
+
+- **Live model catalog & CLI discovery**: `blirp-agent` now fetches and caches up-to-date models from `models.dev` (24 h disk cache), OpenRouter `/api/v1/models` (6 h cache), `~/.codex/models_cache.json`, `agy models`, and `opencode models` (15 m cache), with refreshed late-2026 offline fallbacks and `?refresh=1` support across `/api/providers` and `/api/machines/{id}/providers`.
+- **Split Harness / Provider and Model selectors**: `New Session` (primary and 2-model Split View compare) now separates **Harness / Provider** and **Model** into dedicated dropdowns with custom model ID entry and a live **Refresh** button; mid-session `ModelPicker` adds provider filter pills.
+
+### Changed
+
+- **Desktop-native Harness workspace**: Native Harness sessions now render edge-to-edge on the workspace canvas with a centered `880px` reading column, modern welcome screen with quick-start prompts, elevated user prompt cards, and a floating composer card integrating Model, Effort, Permission, Agents, and a smooth linear context bar while preserving full tool, diff, and shell verboseness.
+- **Reworked Settings experience**: Categorized icon sidebar, tabbed `Providers & Models` (`Models & Providers` + `Safety, Fallbacks & MCP`) with expandable API key rows and collapsed uninstalled CLIs, compact scannable `CLI Hooks & Terminal` rows, grouped `Memory` sections, and tightened `Appearance` and `About` layouts.
+
+### Fixed
+
+- Auto-detection no longer marks broken/stub CLI shims (such as Windows `copilot` when `--version` fails) as `[Ready]`.
+- Guarded `ModelPicker` against opening in ended or read-only sessions, preserved the `Agents` toggle and context readout on ended sessions, and prevented narrow-viewport overflow in the Harness welcome header.
+- Enforced bounded HTTP body reads and atomic unique-temp cache writes for remote model catalog refreshes, and respected `BLIRP_LOOPBACK_ONLY=0` overrides.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
@@ -544,7 +562,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/backyarddd/blirp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/backyarddd/blirp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/backyarddd/blirp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/backyarddd/blirp/compare/v0.3.0...v0.4.0
