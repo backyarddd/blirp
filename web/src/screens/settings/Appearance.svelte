@@ -5,6 +5,7 @@
   import { isMac } from '../../lib/prefs';
   import {
     LIMITS,
+    TERMINAL_DEFAULTS,
     resetTerminalSettings,
     setTerminalSettings,
     terminalSettings,
@@ -21,6 +22,20 @@
   const perm = $derived(app.notifyPermission);
   let test: { ok: boolean; detail: string } | null = $state(null);
   let testing = $state(false);
+
+  const terminalAtDefaults = $derived(
+    terminalSettings.fontSize === TERMINAL_DEFAULTS.fontSize &&
+      terminalSettings.lineHeight === TERMINAL_DEFAULTS.lineHeight &&
+      terminalSettings.letterSpacing === TERMINAL_DEFAULTS.letterSpacing &&
+      terminalSettings.cursorStyle === TERMINAL_DEFAULTS.cursorStyle &&
+      terminalSettings.cursorBlink === TERMINAL_DEFAULTS.cursorBlink &&
+      (!isMac || terminalSettings.macOptionIsMeta === TERMINAL_DEFAULTS.macOptionIsMeta),
+  );
+
+  function resetTerminal(): void {
+    resetTerminalSettings();
+    app.toast('Terminal settings reset to defaults', 'info');
+  }
 
   function update(patch: Partial<NotifyPrefs>): void {
     app.setNotifyPrefs({ ...prefs, ...patch });
@@ -60,6 +75,7 @@
     <label for="term-font">Font size</label>
     <input
       id="term-font"
+      class="input"
       type="number"
       min={LIMITS.fontSize.min}
       max={LIMITS.fontSize.max}
@@ -70,6 +86,7 @@
     <label for="term-line">Line height</label>
     <input
       id="term-line"
+      class="input"
       type="number"
       min={LIMITS.lineHeight.min}
       max={LIMITS.lineHeight.max}
@@ -80,6 +97,7 @@
     <label for="term-spacing">Letter spacing (px)</label>
     <input
       id="term-spacing"
+      class="input"
       type="number"
       min={LIMITS.letterSpacing.min}
       max={LIMITS.letterSpacing.max}
@@ -90,6 +108,7 @@
     <label for="term-cursor">Cursor</label>
     <select
       id="term-cursor"
+      class="select"
       value={terminalSettings.cursorStyle}
       onchange={(e) => setTerminalSettings({ cursorStyle: e.currentTarget.value as CursorStyle })}
     >
@@ -113,7 +132,7 @@
     </label>
   {/if}
   <div class="row">
-    <button type="button" class="btn" onclick={resetTerminalSettings}>Reset to defaults</button>
+    <button type="button" class="btn" disabled={terminalAtDefaults} onclick={resetTerminal}>Reset to defaults</button>
   </div>
   <p class="hint">Saved in this browser only.</p>
 </section>
@@ -152,19 +171,24 @@
       {permissionHint(perm)}
     {/if}
   </p>
+  {#if perm === 'denied'}
+    <p class="hint bad" role="status">
+      Desktop notifications are blocked for this site. Re-enable them in your browser's site permissions to receive notifications outside blirp.
+    </p>
+  {/if}
   <div class="row">
-    {#if perm === 'default' || perm === 'denied'}
+    {#if perm === 'default'}
       <button type="button" class="btn" onclick={() => app.enableBrowserNotifications()}>Enable desktop notifications</button>
     {/if}
-    <button type="button" class="btn" disabled={testing} onclick={sendTest}>Send test notification</button>
+    <button type="button" class="btn" disabled={testing || !prefs.enabled} onclick={sendTest}>Send test notification</button>
   </div>
   {#if test}
     <p class="hint" class:bad={!test.ok} role="status">
       {test.ok ? '' : 'Not shown:'}
       {test.detail}
       {#if test.ok}
-        Nothing appeared? Check Do not disturb / Focus (Windows: Settings > System > Notifications, and allow blirp or
-        your browser there; macOS: System Settings > Notifications).
+        Nothing appeared? Check Do not disturb / Focus (Windows: Settings &gt; System &gt; Notifications, and allow blirp or
+        your browser there; macOS: System Settings &gt; Notifications).
       {/if}
     </p>
   {/if}
@@ -172,7 +196,6 @@
 
 <style>
   .h {
-    font-size: 15px;
     margin: 0 0 10px;
   }
   .grid {
@@ -180,7 +203,7 @@
     grid-template-columns: max-content minmax(0, 160px);
     align-items: center;
     gap: 8px 12px;
-    margin-bottom: 8px;
+    margin-bottom: 10px;
   }
   .events {
     border: 0;

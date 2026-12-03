@@ -61,12 +61,11 @@
 
 <style>
   .update-banner {
-    grid-row: 2;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 6px 10px;
-    padding: 6px 16px;
+    padding: 6px 14px;
     font-size: 13px;
     background: var(--accent-soft);
     border-bottom: 1px solid var(--border);

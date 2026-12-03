@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Search from '@lucide/svelte/icons/search';
+  import X from '@lucide/svelte/icons/x';
   import { app } from '../app.svelte';
   import { nav, navigate } from '../router.svelte';
   import { href } from '../router';
@@ -16,6 +18,7 @@
     group: 'Actions' | 'This session' | 'This project' | 'Sessions' | 'Projects';
     label: string;
     hint: string;
+    shortcut?: string;
     run: () => void;
   }
 
@@ -38,21 +41,66 @@
 
   const go = (to: string) => () => navigate(to);
 
+  function jumpToNextWaiting(): void {
+    const waiting = app.sessions.filter((s) => s.status === 'waiting');
+    if (waiting.length === 0) {
+      app.toast('No sessions waiting for attention.', 'info');
+      return;
+    }
+    const current = nav.route.name === 'sessions' ? nav.route.sessionId : null;
+    const idx = current ? waiting.findIndex((s) => s.id === current) : -1;
+    const next = waiting[(idx + 1) % waiting.length];
+    if (next) navigate(href.sessions(next.id));
+  }
+
   const items: Item[] = $derived.by(() => {
     const q = query.trim();
+    const waitingCount = app.sessions.filter((s) => s.status === 'waiting').length;
     const actions: Item[] = [
       ...(app.control
-        ? [{ id: 'a:new', group: 'Actions' as const, label: 'New session', hint: shortcutLabel('T', isMac), run: () => app.openNewSession() }]
+        ? [
+            {
+              id: 'a:new',
+              group: 'Actions' as const,
+              label: 'New session',
+              hint: '',
+              shortcut: shortcutLabel('T', isMac),
+              run: () => app.openNewSession(),
+            },
+          ]
         : []),
-      ...(q ? [{ id: 'a:search', group: 'Actions' as const, label: `Search memory for "${q}"`, hint: '', run: go(href.search(q)) }] : []),
+      {
+        id: 'a:next-waiting',
+        group: 'Actions',
+        label: 'Jump to next waiting session',
+        hint: waitingCount > 0 ? `${waitingCount} waiting` : 'none waiting',
+        shortcut: 'Alt+N',
+        run: jumpToNextWaiting,
+      },
+      ...(q
+        ? [
+            {
+              id: 'a:search',
+              group: 'Actions' as const,
+              label: `Search transcripts & memory for "${q}"`,
+              hint: '',
+              run: go(href.search(q)),
+            },
+          ]
+        : []),
       {
         id: 'a:grid',
         group: 'Actions',
         label: nav.route.name === 'grid' ? 'Leave grid view' : 'Grid view',
-        hint: shortcutLabel('G', isMac),
+        hint: '',
+        shortcut: shortcutLabel('G', isMac),
         run: go(nav.route.name === 'grid' ? href.sessions() : href.grid()),
       },
       { id: 'a:projects', group: 'Actions', label: 'Go to projects', hint: '', run: go(href.projects()) },
+      { id: 'a:sessions', group: 'Actions', label: 'Go to sessions', hint: '', run: go(href.sessions()) },
+      { id: 'a:searchpage', group: 'Actions', label: 'Open search', hint: '', run: go(href.search()) },
+      { id: 'a:worktrees', group: 'Actions', label: 'Open Worktrees', hint: 'session git worktrees', run: go(href.worktrees()) },
+      { id: 'a:providers', group: 'Actions', label: 'Open Providers & Models', hint: 'API keys & models', run: go(href.settings('providers')) },
       { id: 'a:trash', group: 'Actions', label: 'Open the Trash', hint: 'deleted projects', run: go(href.trash()) },
       {
         id: 'a:archived',
@@ -61,8 +109,6 @@
         hint: '',
         run: () => (app.showArchived = !app.showArchived),
       },
-      { id: 'a:sessions', group: 'Actions', label: 'Go to sessions', hint: '', run: go(href.sessions()) },
-      { id: 'a:searchpage', group: 'Actions', label: 'Open search', hint: '', run: go(href.search()) },
       { id: 'a:settings', group: 'Actions', label: 'Settings', hint: '', run: go(href.settings()) },
       { id: 'a:theme', group: 'Actions', label: 'Toggle light / dark theme', hint: '', run: toggleTheme },
     ];
@@ -88,13 +134,15 @@
       hint: `${agentLabel(s.agent)} · ${app.projectLabel(s.project_id)} · ${sessionStatusInfo(s).label}`,
       run: go(href.sessions(s.id)),
     }));
-    const projects: Item[] = app.realProjects.filter((p) => app.showArchived || !app.archived.has(projectKey(p))).map((p) => ({
-      id: `p:${p.id}`,
-      group: 'Projects',
-      label: p.name,
-      hint: p.paths[0]?.path ?? '',
-      run: go(href.project(p.id)),
-    }));
+    const projects: Item[] = app.realProjects
+      .filter((p) => app.showArchived || !app.archived.has(projectKey(p)))
+      .map((p) => ({
+        id: `p:${p.id}`,
+        group: 'Projects',
+        label: p.name,
+        hint: p.paths[0]?.path ?? '',
+        run: go(href.project(p.id)),
+      }));
     const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
     const match = (it: Item): boolean => {
       const hay = `${it.label} ${it.hint}`.toLowerCase();
@@ -133,26 +181,32 @@
   class="palette"
   aria-label="Command palette"
   onclose={() => (app.paletteOpen = false)}
-  onclick={(e) => {
+  onpointerdown={(e) => {
     if (e.target === dialog) app.paletteOpen = false;
   }}
 >
-  <input
-    bind:this={input}
-    bind:value={query}
-    oninput={() => (active = 0)}
-    onkeydown={onKey}
-    class="q"
-    type="text"
-    placeholder="Jump to a session or project, or type a command…"
-    role="combobox"
-    aria-expanded="true"
-    aria-controls="palette-list"
-    aria-activedescendant={items.length ? `pal-${active}` : undefined}
-    aria-autocomplete="list"
-    autocomplete="off"
-    spellcheck="false"
-  />
+  <div class="search-bar">
+    <Search size={16} class="search-icon" aria-hidden="true" />
+    <input
+      bind:this={input}
+      bind:value={query}
+      oninput={() => (active = 0)}
+      onkeydown={onKey}
+      class="q"
+      type="text"
+      placeholder="Jump to a session or project, or type a command…"
+      role="combobox"
+      aria-expanded="true"
+      aria-controls="palette-list"
+      aria-activedescendant={items.length ? `pal-${active}` : undefined}
+      aria-autocomplete="list"
+      autocomplete="off"
+      spellcheck="false"
+    />
+    <button type="button" class="icon-btn sm" aria-label="Close command palette" onclick={() => (app.paletteOpen = false)}>
+      <X size={15} />
+    </button>
+  </div>
   <ul id="palette-list" role="listbox" aria-label="Results">
     {#each items as it, i (it.id)}
       {#if i === 0 || items[i - 1]?.group !== it.group}
@@ -169,12 +223,21 @@
         onmousemove={() => (active = i)}
       >
         <span class="ellipsis">{it.label}</span>
-        <span class="hint ellipsis">{it.hint}</span>
+        {#if it.shortcut}
+          <kbd>{it.shortcut}</kbd>
+        {:else if it.hint}
+          <span class="hint ellipsis">{it.hint}</span>
+        {/if}
       </li>
     {:else}
       <li class="none" role="presentation">No matches</li>
     {/each}
   </ul>
+  <div class="foot" aria-hidden="true">
+    <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+    <span><kbd>↵</kbd> select</span>
+    <span><kbd>Esc</kbd> close</span>
+  </div>
 </dialog>
 
 <style>
@@ -182,22 +245,37 @@
     width: min(620px, calc(100vw - 24px));
     margin-top: 12vh;
     padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 14px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
     background: var(--panel);
     color: var(--text);
     box-shadow: var(--shadow-lg);
     overflow: hidden;
   }
   .palette::backdrop {
-    background: rgb(15 17 21 / 0.35);
+    background: var(--backdrop);
+  }
+  .search-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px 10px 14px;
+    border-bottom: 1px solid var(--border);
+    transition: border-color 0.12s ease;
+  }
+  .search-bar:focus-within {
+    border-bottom-color: var(--focus);
+  }
+  .search-bar :global(.search-icon) {
+    color: var(--text-3);
+    flex: none;
   }
   .q {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     border: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 14px 16px;
-    font-size: 15px;
+    padding: 2px 0;
+    font-size: 14.5px;
     background: transparent;
     outline: none;
   }
@@ -205,35 +283,54 @@
     list-style: none;
     margin: 0;
     padding: 6px;
-    max-height: min(420px, 60vh);
+    max-height: min(400px, 56vh);
     overflow: auto;
   }
   .group {
     padding: 8px 10px 4px;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text-3);
   }
   [role='option'] {
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding: 8px 10px;
-    border-radius: 8px;
+    gap: 14px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
+    font-size: 13.5px;
   }
   [role='option'].active {
-    background: var(--accent-soft);
+    background: var(--selected);
+    color: var(--text);
   }
   [role='option'] .hint {
     max-width: 50%;
     flex: none;
   }
   .none {
-    padding: 16px;
-    color: var(--text-2);
+    padding: 18px;
+    color: var(--text-3);
     text-align: center;
+    font-size: 13px;
+  }
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 7px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+  .foot span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 </style>

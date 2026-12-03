@@ -51,6 +51,15 @@ const mk = (id: string, last: number): Session => ({
   project_updated_at: 0,
   compacted_at: null,
   context_near_full_at: null,
+  engine_kind: 'pty',
+  provider_id: null,
+  model_id: null,
+  effort: null,
+  permission_mode: null,
+  context_used: 0,
+  context_limit: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
 });
 
 function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {

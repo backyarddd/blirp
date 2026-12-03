@@ -51,7 +51,7 @@
 
 <div class="page">
   <div class="page-inner">
-    <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.projects()}>Projects</a> / <span aria-current="page">Trash</span></nav>
+    <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.projects()}>Projects</a> <span class="sep" aria-hidden="true">/</span> <span class="current" aria-current="page">Trash</span></nav>
     <h1 class="page-title">Trash</h1>
     <p class="muted sub">
       Deleted projects wait here with their sessions and memory; their sessions are hidden until you restore them. Restoring
@@ -86,14 +86,6 @@
 </div>
 
 <style>
-  .crumbs {
-    color: var(--text-3);
-    margin-bottom: 6px;
-  }
-  .crumbs a {
-    color: var(--text-2);
-    text-decoration: none;
-  }
   .sub {
     margin: 0 0 16px;
     max-width: 720px;

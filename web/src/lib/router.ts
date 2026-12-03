@@ -3,8 +3,8 @@
 export type ProjectTab = 'overview' | 'sessions' | 'memory' | 'wiki' | 'resources' | 'files' | 'hub-files' | 'git';
 export const PROJECT_TABS: readonly ProjectTab[] = ['overview', 'sessions', 'memory', 'wiki', 'resources', 'files', 'hub-files', 'git'];
 
-export type SettingsSection = 'agents' | 'memory' | 'sync' | 'portal' | 'appearance' | 'about';
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['agents', 'memory', 'sync', 'portal', 'appearance', 'about'];
+export type SettingsSection = 'providers' | 'agents' | 'memory' | 'sync' | 'portal' | 'appearance' | 'about';
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'agents', 'memory', 'sync', 'portal', 'appearance', 'about'];
 
 export type Route =
   | { name: 'sessions'; sessionId: string | null }
@@ -61,7 +61,7 @@ export function matchRoute(pathname: string, search = ''): Route {
         return { name: 'search', q: params.get('q') ?? '', project: params.get('project'), kind: params.get('kind') };
       break;
     case 'settings':
-      if (b === undefined) return { name: 'settings', section: 'agents' };
+      if (b === undefined) return { name: 'settings', section: 'providers' };
       if (isSection(b) && seg.length === 2) return { name: 'settings', section: b };
       break;
   }
@@ -86,7 +86,7 @@ export const href = {
     const qs = p.toString();
     return qs ? `/search?${qs}` : '/search';
   },
-  settings: (section: SettingsSection = 'agents'): string => `/settings/${section}`,
+  settings: (section: SettingsSection = 'providers'): string => `/settings/${section}`,
 };
 
 /** Should a click on this anchor be handled by the client router? */

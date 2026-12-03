@@ -1,7 +1,16 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api, errorMessage } from '../../lib/api/client';
-  import type { BriefMode, DistillPause, MemoryConfig, SettingsView, Summarizer, SummarizerPick } from '../../lib/api/types.gen';
+  import type {
+    BriefMode,
+    DistillPause,
+    HarnessConfig,
+    MemoryConfig,
+    ProvidersOverview,
+    SettingsView,
+    Summarizer,
+    SummarizerPick,
+  } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
   import { describeAutoSummarizer } from '../../lib/memory';
   import { agentLabel } from '../../lib/status';
@@ -13,11 +22,58 @@
   let form: MemoryConfig = $state(
     untrack(() => ({ ...settings.config.memory, inject_disabled_agents: [...settings.config.memory.inject_disabled_agents] })),
   );
+  let distillProvider = $state(untrack(() => settings.config.harness.distill_provider ?? ''));
+  let distillModel = $state(untrack(() => settings.config.harness.distill_model ?? ''));
+  let providersOverview = $state.raw<ProvidersOverview | null>(null);
+  let providersRequested = false;
   let saving = $state(false);
   let formError: string | null = $state(null);
 
+  $effect(() => {
+    if (form.summarizer !== 'native' || providersRequested) return;
+    providersRequested = true;
+    api.providers
+      .list()
+      .then((o) => {
+        providersOverview = o;
+      })
+      .catch(() => {
+        // Provider catalog unavailable; selectors still keep current/default options.
+      });
+  });
+
+  const distillProviders = $derived(
+    (providersOverview?.providers ?? []).filter((p) => p.kind === 'native_api'),
+  );
+  const effectiveDistillProviderId = $derived(
+    distillProvider.trim() || settings.config.harness.default_provider,
+  );
+  const selectedDistillProvider = $derived(
+    (providersOverview?.providers ?? []).find((p) => p.id === effectiveDistillProviderId),
+  );
+
+  const isDirty = $derived.by(() => {
+    const saved = settings.config.memory;
+    const savedHarness = settings.config.harness;
+    const normAgents = (list: readonly string[]): string => [...list].sort().join('\0');
+    return (
+      form.summarizer !== saved.summarizer ||
+      form.ollama_model.trim() !== saved.ollama_model.trim() ||
+      form.brief_mode !== saved.brief_mode ||
+      form.inject !== saved.inject ||
+      form.distill_idle_secs !== saved.distill_idle_secs ||
+      form.daily_distill_limit !== saved.daily_distill_limit ||
+      form.inject_max_chars !== saved.inject_max_chars ||
+      form.distill_max_chars !== saved.distill_max_chars ||
+      normAgents(form.inject_disabled_agents) !== normAgents(saved.inject_disabled_agents) ||
+      distillProvider.trim() !== (savedHarness.distill_provider ?? '').trim() ||
+      distillModel.trim() !== (savedHarness.distill_model ?? '').trim()
+    );
+  });
+
   const SUMMARIZERS: { id: Summarizer; label: string }[] = [
-    { id: 'auto', label: 'Automatic (your default agent)' },
+    { id: 'auto', label: 'Automatic (best ready CLI or native provider)' },
+    { id: 'native', label: 'Native Harness provider (configured API key)' },
     { id: 'claude', label: 'Claude Code (Sonnet)' },
     { id: 'codex', label: 'Codex' },
     { id: 'ollama', label: 'Ollama (local model)' },
@@ -103,8 +159,22 @@
       return;
     }
     saving = true;
+    const nextHarness: HarnessConfig = { ...settings.config.harness };
+    const dp = distillProvider.trim();
+    const dm = distillModel.trim();
+    if (dp) nextHarness.distill_provider = dp;
+    else delete nextHarness.distill_provider;
+    if (dm) nextHarness.distill_model = dm;
+    else delete nextHarness.distill_model;
     const s = await app.saveSettings(
-      { config: { ...settings.config, memory: { ...form, ollama_model: form.ollama_model.trim() } }, base: settings.config },
+      {
+        config: {
+          ...settings.config,
+          memory: { ...form, ollama_model: form.ollama_model.trim() },
+          harness: nextHarness,
+        },
+        base: settings.config,
+      },
       'Memory settings saved',
     );
     saving = false;
@@ -157,6 +227,48 @@
       </span>
     {/if}
   </label>
+  {#if form.summarizer === 'native'}
+    <div class="grid">
+      <label class="field">
+        <span>Distill provider</span>
+        <select
+          class="select"
+          bind:value={distillProvider}
+          onchange={() => {
+            const p = distillProviders.find((x) => x.id === distillProvider);
+            if (p && distillModel && !p.models.some((m) => m.model_id === distillModel)) {
+              distillModel = '';
+            }
+          }}
+        >
+          <option value="">Default ({settings.config.harness.default_provider})</option>
+          {#if distillProvider && !distillProviders.some((p) => p.id === distillProvider)}
+            <option value={distillProvider}>{distillProvider}</option>
+          {/if}
+          {#each distillProviders as p (p.id)}
+            <option value={p.id}>{p.display_name}{p.configured ? '' : ' (not configured)'}</option>
+          {/each}
+        </select>
+        <span class="hint">Override the provider used for background memory distilling (e.g. a fast cheap model).</span>
+      </label>
+
+      <label class="field">
+        <span>Distill model</span>
+        <select class="select" bind:value={distillModel}>
+          <option value="">
+            {distillProvider ? 'Provider default' : `Default (${settings.config.harness.default_model})`}
+          </option>
+          {#if distillModel && !(selectedDistillProvider?.models ?? []).some((m) => m.model_id === distillModel)}
+            <option value={distillModel}>{distillModel}</option>
+          {/if}
+          {#each selectedDistillProvider?.models ?? [] as m (m.model_id)}
+            <option value={m.model_id}>{m.display_name}</option>
+          {/each}
+        </select>
+        <span class="hint">Model used for summarizing sessions into project memory.</span>
+      </label>
+    </div>
+  {/if}
   {#if form.summarizer === 'ollama' || form.summarizer === 'auto'}
     <label class="field">
       <span>Ollama model</span>
@@ -205,7 +317,7 @@
   {#if app.admin}
     <div class="row">
       <span class="spacer"></span>
-      <button type="submit" class="btn primary" disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      <button type="submit" class="btn primary" disabled={saving || !isDirty}>{saving ? 'Saving…' : 'Save'}</button>
     </div>
   {/if}
 </fieldset>

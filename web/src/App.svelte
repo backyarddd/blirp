@@ -46,6 +46,15 @@ import { closePane } from './lib/panes';
     untrack(() => app.markSeen());
   });
 
+  // Handle `blirp://new` deep links (`/sessions?new=1`) on route navigation after boot.
+  $effect(() => {
+    void nav.url;
+    if (!app.booted) return;
+    untrack(() => {
+      app.consumeNewSessionQuery();
+    });
+  });
+
   function currentProjectId(): string | null {
     if (route.name === 'project') return route.projectId;
     if (route.name === 'sessions' && route.sessionId) return app.sessionById.get(route.sessionId)?.project_id ?? null;
@@ -65,15 +74,35 @@ import { closePane } from './lib/panes';
     if (next) navigate(href.sessions(next));
   }
 
+  function jumpToNextWaiting(): void {
+    const waiting = app.sessions.filter((s) => s.status === 'waiting');
+    if (waiting.length === 0) {
+      app.toast('No sessions waiting for attention.', 'info');
+      return;
+    }
+    const current = route.name === 'sessions' ? route.sessionId : null;
+    const idx = current ? waiting.findIndex((s) => s.id === current) : -1;
+    const next = waiting[(idx + 1) % waiting.length];
+    if (next) navigate(href.sessions(next.id));
+  }
+
   function onKey(e: KeyboardEvent): void {
     if (app.auth !== 'ok' || e.defaultPrevented) return;
     const inTerminal = e.target instanceof Element && e.target.closest('.xterm') !== null;
+    // Keep native editing shortcuts inside form fields; only the command palette opens from anywhere.
+    const inField =
+      !inTerminal &&
+      e.target instanceof HTMLElement &&
+      (e.target.matches('input, textarea, select, [contenteditable]') || e.target.isContentEditable);
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'n') {
+      if (inField) return;
+      e.preventDefault();
+      jumpToNextWaiting();
+      return;
+    }
     const action = matchShortcut(e, isMac, inTerminal);
     if (!action) return;
-    // Arrow chords keep their text-editing meaning inside form fields.
-    const inField =
-      !inTerminal && e.target instanceof HTMLElement && e.target.matches('input, textarea, select, [contenteditable]');
-    if (inField && (action === 'prev' || action === 'next')) return;
+    if (inField && action !== 'palette') return;
     e.preventDefault();
     switch (action) {
       case 'palette':

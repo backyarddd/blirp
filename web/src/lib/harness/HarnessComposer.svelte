@@ -1,0 +1,1479 @@
+<script lang="ts">
+  import AtSign from '@lucide/svelte/icons/at-sign';
+  import CornerDownLeft from '@lucide/svelte/icons/corner-down-left';
+  import Film from '@lucide/svelte/icons/film';
+  import Mic from '@lucide/svelte/icons/mic';
+  import MicOff from '@lucide/svelte/icons/mic-off';
+  import Paperclip from '@lucide/svelte/icons/paperclip';
+  import Play from '@lucide/svelte/icons/play';
+  import Square from '@lucide/svelte/icons/square';
+  import X from '@lucide/svelte/icons/x';
+  import { api, errorMessage } from '../api/client';
+  import type {
+    CustomCommandItem,
+    EffortLevel,
+    MentionItem,
+    ModelSpec,
+    PermissionMode,
+    ProvidersOverview,
+    Session,
+  } from '../api/types.gen';
+  import { app } from '../app.svelte';
+  import { resumeSession, sessionOps } from '../manage';
+  import { isMac } from '../prefs';
+  import { canResume, isLive } from '../status';
+  import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
+  import type { DrawerTab } from './HarnessHeader.svelte';
+  import { formatFileSize, mediaKindFromMime, type MediaKind } from './media';
+  import type { LightboxItem } from './MediaLightbox.svelte';
+  import ModelPicker from './ModelPicker.svelte';
+  import {
+    EFFORT_ORDER,
+    PERMISSION_ORDER,
+    formatTokens,
+    nextEffort,
+    nextPermissionMode,
+    permissionLabel,
+    type HarnessStreamStore,
+  } from './stream.svelte';
+
+  interface Props {
+    session: Session;
+    stream: HarnessStreamStore;
+    overview: ProvidersOverview | null;
+    autofocus?: boolean;
+    modelPickerOpen: boolean;
+    onmodelpickertoggle: (open: boolean) => void;
+    onopendrawer: (tab: DrawerTab) => void;
+    ontoggleterminal: () => void;
+    ontoggleagents: () => void;
+    onopenmedia?: (item: LightboxItem) => void;
+  }
+
+  let {
+    session,
+    stream,
+    overview,
+    autofocus = false,
+    modelPickerOpen,
+    onmodelpickertoggle,
+    onopendrawer,
+    ontoggleterminal,
+    ontoggleagents,
+    onopenmedia,
+  }: Props = $props();
+
+  interface SlashCommand {
+    name: string;
+    usage: string;
+    desc: string;
+    source?: string;
+    prompt?: string;
+  }
+
+  interface SpeechRecognitionResultItem {
+    readonly transcript: string;
+  }
+
+  interface SpeechRecognitionResultLike {
+    readonly isFinal: boolean;
+    readonly length: number;
+    readonly [index: number]: SpeechRecognitionResultItem | undefined;
+  }
+
+  interface SpeechRecognitionResultListLike {
+    readonly length: number;
+    readonly [index: number]: SpeechRecognitionResultLike | undefined;
+  }
+
+  interface SpeechRecognitionEventLike {
+    readonly resultIndex: number;
+    readonly results: SpeechRecognitionResultListLike;
+  }
+
+  interface SpeechRecognitionLike {
+    continuous: boolean;
+    interimResults: boolean;
+    lang: string;
+    onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+    onerror: (() => void) | null;
+    onend: (() => void) | null;
+    start(): void;
+    stop(): void;
+  }
+
+  type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+  function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+    if (typeof window === 'undefined') return null;
+    const raw: unknown =
+      Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
+    return typeof raw === 'function' ? (raw as SpeechRecognitionCtor) : null;
+  }
+
+  const speechCtor = getSpeechRecognitionCtor();
+
+  const BUILTIN_COMMANDS: readonly SlashCommand[] = [
+    { name: '/model', usage: '/model', desc: 'Switch active model or provider' },
+    { name: '/effort', usage: '/effort [low|medium|high|xhigh]', desc: 'Cycle or set reasoning effort' },
+    { name: '/compact', usage: '/compact [focus]', desc: 'Compact conversation context' },
+    { name: '/rewind', usage: '/rewind [turn]', desc: 'Rewind code & chat to an earlier turn' },
+    { name: '/mode', usage: '/mode [ask|auto_edit|plan|bypass]', desc: 'Cycle or set permission mode' },
+    { name: '/review', usage: '/review', desc: 'Toggle file diffs & revert drawer' },
+    { name: '/audit', usage: '/audit', desc: 'Toggle tool & permission audit log' },
+    { name: '/board', usage: '/board', desc: 'Toggle task checklist & subagents' },
+    { name: '/details', usage: '/details', desc: 'Toggle memory, context & MCP details' },
+    { name: '/memory', usage: '/memory', desc: 'Open project memory panel' },
+    { name: '/mcp', usage: '/mcp', desc: 'Inspect connected MCP servers' },
+    { name: '/terminal', usage: '/terminal', desc: 'Toggle inline auxiliary shell' },
+    { name: '/fork', usage: '/fork', desc: 'Fork session into a new branch/session' },
+    { name: '/clear', usage: '/clear', desc: 'Clear visible stream viewport' },
+  ];
+
+  interface ComposerAttachment {
+    name: string;
+    path: string;
+    kind: MediaKind;
+    size: number;
+    previewUrl: string | null;
+  }
+
+  let draft = $state('');
+  let caretPos = $state(0);
+  let attachments: ComposerAttachment[] = $state([]);
+  let uploading = $state(false);
+  let dragOver = $state(false);
+  let resuming = $state(false);
+  let cmdIndex = $state(0);
+  let modelPickerQuery = $state('');
+  let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let fileInputEl: HTMLInputElement | undefined = $state();
+
+  // Dynamic custom slash commands / skills
+  let customCommands: CustomCommandItem[] = $state.raw([]);
+
+  // @-mention autocomplete state
+  let mentionItems: MentionItem[] = $state.raw([]);
+  let mentionIndex = $state(0);
+  let mentionDismissedAt: number | null = $state(null);
+
+  // Voice dictation state
+  let listening = $state(false);
+  let recognition: SpeechRecognitionLike | null = null;
+
+  function revokeAttachments(list: readonly ComposerAttachment[]): void {
+    for (const a of list) {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    }
+  }
+
+  $effect(() => {
+    return () => {
+      revokeAttachments(attachments);
+      if (recognition) {
+        recognition.stop();
+        recognition = null;
+      }
+    };
+  });
+
+  // Load custom slash commands / skills for the active session.
+  $effect(() => {
+    const sid = session.id;
+    let cancelled = false;
+    customCommands = [];
+    api.sessions
+      .commands(sid)
+      .then((list) => {
+        if (!cancelled) customCommands = list;
+      })
+      .catch(() => {
+        // Older or remote daemons may not expose /commands yet.
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const live = $derived(isLive(stream.status));
+  const disabled = $derived(!app.control || stream.readonly || !live);
+
+  $effect(() => {
+    if (autofocus && live) textareaEl?.focus();
+  });
+
+  // Auto-grow textarea cleanly up to 200px.
+  $effect(() => {
+    void draft;
+    const el = textareaEl;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(200, Math.max(24, el.scrollHeight))}px`;
+  });
+
+  const allCommands: SlashCommand[] = $derived.by(() => {
+    const builtinNames = new Set(BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()));
+    const custom: SlashCommand[] = [];
+    for (const c of customCommands) {
+      const normalized = c.name.startsWith('/') ? c.name : `/${c.name}`;
+      if (builtinNames.has(normalized.toLowerCase())) continue;
+      custom.push({
+        name: normalized,
+        usage: c.prompt.includes('$ARGUMENTS') ? `${normalized} [args]` : normalized,
+        desc: c.description || c.source,
+        source: c.source,
+        prompt: c.prompt,
+      });
+    }
+    return [...BUILTIN_COMMANDS, ...custom];
+  });
+
+  // Slash command matching when typing a single-line leading `/`.
+  const slashQuery = $derived.by(() => {
+    if (!draft.startsWith('/') || draft.includes('\n')) return null;
+    const firstSpace = draft.indexOf(' ');
+    if (firstSpace !== -1) return null;
+    return draft.toLowerCase();
+  });
+
+  const matchingCommands = $derived(
+    slashQuery !== null
+      ? allCommands.filter((c) => c.name.toLowerCase().startsWith(slashQuery))
+      : [],
+  );
+
+  $effect(() => {
+    void slashQuery;
+    cmdIndex = 0;
+  });
+
+  // @-mention matching at current caret position.
+  interface MentionMatch {
+    start: number;
+    end: number;
+    query: string;
+  }
+
+  const mentionMatch: MentionMatch | null = $derived.by(() => {
+    if (slashQuery !== null) return null;
+    const pos = Math.min(Math.max(0, caretPos), draft.length);
+    const before = draft.slice(0, pos);
+    const m = /(?:^|\s)(@([^\s@]*))$/.exec(before);
+    if (!m || !m[1]) return null;
+    const start = pos - m[1].length;
+    if (mentionDismissedAt === start) return null;
+    return { start, end: pos, query: m[2] ?? '' };
+  });
+
+  $effect(() => {
+    const match = mentionMatch;
+    const sid = session.id;
+    if (!match || disabled) {
+      mentionItems = [];
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      api.sessions
+        .mentions(sid, match.query || undefined)
+        .then((items) => {
+          if (!cancelled) {
+            mentionItems = items.slice(0, 12);
+            mentionIndex = 0;
+          }
+        })
+        .catch(() => {
+          if (!cancelled) mentionItems = [];
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+
+  function syncCaret(): void {
+    if (textareaEl) {
+      caretPos = textareaEl.selectionStart ?? draft.length;
+    } else {
+      caretPos = draft.length;
+    }
+    if (mentionDismissedAt !== null && caretPos <= mentionDismissedAt) {
+      mentionDismissedAt = null;
+    }
+  }
+
+  function insertMention(item: MentionItem): void {
+    const match = mentionMatch;
+    if (!match) return;
+    const inserted = `@${item.value} `;
+    draft = draft.slice(0, match.start) + inserted + draft.slice(match.end);
+    const nextPos = match.start + inserted.length;
+    caretPos = nextPos;
+    mentionItems = [];
+    mentionDismissedAt = null;
+    requestAnimationFrame(() => {
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(nextPos, nextPos);
+    });
+  }
+
+  function toggleVoice(): void {
+    if (!speechCtor || disabled) return;
+    if (listening && recognition) {
+      recognition.stop();
+      recognition = null;
+      listening = false;
+      return;
+    }
+    try {
+      const rec = new speechCtor();
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.lang = navigator.language || 'en-US';
+      rec.onresult = (ev: SpeechRecognitionEventLike) => {
+        let spoken = '';
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const res = ev.results[i];
+          if (res?.isFinal && res[0]?.transcript) {
+            spoken += res[0].transcript;
+          }
+        }
+        const cleaned = spoken.trim();
+        if (cleaned) {
+          const sep = draft.length > 0 && !/\s$/.test(draft) ? ' ' : '';
+          draft = `${draft}${sep}${cleaned}`;
+          caretPos = draft.length;
+        }
+      };
+      rec.onerror = () => {
+        listening = false;
+        recognition = null;
+      };
+      rec.onend = () => {
+        listening = false;
+        recognition = null;
+      };
+      recognition = rec;
+      listening = true;
+      rec.start();
+    } catch (e) {
+      listening = false;
+      recognition = null;
+      app.toast(`Could not start voice dictation: ${errorMessage(e)}`);
+    }
+  }
+
+  async function rewindFromSlash(targetTurnSeq: number): Promise<void> {
+    try {
+      const res = await api.sessions.rewind(session.id, {
+        target_turn_seq: targetTurnSeq,
+        restore_code: true,
+        restore_chat: true,
+        fork: false,
+      });
+      const parts: string[] = [];
+      if (res.restored_files.length > 0) {
+        parts.push(`restored ${res.restored_files.length} ${res.restored_files.length === 1 ? 'file' : 'files'}`);
+      }
+      if (res.removed_turns > 0) {
+        parts.push(`removed ${res.removed_turns} ${res.removed_turns === 1 ? 'turn' : 'turns'}`);
+      }
+      app.toast(
+        parts.length > 0 ? `Rewound to turn #${targetTurnSeq} (${parts.join(' · ')})` : `Rewound to turn #${targetTurnSeq}`,
+        'info',
+      );
+    } catch (e) {
+      app.noteForbidden(e);
+      app.toast(`Could not rewind: ${errorMessage(e)}`);
+    }
+  }
+
+  // Active ModelSpec lookup from catalog.
+  const activeModelSpec: ModelSpec | undefined = $derived.by(() => {
+    const pid = stream.providerId || session.provider_id;
+    const mid = stream.modelId || session.model_id;
+    if (!overview || !mid) return undefined;
+    for (const p of overview.providers) {
+      if (pid && p.id !== pid) continue;
+      const found = p.models.find((m) => m.model_id === mid);
+      if (found) return found;
+    }
+    return undefined;
+  });
+
+  const modelDisplayName = $derived(
+    activeModelSpec?.display_name ??
+      stream.modelId ??
+      session.model_id ??
+      'Select model',
+  );
+
+  // Segmented 20-block Context Window Meter
+  const BLOCKS = 20;
+  const ctxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
+  const ctxPct = $derived(ctxLimit > 0 ? Math.min(100, Math.round((stream.contextUsed / ctxLimit) * 100)) : 0);
+  const filledBlocks = $derived(ctxLimit > 0 ? Math.min(BLOCKS, Math.round((ctxPct / 100) * BLOCKS)) : 0);
+  const ctxTone = $derived(ctxPct >= 90 ? 'crit' : ctxPct >= 75 ? 'warn' : 'ok');
+
+  const cacheHitPct = $derived.by(() => {
+    const total = stream.tokensIn + stream.cacheRead;
+    if (total <= 0) return 0;
+    return Math.round((stream.cacheRead / total) * 100);
+  });
+
+  const ctxTooltip = $derived(
+    `Input: ${formatTokens(stream.tokensIn)} · Output: ${formatTokens(stream.tokensOut)} · Cache read: ${formatTokens(stream.cacheRead)} (${cacheHitPct}% hit) · Cache write: ${formatTokens(stream.cacheWrite)}`,
+  );
+
+  function runSlashCommand(raw: string): boolean {
+    const trimmed = raw.trim();
+    const space = trimmed.indexOf(' ');
+    const cmd = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
+    const arg = space === -1 ? '' : trimmed.slice(space + 1).trim();
+
+    switch (cmd) {
+      case '/model': {
+        if (arg && overview) {
+          const q = arg.toLowerCase();
+          const matches: { pid: string; mid: string; name: string }[] = [];
+          for (const p of overview.providers) {
+            for (const m of p.models) {
+              const combo = `${p.id}/${m.model_id}`.toLowerCase();
+              if (
+                combo === q ||
+                m.model_id.toLowerCase() === q ||
+                combo.includes(q) ||
+                m.display_name.toLowerCase().includes(q) ||
+                p.id.toLowerCase() === q
+              ) {
+                matches.push({ pid: p.id, mid: m.model_id, name: m.display_name });
+              }
+            }
+          }
+          const exact = matches.find(
+            (x) => `${x.pid}/${x.mid}`.toLowerCase() === q || x.mid.toLowerCase() === q,
+          );
+          if (exact) {
+            stream.switchModel(exact.pid, exact.mid);
+            return true;
+          }
+          if (matches.length === 1 && matches[0]) {
+            stream.switchModel(matches[0].pid, matches[0].mid);
+            return true;
+          }
+          modelPickerQuery = arg;
+          onmodelpickertoggle(true);
+          return true;
+        }
+        modelPickerQuery = '';
+        onmodelpickertoggle(true);
+        return true;
+      }
+      case '/effort': {
+        const lower = arg.toLowerCase() as EffortLevel;
+        const target = (EFFORT_ORDER as readonly string[]).includes(lower)
+          ? lower
+          : nextEffort(stream.effort, activeModelSpec?.effort_levels);
+        stream.setEffort(target);
+        return true;
+      }
+      case '/compact':
+        stream.compact(arg || null);
+        app.toast('Compacting conversation context…', 'info');
+        return true;
+      case '/rewind': {
+        const parsed = arg ? Number.parseInt(arg, 10) : NaN;
+        let target: number;
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          target = parsed;
+        } else {
+          let latestSeq: number | null = null;
+          for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
+            const it = stream.visibleItems[i];
+            if (it && 'turnSeq' in it) {
+              latestSeq = it.turnSeq;
+              break;
+            }
+          }
+          if (latestSeq === null) {
+            app.toast('No turns available to rewind.', 'info');
+            return true;
+          }
+          target = Math.max(0, latestSeq - 1);
+        }
+        void rewindFromSlash(target);
+        return true;
+      }
+      case '/mode': {
+        const lower = arg.toLowerCase() as PermissionMode;
+        const target = (PERMISSION_ORDER as readonly string[]).includes(lower)
+          ? lower
+          : nextPermissionMode(stream.permissionMode);
+        stream.setPermissionMode(target);
+        return true;
+      }
+      case '/review':
+        onopendrawer('review');
+        return true;
+      case '/audit':
+        onopendrawer('audit');
+        return true;
+      case '/board':
+        onopendrawer('board');
+        return true;
+      case '/details':
+      case '/memory':
+      case '/mcp':
+        onopendrawer('details');
+        return true;
+      case '/terminal':
+        ontoggleterminal();
+        return true;
+      case '/fork':
+        sessionOps.fork(session);
+        return true;
+      case '/clear':
+        stream.clearLocalView();
+        return true;
+      default: {
+        const custom = customCommands.find((c) => {
+          const normalized = (c.name.startsWith('/') ? c.name : `/${c.name}`).toLowerCase();
+          return normalized === cmd;
+        });
+        if (!custom) return false;
+        const expanded = custom.prompt.includes('$ARGUMENTS')
+          ? custom.prompt.replaceAll('$ARGUMENTS', arg)
+          : arg
+            ? `${custom.prompt}\n\n${arg}`
+            : custom.prompt;
+        return stream.sendPrompt(expanded, [], 'queue');
+      }
+    }
+  }
+
+  function submit(steer = false): void {
+    if (disabled) return;
+    const text = draft.trim();
+    if (!text && attachments.length === 0) return;
+
+    if (text.startsWith('/') && attachments.length === 0) {
+      if (runSlashCommand(text)) {
+        draft = '';
+        return;
+      }
+    }
+
+    const paths = attachments.map((a) => a.path);
+    const mode = steer ? 'steer' : 'queue';
+    if (stream.sendPrompt(text, paths, mode)) {
+      draft = '';
+      revokeAttachments(attachments);
+      attachments = [];
+    }
+  }
+
+  function steerQueued(index: number): void {
+    const text = stream.queuedPrompts[index];
+    if (!text) return;
+    stream.removeQueuedPrompt(index);
+    stream.sendPrompt(text, [], 'steer');
+  }
+
+  function onKeydown(e: KeyboardEvent): void {
+    if (mentionMatch && mentionItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        mentionIndex = (mentionIndex + 1) % mentionItems.length;
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        mentionIndex = (mentionIndex - 1 + mentionItems.length) % mentionItems.length;
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = mentionItems[mentionIndex];
+        if (picked) insertMention(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        mentionDismissedAt = mentionMatch.start;
+        mentionItems = [];
+        return;
+      }
+    }
+
+    if (matchingCommands.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        cmdIndex = (cmdIndex + 1) % matchingCommands.length;
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        cmdIndex = (cmdIndex - 1 + matchingCommands.length) % matchingCommands.length;
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const picked = matchingCommands[cmdIndex];
+        if (picked) draft = `${picked.name} `;
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        draft = '';
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const picked = matchingCommands[cmdIndex];
+        if (picked) {
+          draft = '';
+          runSlashCommand(picked.name);
+        }
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      submit(true);
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submit(false);
+    }
+  }
+
+  export async function attachFiles(files: File[], folders = 0): Promise<void> {
+    await uploadFiles(files, folders);
+  }
+
+  async function uploadFiles(files: File[], folders = 0): Promise<void> {
+    if (folders > 0) app.toast("Folders aren't supported; drop the files inside instead.");
+    if (files.length === 0 || disabled) return;
+    const fits = files.filter((f) => {
+      if (f.size <= MAX_UPLOAD_BYTES) return true;
+      app.toast(`${f.name} is larger than 25 MB and was not uploaded.`);
+      return false;
+    });
+    if (fits.length === 0) return;
+    uploading = true;
+    try {
+      for (const rawFile of fits) {
+        // Give clipboard screenshots without a unique name a clear filename.
+        const fallbackExt = rawFile.type.startsWith('image/')
+          ? rawFile.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+          : rawFile.type.startsWith('video/')
+            ? rawFile.type.split('/')[1] || 'mp4'
+            : 'bin';
+        const displayName =
+          rawFile.name && rawFile.name !== 'image.png'
+            ? rawFile.name
+            : `pasted-${Date.now()}.${fallbackExt}`;
+        const file =
+          displayName === rawFile.name
+            ? rawFile
+            : new File([rawFile], displayName, { type: rawFile.type });
+        try {
+          const uploaded = await api.sessions.upload(session.id, file);
+          const kind = mediaKindFromMime(file.type, displayName);
+          const previewUrl =
+            kind === 'image' || kind === 'video' ? URL.createObjectURL(file) : null;
+          attachments = [
+            ...attachments,
+            { name: displayName, path: uploaded.path, kind, size: file.size, previewUrl },
+          ];
+        } catch (e) {
+          app.toast(`Could not upload ${displayName}: ${errorMessage(e)}`);
+        }
+      }
+    } finally {
+      uploading = false;
+    }
+  }
+
+  function removeAttachment(idx: number): void {
+    const target = attachments[idx];
+    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    attachments = attachments.filter((_, i) => i !== idx);
+  }
+
+  function onPaste(e: ClipboardEvent): void {
+    const action = pasteAction(e.clipboardData);
+    if (action.kind !== 'upload') return;
+    e.preventDefault();
+    void uploadFiles(action.files, action.folders);
+  }
+
+  function onDragOver(e: DragEvent): void {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    dragOver = true;
+    e.dataTransfer.dropEffect = disabled ? 'none' : 'copy';
+  }
+
+  function onDrop(e: DragEvent): void {
+    dragOver = false;
+    const action = dropAction(e.dataTransfer);
+    if (action.kind !== 'upload') return;
+    e.preventDefault();
+    void uploadFiles(action.files, action.folders);
+  }
+
+  function cycleEffort(): void {
+    if (disabled) return;
+    stream.setEffort(nextEffort(stream.effort, activeModelSpec?.effort_levels));
+  }
+
+  function cyclePermission(): void {
+    if (disabled) return;
+    stream.setPermissionMode(nextPermissionMode(stream.permissionMode));
+  }
+
+  async function handleResume(): Promise<void> {
+    if (resuming) return;
+    resuming = true;
+    try {
+      await resumeSession(session);
+    } finally {
+      resuming = false;
+    }
+  }
+</script>
+
+<div
+  class="composer-shell"
+  class:drag-over={dragOver}
+  role="region"
+  aria-label="Prompt composer"
+  ondragover={onDragOver}
+  ondragleave={() => (dragOver = false)}
+  ondrop={onDrop}
+>
+  {#if stream.queuedPrompts.length > 0 && live}
+    <div class="queue-strip" role="status">
+      <span class="mono small queue-tag">Queued ({stream.queuedPrompts.length})</span>
+      <span class="queue-text ellipsis small">{stream.queuedPrompts[0]}</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn sm ghost" onclick={() => steerQueued(0)}>Steer now</button>
+      <button type="button" class="btn sm ghost" onclick={() => stream.removeQueuedPrompt(0)}>Remove</button>
+    </div>
+  {/if}
+
+  {#if !live}
+    <div class="ended-bar">
+      <span class="muted small">Session has ended ({stream.status}).</span>
+      {#if app.control && canResume(session)}
+        <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
+          <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
+        </button>
+      {/if}
+    </div>
+  {:else}
+    <div class="prompt-frame">
+      {#if matchingCommands.length > 0}
+        <div class="slash-popup card" role="listbox" aria-label="Slash commands">
+          {#each matchingCommands as cmd, idx (cmd.name)}
+            <button
+              type="button"
+              class="slash-item"
+              class:active={idx === cmdIndex}
+              role="option"
+              aria-selected={idx === cmdIndex}
+              onmouseenter={() => (cmdIndex = idx)}
+              onclick={() => {
+                if (cmd.prompt && cmd.prompt.includes('$ARGUMENTS')) {
+                  draft = `${cmd.name} `;
+                  caretPos = draft.length;
+                } else {
+                  draft = '';
+                  runSlashCommand(cmd.name);
+                }
+                textareaEl?.focus();
+              }}
+            >
+              <span class="slash-left">
+                <span class="mono slash-name">{cmd.usage}</span>
+                {#if cmd.source}
+                  <span class="badge mono cmd-src">{cmd.source}</span>
+                {/if}
+              </span>
+              <span class="faint small ellipsis">{cmd.desc}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if mentionMatch && mentionItems.length > 0}
+        <div class="slash-popup mention-popup card" role="listbox" aria-label="Mention suggestions">
+          {#each mentionItems as item, idx (item.kind + ':' + item.value)}
+            <button
+              type="button"
+              class="slash-item"
+              class:active={idx === mentionIndex}
+              role="option"
+              aria-selected={idx === mentionIndex}
+              onmouseenter={() => (mentionIndex = idx)}
+              onclick={() => insertMention(item)}
+            >
+              <span class="slash-left ellipsis">
+                <AtSign size={11} class="faint" aria-hidden="true" />
+                <span class="mono slash-name ellipsis">{item.label}</span>
+                <span class="badge mono cmd-src">{item.kind}</span>
+              </span>
+              {#if item.detail}
+                <span class="faint small ellipsis">{item.detail}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      {#if attachments.length > 0}
+        <div class="att-list">
+          {#each attachments as att, idx (att.path + idx)}
+            {#if att.kind === 'image' && att.previewUrl}
+              <div class="att-thumb">
+                <button
+                  type="button"
+                  class="thumb-open"
+                  title="Preview {att.name}"
+                  onclick={() =>
+                    onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'image' })}
+                >
+                  <img src={att.previewUrl} alt={att.name} />
+                </button>
+                <span class="att-meta mono ellipsis" title={att.name}>
+                  {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
+                </span>
+                <button
+                  type="button"
+                  class="att-rm thumb-rm"
+                  aria-label="Remove {att.name}"
+                  onclick={() => removeAttachment(idx)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            {:else if att.kind === 'video' && att.previewUrl}
+              <div class="att-thumb video">
+                <button
+                  type="button"
+                  class="thumb-open"
+                  title="Preview video {att.name}"
+                  onclick={() =>
+                    onopenmedia?.({ url: att.previewUrl!, path: att.path, alt: att.name, kind: 'video' })}
+                >
+                  <!-- svelte-ignore a11y_media_has_caption -->
+                  <video src={att.previewUrl} muted preload="metadata" playsinline></video>
+                  <span class="vid-badge"><Film size={11} aria-hidden="true" /></span>
+                </button>
+                <span class="att-meta mono ellipsis" title={att.name}>
+                  {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
+                </span>
+                <button
+                  type="button"
+                  class="att-rm thumb-rm"
+                  aria-label="Remove {att.name}"
+                  onclick={() => removeAttachment(idx)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            {:else}
+              <span class="att-chip mono">
+                <Paperclip size={11} aria-hidden="true" />
+                <span class="ellipsis">{att.name}</span>
+                {#if att.size > 0}<span class="faint">{formatFileSize(att.size)}</span>{/if}
+                <button
+                  type="button"
+                  class="att-rm"
+                  aria-label="Remove {att.name}"
+                  onclick={() => removeAttachment(idx)}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+
+      <div class="input-row">
+        <span class="caret mono" aria-hidden="true">&gt;</span>
+        <textarea
+          bind:this={textareaEl}
+          class="prompt-input"
+          rows="1"
+          bind:value={draft}
+          {disabled}
+          placeholder='Try "fix typecheck errors", @ to mention files, or / for commands'
+          aria-label="Prompt input"
+          oninput={syncCaret}
+          onclick={syncCaret}
+          onkeyup={syncCaret}
+          onkeydown={onKeydown}
+          onpaste={onPaste}
+        ></textarea>
+        <div class="input-actions">
+          <input
+            bind:this={fileInputEl}
+            type="file"
+            multiple
+            class="sr-only"
+            onchange={(e) => {
+              const fl = e.currentTarget.files;
+              if (fl && fl.length > 0) void uploadFiles(Array.from(fl));
+              e.currentTarget.value = '';
+            }}
+          />
+          {#if speechCtor}
+            <button
+              type="button"
+              class="icon-btn sm mic-btn"
+              class:listening
+              title={listening ? 'Stop voice dictation' : 'Voice dictation'}
+              aria-label={listening ? 'Stop voice dictation' : 'Voice dictation'}
+              aria-pressed={listening}
+              {disabled}
+              onclick={toggleVoice}
+            >
+              {#if listening}<MicOff size={14} />{:else}<Mic size={14} />{/if}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="icon-btn sm"
+            title="Attach files"
+            aria-label="Attach files"
+            disabled={disabled || uploading}
+            onclick={() => fileInputEl?.click()}
+          >
+            <Paperclip size={14} />
+          </button>
+
+          {#if stream.isWorking}
+            <button
+              type="button"
+              class="btn sm danger stop-btn"
+              title="Cancel active turn"
+              disabled={!app.control || stream.readonly}
+              onclick={() => stream.cancelTurn()}
+            >
+              <Square size={10} fill="currentColor" aria-hidden="true" />Stop
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            class="btn sm primary send-btn"
+            title={stream.isWorking ? `Enter to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer` : 'Send prompt (Enter)'}
+            disabled={disabled || (!draft.trim() && attachments.length === 0)}
+            onclick={() => submit(false)}
+          >
+            <CornerDownLeft size={12} aria-hidden="true" />
+            <span>{stream.isWorking ? 'Queue' : 'Send'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <div class="hud">
+    <div class="hud-row">
+      <div class="hud-left">
+        <div class="model-anchor">
+          <button
+            type="button"
+            class="hud-btn model-btn mono"
+            disabled={disabled}
+            aria-expanded={modelPickerOpen}
+            title="Switch model or provider (/model)"
+            onclick={() => onmodelpickertoggle(!modelPickerOpen)}
+          >
+            <span class="diamond" aria-hidden="true">◆</span>
+            <span class="ellipsis">{modelDisplayName}</span>
+          </button>
+          {#if modelPickerOpen}
+            <ModelPicker
+              {overview}
+              providerId={stream.providerId || session.provider_id || ''}
+              modelId={stream.modelId || session.model_id || ''}
+              initialQuery={modelPickerQuery}
+              onselect={(pid, mid) => stream.switchModel(pid, mid)}
+              onclose={() => {
+                modelPickerQuery = '';
+                onmodelpickertoggle(false);
+              }}
+            />
+          {/if}
+        </div>
+
+        <span class="pipe" aria-hidden="true">|</span>
+
+        <div class="ctx-meter tone-{ctxTone}" title={ctxTooltip}>
+          <span class="blocks" aria-label="Context usage {ctxPct}%">
+            {#each Array.from({ length: BLOCKS }) as _, idx (idx)}
+              <span class="blk" class:filled={idx < filledBlocks}></span>
+            {/each}
+          </span>
+          <span class="mono num ctx-num">
+            {ctxPct}%
+            {#if ctxLimit > 0}
+              <span class="faint">| {formatTokens(stream.contextUsed)} / {formatTokens(ctxLimit)}</span>
+            {/if}
+          </span>
+          {#if ctxPct >= 75 && live && app.control && !stream.readonly}
+            <button
+              type="button"
+              class="compact-chip mono"
+              onclick={() => {
+                stream.compact(null);
+                app.toast('Compacting context…', 'info');
+              }}
+            >
+              Compact
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <button
+        type="button"
+        class="hud-btn effort-btn mono"
+        {disabled}
+        title="Cycle reasoning effort (/effort)"
+        onclick={cycleEffort}
+      >
+        <span class="ef-dot" aria-hidden="true">•</span>
+        <span>{stream.effort}</span>
+        <span class="faint">· /effort</span>
+      </button>
+    </div>
+
+    <div class="hud-row secondary">
+      <div class="hud-left">
+        <button
+          type="button"
+          class="perm-btn mono"
+          class:bypass={stream.permissionMode === 'bypass'}
+          {disabled}
+          title="Click or press Shift+Tab to cycle permission mode"
+          onclick={cyclePermission}
+        >
+          {#if stream.permissionMode === 'bypass'}
+            <span>▸▸ bypass permissions on</span>
+          {:else}
+            <span>{permissionLabel(stream.permissionMode)}</span>
+          {/if}
+          <span class="faint">(shift+tab to cycle)</span>
+        </button>
+
+        <span class="faint" aria-hidden="true">·</span>
+
+        <button
+          type="button"
+          class="agents-btn mono"
+          title="Toggle subagent switcher (Alt+Left)"
+          onclick={ontoggleagents}
+        >
+          <span>← {session.parent_session_id ? 'parent / agents' : 'for agents'}</span>
+          {#if stream.subagents.length > 0}
+            <span class="sub-cnt num">{stream.subagents.length}</span>
+          {/if}
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<style>
+  .composer-shell {
+    flex: none;
+    background: var(--panel);
+    display: flex;
+    flex-direction: column;
+  }
+  .composer-shell.drag-over .prompt-frame {
+    background: color-mix(in srgb, var(--focus) 7%, var(--panel));
+    border-top-color: var(--focus);
+    border-bottom-color: var(--focus);
+  }
+  .queue-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .queue-tag {
+    font-weight: 600;
+    color: var(--working);
+    flex: none;
+  }
+  .queue-text {
+    color: var(--text-2);
+  }
+  .ended-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+
+  .prompt-frame {
+    position: relative;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 12px;
+    display: grid;
+    gap: 6px;
+    background: var(--panel);
+  }
+  .slash-popup {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: calc(100% + 6px);
+    z-index: 40;
+    max-width: 520px;
+    max-height: 260px;
+    overflow: auto;
+    padding: 4px;
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+  }
+  .slash-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font-size: 12.5px;
+  }
+  .slash-item.active,
+  .slash-item:hover {
+    background: var(--selected);
+  }
+  .slash-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .slash-name {
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .cmd-src {
+    font-size: 10px;
+    padding: 0 5px;
+    height: 16px;
+    line-height: 16px;
+    flex: none;
+  }
+  .mic-btn.listening {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+
+  .att-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-left: 18px;
+  }
+  .att-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--panel-2);
+    font-size: 11.5px;
+  }
+  .att-rm {
+    display: inline-grid;
+    place-items: center;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    color: var(--text-3);
+  }
+  .att-rm:hover {
+    color: var(--text);
+  }
+  .att-thumb {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 112px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    overflow: hidden;
+  }
+  .thumb-open {
+    position: relative;
+    display: block;
+    padding: 0;
+    border: 0;
+    background: #000;
+    height: 68px;
+    width: 100%;
+    cursor: zoom-in;
+    overflow: hidden;
+  }
+  .thumb-open img,
+  .thumb-open video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .vid-badge {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+  }
+  .att-meta {
+    padding: 2px 5px;
+    font-size: 10px;
+    color: var(--text-2);
+    border-top: 1px solid var(--border);
+  }
+  .thumb-rm {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+  }
+  .thumb-rm:hover {
+    background: var(--danger);
+    color: #fff;
+  }
+
+  .input-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+  .caret {
+    color: var(--text-2);
+    font-weight: 700;
+    line-height: 24px;
+    user-select: none;
+    flex: none;
+  }
+  .prompt-input {
+    flex: 1;
+    min-width: 0;
+    min-height: 24px;
+    max-height: 200px;
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    resize: none;
+    outline: none;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--text);
+  }
+  .prompt-input::placeholder {
+    color: var(--text-3);
+  }
+  .input-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .send-btn,
+  .stop-btn {
+    height: 26px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  /* Telemetry HUD */
+  .hud {
+    padding: 6px 12px 8px;
+    background: var(--panel-2);
+    display: grid;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .hud-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .hud-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .model-anchor {
+    position: relative;
+  }
+  .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    cursor: pointer;
+    max-width: 240px;
+  }
+  .hud-btn:hover:not(:disabled) {
+    background: var(--panel-3);
+  }
+  .hud-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .diamond {
+    color: var(--focus);
+    font-size: 10px;
+  }
+  .pipe {
+    color: var(--border-strong);
+  }
+  .ctx-meter {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .blocks {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.5px;
+  }
+  .blk {
+    width: 4px;
+    height: 10px;
+    border-radius: 1px;
+    background: var(--panel-3);
+    border: 1px solid var(--hairline-soft);
+  }
+  .ctx-meter.tone-ok .blk.filled {
+    background: var(--text-2);
+    border-color: var(--text-2);
+  }
+  .ctx-meter.tone-warn .blk.filled {
+    background: var(--waiting);
+    border-color: var(--waiting);
+  }
+  .ctx-meter.tone-crit .blk.filled {
+    background: var(--failed);
+    border-color: var(--failed);
+  }
+  .ctx-num {
+    font-size: 11.5px;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .ctx-meter.tone-warn .ctx-num {
+    color: var(--waiting);
+  }
+  .ctx-meter.tone-crit .ctx-num {
+    color: var(--failed);
+  }
+  .compact-chip {
+    height: 18px;
+    padding: 0 6px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--text);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .compact-chip:hover {
+    border-color: var(--focus);
+    color: var(--focus);
+  }
+  .ef-dot {
+    color: var(--text-3);
+  }
+  .perm-btn,
+  .agents-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 4px;
+    margin: -1px -4px;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .perm-btn:hover:not(:disabled),
+  .agents-btn:hover {
+    background: var(--panel-3);
+    color: var(--text);
+  }
+  .perm-btn.bypass {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .sub-cnt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--focus);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+  }
+</style>

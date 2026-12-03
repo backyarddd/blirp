@@ -75,16 +75,12 @@ async function runInTerminal(id: string, command: string, marker: string): Promi
 
 async function addFolder(path: string): Promise<string> {
   await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Projects' }).click();
-  await page.getByRole('button', { name: 'New project' }).click();
+  await page.getByRole('button', { name: 'New project' }).first().click();
   const dialog = page.getByRole('dialog', { name: 'New project' });
   await dialog.getByLabel(/^Folder/).fill(path);
   await dialog.getByRole('button', { name: 'Create project' }).click();
   await expect(page).toHaveURL(/\/projects\/[^/]+$/);
   return new URL(page.url()).pathname;
-}
-
-async function confirmNextDialog(): Promise<void> {
-  page.once('dialog', (d) => void d.accept());
 }
 
 /** Answer blirp's own confirmation dialog (session and project actions do not use `confirm()`). */
@@ -176,6 +172,7 @@ test('launches a shell session in the plain folder', async () => {
   await expect(dialog.getByRole('checkbox', { name: /new git worktree/ })).toBeVisible();
   await project.selectOption({ label: 'Plain Folder (folder)' });
   await expect(dialog.getByRole('checkbox', { name: /new git worktree/ })).toHaveCount(0);
+  await dialog.getByRole('tab', { name: 'Terminal / CLI' }).click();
   await dialog.getByLabel('Agent').selectOption('shell');
   await page.waitForTimeout(500); // let the dialog's async defaults land; they must not override the choice
   await expect(dialog.getByLabel('Agent')).toHaveValue('shell');
@@ -383,8 +380,8 @@ test('brief edit and history revert', async () => {
   }
   await brief.getByRole('button', { name: 'History' }).click();
   const v1 = brief.locator('li.ver', { hasText: 'v1' });
-  await confirmNextDialog();
   await v1.getByRole('button', { name: 'Revert' }).click();
+  await confirmIn('Revert brief to v1?', 'Revert');
   await expect(brief.locator('.brief .md').first()).toHaveText('Brief version one');
   await expect(brief.locator('li.ver', { hasText: 'v3' }).locator('.badge')).toHaveText('current');
 });
@@ -407,7 +404,7 @@ test('wiki page create and edit', async () => {
 
 test('resources add', async () => {
   await page.getByRole('navigation', { name: 'Project sections' }).getByRole('link', { name: 'Resources' }).click();
-  await page.getByRole('button', { name: 'Add resource' }).click();
+  await page.getByRole('button', { name: 'Add resource' }).first().click();
   await page.getByLabel('Kind', { exact: true }).selectOption('doc');
   await page.getByLabel('URL or path').fill('https://example.com/design');
   await page.getByLabel('Title', { exact: true }).fill('Design doc');
@@ -592,8 +589,8 @@ test('distill with the none summarizer pauses distilling; subagents sit under th
 
 test('sync: enabling the hub gives an invite with QR; a join link only prefills and asks first', async () => {
   await page.goto(`${env.url}/settings/sync`);
-  await confirmNextDialog();
   await page.getByRole('button', { name: 'Enable hub' }).click();
+  await confirmIn('Make this machine the hub?', 'Enable hub');
   await expect(page.getByTestId('sync-role')).toHaveText('hub');
   // A settings save right after the role change keeps the role.
   const nameForm = page.locator('form.name');
@@ -616,8 +613,8 @@ test('sync: enabling the hub gives an invite with QR; a join link only prefills 
   const invite = await page.getByLabel('Invite', { exact: true }).inputValue();
   const code = (await page.getByTestId('pairing-code').textContent()) ?? '';
 
-  await confirmNextDialog();
   await page.getByRole('button', { name: 'Disable hub' }).click();
+  await confirmIn('Stop being the hub?', 'Disable hub');
   await expect(page.getByTestId('sync-role')).toHaveText('standalone');
 
   // A deep link (any web page can open one) prefills the form and never pairs on its own.
@@ -657,8 +654,8 @@ test('agents: integration rows, and install/uninstall round trip in the temp hom
   const settingsFile = join(env.userHome, '.claude', 'settings.json');
   expect(readFileSync(settingsFile, 'utf8')).toContain('hook claude');
 
-  await confirmNextDialog();
   await claude.getByRole('button', { name: 'Uninstall' }).click();
+  await confirmIn('Uninstall Claude Code integration?', 'Uninstall');
   await expect(claude.getByTestId('hooks-state')).toHaveText('not installed');
   await expect(claude.getByTestId('mcp-state')).toHaveText('not installed');
   if (existsSync(settingsFile)) expect(readFileSync(settingsFile, 'utf8')).not.toContain('hook claude');
@@ -679,8 +676,8 @@ test('agents: a pasted claude login token is stored, never shown back, and remov
   expect(readFileSync(file, 'utf8')).toBe(secret);
   await expect(page.locator('body')).not.toContainText(secret);
 
-  await confirmNextDialog();
   await claude.getByRole('button', { name: 'Remove token' }).click();
+  await confirmIn('Remove Claude login token?', 'Remove token');
   await expect(claude.getByTestId('token-state')).toHaveText('none');
   expect(existsSync(file)).toBe(false);
 });
@@ -866,6 +863,7 @@ test('creates a project without a folder; its session runs in the blirp workspac
   const ns = page.getByRole('dialog', { name: 'New session' });
   await expect(ns.getByLabel('Project')).toHaveValue(projectId);
   await expect(ns.getByTestId('workspace-hint')).toContainText(projectId);
+  await ns.getByRole('tab', { name: 'Terminal / CLI' }).click();
   await ns.getByLabel('Agent').selectOption('shell');
   await page.waitForTimeout(500);
   await ns.getByRole('button', { name: 'Start session' }).click();

@@ -14,12 +14,21 @@
   import { href } from '../lib/router';
   import { formatRelative } from '../lib/time';
   import { projectPlace } from '../lib/status';
+  import { isMac, isWindows } from '../lib/prefs';
   import type { ProjectSummary } from '../lib/api/types.gen';
   import Loadable from '../lib/components/Loadable.svelte';
   import Modal from '../lib/components/Modal.svelte';
+  import FolderPicker from '../lib/components/FolderPicker.svelte';
   import ProjectBadge from '../lib/components/ProjectBadge.svelte';
 
+  const pathPlaceholder = isWindows
+    ? 'C:\\Users\\you\\Documents\\project'
+    : isMac
+      ? '/Users/you/Projects/app'
+      : '/home/you/projects/app';
+
   let adding = $state(false);
+  let browsing = $state(false);
   let path = $state('');
   let name = $state('');
   let brief = $state('');
@@ -85,6 +94,7 @@
     path = '';
     name = '';
     brief = '';
+    browsing = false;
     formError = null;
     adding = true;
   }
@@ -109,6 +119,7 @@
       adding = false;
       navigate(href.project(project.id));
     } catch (err) {
+      app.noteForbidden(err);
       formError = errorMessage(err);
     } finally {
       saving = false;
@@ -167,6 +178,11 @@
       emptyText="No projects yet. Create one, or just start an agent in a project folder and blirp picks it up."
       onretry={() => app.refreshProjects()}
     >
+      {#snippet emptyAction()}
+        {#if app.control}
+          <button type="button" class="btn primary sm" onclick={openAdd}><Plus size={14} aria-hidden="true" />New project</button>
+        {/if}
+      {/snippet}
       <ul class="cards">
         {#each projects as p (p.id)}
           {@const archived = app.archived.has(projectKey(p))}
@@ -214,20 +230,38 @@
   </div>
 </div>
 
-<Modal open={adding} title="New project" onclose={() => (adding = false)}>
+<Modal open={adding} title="New project" wide={browsing} onclose={() => (adding = false)}>
   <form id="new-project" onsubmit={add}>
     <label class="field">
       <span>Name</span>
       <input class="input" bind:value={name} placeholder={path.trim() ? 'Defaults to the folder name' : 'What is this project?'} maxlength="200" />
     </label>
-    <label class="field">
-      <span>Folder <span class="faint">(optional)</span></span>
-      <input class="input mono" bind:value={path} placeholder="C:\Users\you\Documents\project" spellcheck="false" />
+    <div class="field">
+      <label for="new-project-path" class="label">Folder <span class="faint">(optional)</span></label>
+      <div class="row">
+        <input id="new-project-path" class="input mono" bind:value={path} placeholder={pathPlaceholder} spellcheck="false" />
+        {#if app.selfId}
+          <button type="button" class="btn sm" onclick={() => (browsing = !browsing)} aria-expanded={browsing}>
+            {browsing ? 'Hide' : 'Browse…'}
+          </button>
+        {/if}
+      </div>
+      {#if browsing && app.selfId}
+        <FolderPicker
+          machineId={app.selfId}
+          machineName={app.machineName(app.selfId)}
+          start={path}
+          onpick={(pickedPath) => {
+            path = pickedPath;
+            browsing = false;
+          }}
+        />
+      {/if}
       <span class="hint">
         An absolute path on this machine, with or without git. Leave it empty for a project that lives elsewhere (for
         example in a design tool reached through an MCP server): its sessions start in a private blirp workspace folder.
       </span>
-    </label>
+    </div>
     <label class="field">
       <span>Brief <span class="faint">(optional)</span></span>
       <textarea class="textarea" rows="3" bind:value={brief} placeholder="What it is, where its work lives, current priorities"></textarea>

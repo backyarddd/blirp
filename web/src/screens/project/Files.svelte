@@ -4,8 +4,11 @@
   import Folder from '@lucide/svelte/icons/folder';
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import FileIcon from '@lucide/svelte/icons/file';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import Copy from '@lucide/svelte/icons/copy';
   import { api, errorMessage } from '../../lib/api/client';
   import type { FileEntry, ProjectSummary } from '../../lib/api/types.gen';
+  import { copyText } from '../../lib/manage';
   import { Resource } from '../../lib/resource.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
   import LocalCopies from './LocalCopies.svelte';
@@ -129,7 +132,21 @@
     {#if !selected}
       <p class="muted pad">Select a file to view it. Files are read-only here.</p>
     {:else}
-      <header class="vhead mono small ellipsis">{selected}</header>
+      <header class="vhead row">
+        <span class="mono small ellipsis">{selected}</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn sm ghost" title="Refresh file" disabled={content.loading} onclick={() => content.reload()}
+          ><RefreshCw size={13} aria-hidden="true" />Refresh</button
+        >
+        <button type="button" class="btn sm ghost" title="Copy file path" onclick={() => selected && copyText(selected, 'File path')}
+          ><Copy size={13} aria-hidden="true" />Copy path</button
+        >
+        {#if content.data}
+          <button type="button" class="btn sm ghost" title="Copy file contents" onclick={() => content.data && copyText(content.data.content, 'File contents')}
+            ><Copy size={13} aria-hidden="true" />Copy file</button
+          >
+        {/if}
+      </header>
       <Loadable loading={content.loading} error={content.error} empty={!content.data} onretry={() => content.load()}>
         <!-- Binary and >1 MiB files arrive as errors (415 binary_file, 413 file_too_large). -->
         <div class="code">
@@ -146,11 +163,12 @@
     display: grid;
     grid-template-columns: 280px minmax(0, 1fr);
     gap: 16px;
-    align-items: start;
+    align-items: stretch;
   }
   .side {
     padding: 6px;
-    max-height: calc(100vh - 260px);
+    min-height: 320px;
+    max-height: 70vh;
     overflow: auto;
   }
   .tree {
@@ -189,13 +207,18 @@
     color: var(--danger);
   }
   .viewer {
-    min-height: 300px;
+    display: flex;
+    flex-direction: column;
+    min-height: 320px;
+    max-height: 70vh;
     overflow: hidden;
   }
   .vhead {
-    padding: 10px 14px;
+    flex: none;
+    padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
+    min-width: 0;
   }
   .pad {
     padding: 16px;
@@ -205,8 +228,9 @@
   }
   .code {
     display: flex;
+    flex: 1;
+    min-height: 0;
     overflow: auto;
-    max-height: calc(100vh - 300px);
   }
   .code pre {
     margin: 0;

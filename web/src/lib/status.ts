@@ -1,4 +1,4 @@
-import type { ProjectSummary, Session, SessionStatus } from './api/types.gen';
+import type { EngineKind, ProjectSummary, Session, SessionStatus } from './api/types.gen';
 
 export type StatusTone = 'working' | 'idle' | 'waiting' | 'completed' | 'failed' | 'detached';
 
@@ -44,9 +44,14 @@ export function isLive(status: SessionStatus): boolean {
   return LIVE.has(status);
 }
 
-/** A live PTY exists only for sessions blirp launched itself. */
-export function hasTerminal(s: Pick<Session, 'origin' | 'status'>): boolean {
-  return s.origin === 'blirp' && isLive(s.status);
+/** Native HTTP/SSE harness or headless subscription runtime session (structured stream, no PTY). */
+export function isHarnessSession(s: Pick<Session, 'engine_kind'>): boolean {
+  return s.engine_kind === 'native' || s.engine_kind === 'runtime';
+}
+
+/** A live PTY exists only for PTY sessions blirp launched itself. */
+export function hasTerminal(s: Pick<Session, 'origin' | 'status'> & { engine_kind?: EngineKind }): boolean {
+  return s.origin === 'blirp' && isLive(s.status) && (s.engine_kind ?? 'pty') === 'pty';
 }
 
 /**
@@ -65,14 +70,24 @@ export function notifiableTransition(prev: SessionStatus | undefined, next: Sess
 
 const AGENT_NAMES: Record<string, string> = {
   claude: 'Claude Code',
+  claude_code: 'Claude Code',
   codex: 'Codex',
   opencode: 'opencode',
   pi: 'pi',
   gemini: 'Gemini CLI',
+  gemini_cli: 'Gemini CLI',
+  antigravity: 'Antigravity CLI',
+  copilot: 'GitHub Copilot',
   cursor: 'Cursor CLI',
   amp: 'Amp',
   aider: 'Aider',
   dsh: 'DeepSeek Harness',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+  native: 'Native Harness',
   shell: 'Shell',
 };
 

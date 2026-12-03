@@ -1,12 +1,34 @@
 <script lang="ts">
   import X from '@lucide/svelte/icons/x';
   import { app } from '../app.svelte';
+
+  let host: HTMLDivElement | undefined = $state();
+
+  // Render toasts in the Top Layer via manual popover so they stay visible above open <dialog> modals.
+  $effect(() => {
+    const count = app.toasts.length;
+    const latestId = app.toasts.at(-1)?.id;
+    void latestId;
+    const el = host;
+    if (!el || typeof el.showPopover !== 'function') return;
+    try {
+      if (count > 0) {
+        if (el.matches(':popover-open')) el.hidePopover();
+        el.showPopover();
+      } else if (el.matches(':popover-open')) {
+        el.hidePopover();
+      }
+    } catch {
+      // Fallback: fixed positioning still shows the container when Popover API is unavailable.
+    }
+  });
 </script>
 
-<div class="toasts" aria-live="polite">
+<div bind:this={host} class="toasts" popover="manual" aria-live="polite">
   {#each app.toasts as t (t.id)}
     <div class="toast {t.kind}" role={t.kind === 'error' ? 'alert' : 'status'}>
-      <span>{t.text}</span>
+      <span class="dot" aria-hidden="true"></span>
+      <span class="msg">{t.text}</span>
       {#if t.action}
         {@const action = t.action}
         <button
@@ -26,30 +48,49 @@
 <style>
   .toasts {
     position: fixed;
-    right: 16px;
-    bottom: 16px;
+    inset: auto 16px 16px auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    overflow: visible;
     display: grid;
     gap: 8px;
     z-index: 100;
     max-width: min(420px, calc(100vw - 32px));
+    pointer-events: none;
+  }
+  .toasts:popover-open {
+    display: grid;
   }
   .toast {
+    pointer-events: auto;
     display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 10px 8px 10px 14px;
-    border-radius: 10px;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 8px 9px 12px;
+    border-radius: var(--radius);
     background: var(--panel);
-    border: 1px solid var(--border);
-    border-left: 4px solid var(--completed);
+    border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-lg);
+    font-size: 13px;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+    background: var(--completed);
+  }
+  .toast.error .dot {
+    background: var(--danger);
   }
   .toast.error {
-    border-left-color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--border-strong));
   }
-  .toast span {
+  .msg {
     flex: 1;
-    padding-top: 2px;
     overflow-wrap: anywhere;
   }
 </style>

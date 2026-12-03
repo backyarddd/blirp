@@ -5,6 +5,7 @@
   import { app } from '../../lib/app.svelte';
   import { Resource } from '../../lib/resource.svelte';
   import { href } from '../../lib/router';
+  import { isMac } from '../../lib/prefs';
   import { agentLabel } from '../../lib/status';
   import BriefEditor from '../../lib/components/BriefEditor.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
@@ -25,6 +26,7 @@
       .filter((r) => r.kind === 'open_thread' && r.status === 'active')
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at - a.updated_at),
   );
+  const recentSessions = $derived((memory.data?.recent_sessions ?? []).filter((s) => !app.deletedSessions.has(s.id)));
 
   const installed = $derived(app.agents.filter((a) => a.installed));
   let agent = $state('');
@@ -90,6 +92,7 @@
           <label class="check small"><input type="checkbox" bind:checked={worktree} />New worktree</label>
         {/if}
         <span class="spacer"></span>
+        <span class="hint"><kbd>{isMac ? '⌘↵' : 'Ctrl+↵'}</kbd> to start</span>
         <button type="submit" class="btn primary" disabled={starting || !agent}><Send size={14} aria-hidden="true" />{starting ? 'Starting…' : 'Start'}</button>
       </div>
     </form>
@@ -110,7 +113,7 @@
         <span class="spacer"></span>
         <a class="small link" href={href.project(pid, 'memory')}>Manage</a>
       </div>
-      <Loadable loading={memory.loading} error={memory.error} empty={threads.length === 0} emptyText="No open threads.">
+      <Loadable loading={memory.loading} error={memory.error} empty={threads.length === 0} emptyText="No open threads." onretry={() => memory.load()}>
         <ul class="list">
           {#each threads as r (r.id)}
             <li><RecordItem record={r} onchange={(x) => onRecord(r.id, x)} /></li>
@@ -128,11 +131,12 @@
       <Loadable
         loading={memory.loading}
         error={memory.error}
-        empty={(memory.data?.recent_sessions.length ?? 0) === 0}
+        empty={recentSessions.length === 0}
         emptyText="No sessions in this project yet."
+        onretry={() => memory.load()}
       >
         <ul class="list">
-          {#each (memory.data?.recent_sessions ?? []).filter((s) => !app.deletedSessions.has(s.id)) as s (s.id)}
+          {#each recentSessions as s (s.id)}
             <li><SessionRow session={app.sessionById.get(s.id) ?? s} /></li>
           {/each}
         </ul>

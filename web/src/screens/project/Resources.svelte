@@ -6,6 +6,7 @@
   import { api } from '../../lib/api/client';
   import type { CreateResource, ProjectSummary, Resource as Res, ResourceKind } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
+  import { dialogs } from '../../lib/dialogs.svelte';
   import { Resource } from '../../lib/resource.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
 
@@ -33,6 +34,7 @@
   let editingId: string | 'new' | null = $state(null);
   let form: CreateResource = $state({ kind: 'link', url: '', title: '' });
   let saving = $state(false);
+  let removingId: string | null = $state(null);
 
   function startNew(): void {
     form = { kind: 'link', url: '', title: '' };
@@ -62,11 +64,20 @@
   }
 
   async function remove(r: Res): Promise<void> {
-    if (!confirm(`Remove "${r.title}"?`)) return;
+    if (removingId !== null) return;
+    const sure = await dialogs.confirm({
+      title: 'Remove resource?',
+      body: `Remove "${r.title}" from this project's resources?`,
+      confirm: 'Remove',
+      danger: true,
+    });
+    if (!sure) return;
+    removingId = r.id;
     const ok = await app.act(async () => {
       await api.projects.deleteResource(pid, r.id);
       return true;
     });
+    removingId = null;
     if (ok) list.data = (list.data ?? []).filter((x) => x.id !== r.id);
   }
 </script>
@@ -92,7 +103,11 @@
   <div class="row">
     <h2 class="h">Resources</h2>
     <span class="spacer"></span>
-    {#if app.control}<button type="button" class="btn sm primary" onclick={startNew}><Plus size={14} aria-hidden="true" />Add resource</button>{/if}
+    {#if app.control}
+      <button type="button" class="btn sm primary" disabled={editingId === 'new'} onclick={startNew}
+        ><Plus size={14} aria-hidden="true" />Add resource</button
+      >
+    {/if}
   </div>
   <p class="hint">Links and references that belong to this project: repos, PRs, issues, docs.</p>
   {#if editingId === 'new'}{@render editor()}{/if}
@@ -103,6 +118,11 @@
     emptyText="No resources yet."
     onretry={() => list.load()}
   >
+    {#snippet emptyAction()}
+      {#if app.control && editingId !== 'new'}
+        <button type="button" class="btn sm primary" onclick={startNew}><Plus size={14} aria-hidden="true" />Add resource</button>
+      {/if}
+    {/snippet}
     <ul class="list">
       {#each list.data ?? [] as r (r.id)}
         <li class="res">
@@ -119,8 +139,12 @@
               <span class="url mono small faint ellipsis" title={r.url}>{r.url}</span>
             </span>
             {#if app.control}
-              <button type="button" class="icon-btn sm" aria-label="Edit {r.title}" onclick={() => startEdit(r)}><Pencil size={14} /></button>
-              <button type="button" class="icon-btn sm" aria-label="Remove {r.title}" onclick={() => remove(r)}><Trash size={14} /></button>
+              <button type="button" class="icon-btn sm" aria-label="Edit {r.title}" title="Edit" disabled={removingId === r.id} onclick={() => startEdit(r)}
+                ><Pencil size={14} /></button
+              >
+              <button type="button" class="icon-btn sm" aria-label="Remove {r.title}" title="Remove" disabled={removingId === r.id} onclick={() => remove(r)}
+                ><Trash size={14} /></button
+              >
             {/if}
           {/if}
         </li>

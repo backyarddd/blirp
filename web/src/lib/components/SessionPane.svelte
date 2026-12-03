@@ -1,11 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { Session } from '../api/types.gen';
-  import { hasTerminal, sessionTitle } from '../status';
+  import { hasTerminal, isHarnessSession, sessionTitle } from '../status';
+  import HarnessPane from '../harness/HarnessPane.svelte';
   import Terminal from '../terminal/Terminal.svelte';
   import SessionDetail from '../../screens/SessionDetail.svelte';
 
   let { session, autofocus = false }: { session: Session; autofocus?: boolean } = $props();
+
+  const harness = $derived(isHarnessSession(session));
 
   // A terminal that was on screen stays (with its exit banner) after the process ends, until
   // the user asks for the details view or switches sessions. Resuming it remounts the pane
@@ -26,11 +29,15 @@
     });
     wasLive = live;
   });
-  const showTerminal = $derived(hasTerminal(session) || terminalFor === session.id);
+  const showTerminal = $derived(!harness && (hasTerminal(session) || terminalFor === session.id));
 </script>
 
 <div class="pane-body">
-  {#if showTerminal}
+  {#if harness}
+    {#key session.id}
+      <HarnessPane {session} {autofocus} />
+    {/key}
+  {:else if showTerminal}
     {#key `${session.id}:${epoch}`}
       <Terminal
         sessionId={session.id}

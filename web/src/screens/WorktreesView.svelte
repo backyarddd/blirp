@@ -66,7 +66,7 @@
 
 <div class="page">
   <div class="page-inner">
-    <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.settings('agents')}>Settings</a> / <span aria-current="page">Worktrees</span></nav>
+    <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.settings()}>Settings</a> <span class="sep" aria-hidden="true">/</span> <span class="current" aria-current="page">Worktrees</span></nav>
     <div class="row wrap head">
       <h1 class="page-title">Session worktrees</h1>
       <span class="spacer"></span>
@@ -144,6 +144,7 @@
     min-width: 0;
   }
   .badge.warn {
-    color: var(--warn, var(--danger));
+    color: var(--warn);
+    background: var(--waiting-bg);
   }
 </style>

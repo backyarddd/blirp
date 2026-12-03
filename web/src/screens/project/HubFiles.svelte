@@ -2,7 +2,8 @@
   import { untrack } from 'svelte';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
-  import { api } from '../../lib/api/client';
+  import X from '@lucide/svelte/icons/x';
+  import { api, errorMessage } from '../../lib/api/client';
   import type {
     AppliedFiles,
     FilesIncoming,
@@ -13,6 +14,7 @@
     ProjectSummary,
   } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
+  import { dialogs } from '../../lib/dialogs.svelte';
   import { Resource } from '../../lib/resource.svelte';
   import { formatRelative } from '../../lib/time';
   import { REASON_LABELS, STATE_LABELS, formatBytes } from '../../lib/files';
@@ -62,7 +64,8 @@
     try {
       preview = await api.files.preview(pid, { root: path });
     } catch (e) {
-      previewError = e instanceof Error ? e.message : String(e);
+      app.noteForbidden(e);
+      previewError = errorMessage(e);
     } finally {
       previewing = false;
     }
@@ -71,14 +74,20 @@
   let incomingFor: string | null = $state(null);
   let incoming: FilesIncoming | null = $state.raw(null);
   let incomingError: string | null = $state(null);
+  let checkingIncoming = $state(false);
   async function checkIncoming(path: string): Promise<void> {
+    if (checkingIncoming) return;
     incomingFor = path;
     incoming = null;
     incomingError = null;
+    checkingIncoming = true;
     try {
       incoming = await api.files.incoming(pid, path);
     } catch (e) {
-      incomingError = e instanceof Error ? e.message : String(e);
+      app.noteForbidden(e);
+      incomingError = errorMessage(e);
+    } finally {
+      checkingIncoming = false;
     }
   }
 
@@ -97,7 +106,16 @@
 
   let resolving = $state(false);
   async function resolveHeld(path: string, action: HeldAction): Promise<void> {
-    if (action === 'delete' && !confirm('Delete these files on the hub too? Other machines drop them on their next update; the hub keeps them in its history for a while.')) return;
+    if (resolving) return;
+    if (action === 'delete') {
+      const ok = await dialogs.confirm({
+        title: 'Delete files on the hub too?',
+        body: 'Other machines drop them on their next update; the hub keeps them in its history for a while.',
+        confirm: 'Delete on hub',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     resolving = true;
     const r = await app.act(
       () => api.files.resolveHeld(pid, path, action),
@@ -108,13 +126,22 @@
     void files.reload();
   }
 
+  let deletingRootId: string | null = $state(null);
   async function deleteHubCopy(r: FilesRoot): Promise<void> {
-    const msg =
-      `Delete the hub copy of ${r.path} (${r.machine_name})? Its files and history on the hub are removed. ` +
-      'Folders on your machines stay as they are; copies elsewhere stop syncing.';
-    if (!confirm(msg)) return;
-    const ok = await app.act(() => api.files.deleteRoot(pid, r.root_id).then(() => true), 'Hub copy deleted');
-    if (ok) void files.reload();
+    if (deletingRootId !== null) return;
+    const ok = await dialogs.confirm({
+      title: 'Delete hub copy?',
+      body:
+        `Delete the hub copy of ${r.path} (${r.machine_name})? Its files and history on the hub are removed. ` +
+        'Folders on your machines stay as they are; copies elsewhere stop syncing.',
+      confirm: 'Delete hub copy',
+      danger: true,
+    });
+    if (!ok) return;
+    deletingRootId = r.root_id;
+    const done = await app.act(() => api.files.deleteRoot(pid, r.root_id).then(() => true), 'Hub copy deleted');
+    deletingRootId = null;
+    if (done) void files.reload();
   }
 
   const ACTIONS: Record<string, string> = {
@@ -253,15 +280,26 @@
                 >
               {/if}
               {#if local && r.hub && app.control}
-                <button type="button" class="btn sm" onclick={() => checkIncoming(local.path)}>Check the hub for changes</button>
+                <button type="button" class="btn sm" disabled={checkingIncoming} onclick={() => checkIncoming(local.path)}
+                  >{checkingIncoming && incomingFor === local.path ? 'Checking…' : 'Check the hub for changes'}</button
+                >
               {/if}
               {#if r.hub && app.control && (f.mode === 'off' || r.origin_revoked)}
-                <button type="button" class="btn sm danger" onclick={() => deleteHubCopy(r)}>Delete hub copy</button>
+                <button type="button" class="btn sm danger" disabled={deletingRootId === r.root_id} onclick={() => deleteHubCopy(r)}
+                  >{deletingRootId === r.root_id ? 'Deleting…' : 'Delete hub copy'}</button
+                >
               {/if}
             </div>
 
             {#if local && incomingFor === local.path}
               <div class="panel" aria-live="polite">
+                <div class="row">
+                  <span class="small muted">Incoming from hub</span>
+                  <span class="spacer"></span>
+                  <button type="button" class="icon-btn sm" aria-label="Hide incoming changes" title="Hide" onclick={() => (incomingFor = null)}>
+                    <X size={14} />
+                  </button>
+                </div>
                 {#if incomingError}
                   <p class="error">{incomingError}</p>
                 {:else if !incoming}
@@ -274,6 +312,9 @@
                     {#each incoming.files.slice(0, 50) as i (i.path)}
                       <li>{i.path} <span class="muted">({ACTIONS[i.action]}{i.by_machine_name ? `, ${i.by_machine_name}` : ''})</span></li>
                     {/each}
+                    {#if incoming.files.length > 50}
+                      <li class="muted">and {incoming.files.length - 50} more</li>
+                    {/if}
                   </ul>
                   <button type="button" class="btn sm primary" disabled={applying} onclick={() => applyHub(r, origin)}
                     >{applying ? 'Working…' : origin ? 'Bring changes here' : 'Update from hub'}</button
@@ -396,7 +437,8 @@
   }
   .badge.conflict {
     color: var(--waiting);
-    border-color: var(--waiting);
+    background: var(--waiting-bg);
+    border: 1px solid var(--waiting);
   }
   .state.error,
   .state.too_large {

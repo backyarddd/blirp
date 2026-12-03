@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import CloudUpload from '@lucide/svelte/icons/cloud-upload';
+  import X from '@lucide/svelte/icons/x';
   import { api } from '../api/client';
   import { app } from '../app.svelte';
   import { navigate } from '../router.svelte';
@@ -13,9 +14,12 @@
   const timer = setInterval(() => (now = Date.now()), 15_000);
   onDestroy(() => clearInterval(timer));
 
+  let dismissedUntil: number | null = $state(null);
   const f = $derived(app.files);
   const until = $derived(f?.grace_until ?? null);
-  const show = $derived(f !== null && f.available && f.enabled && !f.paused && until !== null && until > now);
+  const show = $derived(
+    f !== null && f.available && f.enabled && !f.paused && until !== null && until > now && dismissedUntil !== until,
+  );
   const minutes = $derived(until === null ? 0 : Math.max(1, Math.ceil((until - now) / 60_000)));
   const text = $derived(
     f
@@ -49,12 +53,15 @@
 
 {#if show && f}
   <div class="banner" role="region" aria-label="Project file sync">
-    <CloudUpload size={16} aria-hidden="true" />
+    <CloudUpload size={15} aria-hidden="true" />
     <span class="text" data-testid="files-banner">{text}</span>
     <span class="actions">
-      <button type="button" class="btn sm" onclick={() => navigate(href.projects())}>Review exclusions</button>
+      <button type="button" class="btn sm" onclick={() => navigate(href.settings('sync'))}>Sync settings</button>
       {#if app.control}<button type="button" class="btn sm" onclick={startNow} disabled={busy}>Upload now</button>{/if}
       {#if app.admin}<button type="button" class="btn sm" onclick={turnOff} disabled={busy}>Turn off</button>{/if}
+      <button type="button" class="icon-btn sm" aria-label="Dismiss" title="Dismiss" onclick={() => (dismissedUntil = until)}>
+        <X size={14} />
+      </button>
     </span>
   </div>
 {/if}
@@ -64,8 +71,8 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px 12px;
-    padding: 8px 16px;
+    gap: 8px 10px;
+    padding: 7px 14px;
     border-bottom: 1px solid var(--border);
     background: var(--panel-2);
     font-size: 13px;
@@ -77,6 +84,7 @@
   }
   .actions {
     display: flex;
+    align-items: center;
     flex-wrap: wrap;
     gap: 6px;
   }

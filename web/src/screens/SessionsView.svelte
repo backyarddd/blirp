@@ -14,7 +14,9 @@
   import MemoryPanel from '../lib/components/MemoryPanel.svelte';
   import SessionPane from '../lib/components/SessionPane.svelte';
   import StatusChip from '../lib/components/StatusChip.svelte';
-  import { rememberOpenSession } from '../lib/machines';
+  import { forgetOpenSession, rememberOpenSession } from '../lib/machines';
+  import { isMac } from '../lib/prefs';
+  import { shortcutLabel } from '../lib/shortcuts';
 
   let { sessionId }: { sessionId: string | null } = $props();
 
@@ -69,6 +71,10 @@
     const before = app.panes;
     app.setPanes(closePane(before, id));
     if (id === sessionId) navigate(href.sessions(app.panes[0] ?? before.find((x) => x !== id) ?? null));
+  }
+  function closeCurrentSession(id: string): void {
+    forgetOpenSession(id);
+    navigate(href.sessions());
   }
 
   // The detail carries the subagent count (lists leave subagents out); it is re-read when the
@@ -132,7 +138,20 @@
         {/if}
       </nav>
       <span class="spacer"></span>
-      {#if session}<SessionToolbar {session} />{/if}
+      {#if session}
+        <SessionToolbar {session} />
+        {#if !split}
+          <button
+            type="button"
+            class="icon-btn sm"
+            aria-label="Close session view"
+            title="Close session view ({shortcutLabel('W', isMac)})"
+            onclick={() => closeCurrentSession(session.id)}
+          >
+            <X size={15} />
+          </button>
+        {/if}
+      {/if}
     </div>
     {#if session}
       {#key session.id}<CompactionHint {session} />{/key}
@@ -140,6 +159,22 @@
 
     <div class="frame card" class:split>
       {#if split}
+        <div class="split-strip" role="tablist" aria-label="Split panes ({app.panes.length} open)">
+          <span class="faint small split-label">{app.panes.length} panes:</span>
+          {#each app.panes as id (id)}
+            {@const ps = app.sessionById.get(id)}
+            <button
+              type="button"
+              role="tab"
+              class="btn sm"
+              class:primary={id === sessionId}
+              aria-selected={id === sessionId}
+              onclick={() => focusPane(id)}
+            >
+              <span class="ellipsis">{ps ? sessionTitle(ps) : 'Loading…'}</span>
+            </button>
+          {/each}
+        </div>
         <div class="panes" style:--cols={app.panes.length === 4 ? 2 : app.panes.length}>
           {#each app.panes as id (id)}
             {@const ps = app.sessionById.get(id)}
@@ -193,7 +228,7 @@
         <div class="empty">
           <h2>Pick a session</h2>
           <p class="muted">
-            Choose a session on the left, or start a new one. Every new session starts with this project's memory.
+            Choose a session on the left, or start a new one. Every new session starts with automatic project memory.
           </p>
           {#if app.control}<button type="button" class="btn primary" onclick={() => app.openNewSession()}>New session</button>{/if}
         </div>
@@ -211,9 +246,11 @@
 
 <style>
   .layout {
+    position: relative;
     display: grid;
     grid-template-columns: 300px minmax(0, 1fr);
     height: 100%;
+    overflow: hidden;
   }
   .layout.with-memory {
     grid-template-columns: 300px minmax(0, 1fr) 340px;
@@ -239,24 +276,22 @@
     min-height: 34px;
   }
   .crumbs {
-    display: flex;
+    margin-bottom: 0;
+    font-size: 13.5px;
+  }
+  .split-strip {
+    display: none;
     align-items: center;
     gap: 6px;
-    font-weight: 600;
-    min-width: 0;
+    margin-bottom: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
   }
-  .crumbs a {
-    text-decoration: none;
-    color: var(--text-2);
+  .split-strip .btn {
+    max-width: 180px;
   }
-  .crumbs a:hover {
-    color: var(--text);
-  }
-  .crumbs .current {
-    color: var(--text);
-  }
-  .sep {
-    color: var(--text-3);
+  .split-label {
+    white-space: nowrap;
   }
   .frame {
     flex: 1;
@@ -333,9 +368,9 @@
     display: none;
   }
   .scrim {
-    position: fixed;
-    inset: var(--topbar-h) 0 0 0;
-    background: rgb(15 17 21 / 0.35);
+    position: absolute;
+    inset: 0;
+    background: var(--backdrop);
     border: 0;
     z-index: 25;
   }
@@ -348,9 +383,9 @@
       grid-template-columns: 260px minmax(0, 1fr);
     }
     .memory {
-      position: fixed;
+      position: absolute;
       right: 0;
-      top: var(--topbar-h);
+      top: 0;
       bottom: 0;
       width: min(360px, 92vw);
       z-index: 30;
@@ -370,8 +405,8 @@
       display: inline-grid;
     }
     .sidebar {
-      position: fixed;
-      top: var(--topbar-h);
+      position: absolute;
+      top: 0;
       bottom: 0;
       left: 0;
       width: min(320px, 86vw);
@@ -397,8 +432,12 @@
     .frame {
       border-radius: 8px;
     }
+    .split-strip {
+      display: flex;
+    }
     .panes {
       grid-template-columns: minmax(0, 1fr);
+      height: calc(100% - 36px);
     }
     .pane:not(.focused) {
       display: none;

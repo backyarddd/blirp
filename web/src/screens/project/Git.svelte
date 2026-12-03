@@ -2,8 +2,10 @@
   import { untrack } from 'svelte';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import Copy from '@lucide/svelte/icons/copy';
   import { api } from '../../lib/api/client';
   import type { GitStatusEntry, ProjectSummary } from '../../lib/api/types.gen';
+  import { copyText } from '../../lib/manage';
   import { Resource } from '../../lib/resource.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
 
@@ -73,7 +75,15 @@
       {#if s.behind}<span class="small muted">{s.behind} behind</span>{/if}
       <span class="small muted">{s.entries.length} changed {s.entries.length === 1 ? 'file' : 'files'}</span>
       <span class="spacer"></span>
-      <button type="button" class="btn sm" onclick={() => status.reload()} disabled={status.loading}><RefreshCw size={14} aria-hidden="true" />Refresh</button>
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => {
+          void status.reload();
+          if (selected) void diff.reload();
+        }}
+        disabled={status.loading || diff.loading}><RefreshCw size={14} aria-hidden="true" />Refresh</button
+      >
     </div>
     <div class="git">
       <nav class="card side" aria-label="Changed files">
@@ -103,7 +113,18 @@
         {#if !selected}
           <p class="muted pad">Select a file to see its diff.</p>
         {:else}
-          <header class="vhead mono small ellipsis">{selected}</header>
+          <header class="vhead row">
+            <span class="mono small ellipsis">{selected}</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn sm ghost" title="Copy file path" onclick={() => selected && copyText(selected, 'File path')}
+              ><Copy size={13} aria-hidden="true" />Copy path</button
+            >
+            {#if diff.data?.diff.trim()}
+              <button type="button" class="btn sm ghost" title="Copy diff" onclick={() => diff.data && copyText(diff.data.diff, 'Diff')}
+                ><Copy size={13} aria-hidden="true" />Copy diff</button
+              >
+            {/if}
+          </header>
           <Loadable loading={diff.loading} error={diff.error} empty={!diff.data} onretry={() => diff.load()}>
             {#if diff.data?.diff.trim()}
               <pre class="diff">{#each diff.data.diff.split('\n') as line, i (i)}<span class="ln {lineClass(line)}">{line}{'\n'}</span>{/each}</pre>
@@ -182,9 +203,10 @@
     min-height: 300px;
   }
   .vhead {
-    padding: 10px 14px;
+    padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     color: var(--text-2);
+    min-width: 0;
   }
   .pad {
     padding: 16px;

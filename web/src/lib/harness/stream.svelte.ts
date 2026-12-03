@@ -1,0 +1,1068 @@
+import { harnessWsPath, socketUrl } from '../api/client';
+import type {
+  ApprovalDecision,
+  BoardItem,
+  DiffHunk,
+  EffortLevel,
+  HarnessClientMessage,
+  HarnessEvent,
+  HarnessServerMessage,
+  JsonValue,
+  OutputStream,
+  PendingApproval,
+  PermissionMode,
+  PromptQueueMode,
+  SequencedHarnessEvent,
+  Session,
+  SessionDiffFile,
+  SessionStatus,
+  SwitchMode,
+  ToolCategory,
+} from '../api/types.gen';
+import { app } from '../app.svelte';
+import { isLive } from '../status';
+import { backoffDelay } from '../terminal/protocol';
+import { stripAnsi } from './ansi';
+
+export type HarnessConnState = 'connecting' | 'open' | 'reconnecting' | 'exited' | 'closed';
+
+export const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh'];
+export const PERMISSION_ORDER: readonly PermissionMode[] = ['ask', 'auto_edit', 'plan', 'bypass'];
+
+export function nextEffort(cur: EffortLevel, allowed?: readonly EffortLevel[]): EffortLevel {
+  const list = allowed && allowed.length > 0 ? allowed : EFFORT_ORDER;
+  const idx = list.indexOf(cur);
+  return list[(idx + 1) % list.length] ?? 'medium';
+}
+
+export function nextPermissionMode(cur: PermissionMode): PermissionMode {
+  const idx = PERMISSION_ORDER.indexOf(cur);
+  return PERMISSION_ORDER[(idx + 1) % PERMISSION_ORDER.length] ?? 'ask';
+}
+
+export function permissionLabel(mode: PermissionMode): string {
+  switch (mode) {
+    case 'ask':
+      return 'ask permissions';
+    case 'auto_edit':
+      return 'auto-edit on';
+    case 'plan':
+      return 'plan mode';
+    case 'bypass':
+      return 'bypass permissions on';
+  }
+}
+
+export function formatTokens(n: number): string {
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000;
+    return `${v >= 10 ? Math.round(v) : v.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    const v = n / 1_000;
+    return `${v >= 100 ? Math.round(v) : v >= 10 ? Math.round(v) : v.toFixed(1)}k`;
+  }
+  return String(Math.max(0, Math.round(n)));
+}
+
+export function formatCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+export function formatDurationMs(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 1000) return `${Math.round(safe)}ms`;
+  const secs = safe / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const m = Math.floor(secs / 60);
+  const s = Math.floor(secs % 60);
+  return `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+export function engineBadgeLabel(session: Pick<Session, 'engine_kind' | 'provider_id'>): string {
+  if (session.engine_kind === 'native') return 'Native';
+  if (session.engine_kind === 'pty') return 'PTY';
+  switch (session.provider_id) {
+    case 'codex':
+      return 'Codex';
+    case 'claude_code':
+      return 'Claude Sub';
+    case 'opencode':
+      return 'OpenCode';
+    case 'copilot':
+      return 'Copilot';
+    case 'gemini_cli':
+      return 'Gemini CLI';
+    default:
+      return 'ACP';
+  }
+}
+
+export type StreamItem =
+  | {
+      kind: 'user';
+      id: string;
+      turnId: string;
+      turnSeq: number;
+      ts: number;
+      text: string;
+      attachments: string[];
+    }
+  | {
+      kind: 'thinking';
+      id: string;
+      turnId: string;
+      turnSeq: number;
+      ts: number;
+      text: string;
+      done: boolean;
+      durationMs: number | null;
+    }
+  | {
+      kind: 'assistant';
+      id: string;
+      turnId: string;
+      turnSeq: number;
+      ts: number;
+      text: string;
+    }
+  | {
+      kind: 'tool';
+      id: string;
+      turnId: string;
+      turnSeq: number;
+      callId: string;
+      ts: number;
+      name: string;
+      category: ToolCategory;
+      inputPreview: JsonValue;
+      output: string;
+      stderr: string;
+      ok: boolean | null;
+      durationMs: number | null;
+      summary: string | null;
+      finished: boolean;
+    }
+  | {
+      kind: 'file_diff';
+      id: string;
+      turnId: string;
+      turnSeq: number;
+      callId: string;
+      ts: number;
+      path: string;
+      hunks: DiffHunk[];
+      checkpointId: string;
+      linesAdded: number;
+      linesRemoved: number;
+      reverted: boolean;
+    }
+  | {
+      kind: 'model_switch';
+      id: string;
+      ts: number;
+      fromProvider: string;
+      fromModel: string;
+      toProvider: string;
+      toModel: string;
+      mode: SwitchMode;
+    }
+  | {
+      kind: 'compacted';
+      id: string;
+      ts: number;
+      beforeTokens: number;
+      afterTokens: number;
+      summaryPreview: string;
+    }
+  | {
+      kind: 'rewound';
+      id: string;
+      ts: number;
+      targetTurnSeq: number;
+      restoredFiles: string[];
+      removedTurns: number;
+    }
+  | {
+      kind: 'subagent';
+      id: string;
+      ts: number;
+      childSessionId: string;
+      role: string;
+      status: SessionStatus;
+    }
+  | {
+      kind: 'error';
+      id: string;
+      ts: number;
+      code: string;
+      message: string;
+      retryable: boolean;
+    };
+
+export interface AuditEntry {
+  id: string;
+  ts: number;
+  kind: 'tool' | 'approval' | 'error' | 'model' | 'mode';
+  title: string;
+  detail: string;
+  ok: boolean | null;
+  durationMs: number | null;
+  category?: ToolCategory;
+  callId?: string;
+}
+
+export interface SubagentEntry {
+  id: string;
+  role: string;
+  status: SessionStatus;
+  ts: number;
+}
+
+function isServerMessage(v: unknown): v is HarnessServerMessage {
+  if (typeof v !== 'object' || v === null || !('type' in v)) return false;
+  const t = (v as { type?: unknown }).type;
+  return (
+    t === 'snapshot' ||
+    t === 'replay' ||
+    t === 'event' ||
+    t === 'readonly' ||
+    t === 'lag_reset' ||
+    t === 'exit'
+  );
+}
+
+/**
+ * Reactive WebSocket store for a single native/runtime harness session.
+ */
+export class HarnessStreamStore {
+  readonly sessionId: string;
+
+  session: Session = $state.raw({} as Session);
+  conn: HarnessConnState = $state('connecting');
+  readonly = $state(false);
+  hasSnapshot = $state(false);
+
+  items: StreamItem[] = $state.raw([]);
+  clearedBeforeIndex = $state(0);
+  board: BoardItem[] = $state.raw([]);
+  pendingApprovals: PendingApproval[] = $state.raw([]);
+  queuedPrompts: string[] = $state.raw([]);
+  subagentIds: string[] = $state.raw([]);
+  subagents: SubagentEntry[] = $state.raw([]);
+  auditLog: AuditEntry[] = $state.raw([]);
+  liveDiffs: SessionDiffFile[] = $state.raw([]);
+
+  status: SessionStatus = $state('idle');
+  providerId: string = $state('');
+  modelId: string = $state('');
+  effort: EffortLevel = $state('medium');
+  permissionMode: PermissionMode = $state('ask');
+
+  tokensIn = $state(0);
+  tokensOut = $state(0);
+  cacheRead = $state(0);
+  cacheWrite = $state(0);
+  contextUsed = $state(0);
+  contextLimit = $state(0);
+  costUsd = $state(0);
+
+  activeTurnId: string | null = $state(null);
+  turnStartedAt: number | null = $state(null);
+
+  visibleItems: StreamItem[] = $derived(
+    this.clearedBeforeIndex > 0 ? this.items.slice(this.clearedBeforeIndex) : this.items,
+  );
+  isWorking: boolean = $derived(this.status === 'working' || this.status === 'starting');
+  changedFilesCount: number = $derived(this.liveDiffs.length);
+  latestTurnSeq: number = $derived.by(() => {
+    let max = 0;
+    for (const it of this.items) {
+      if ('turnSeq' in it && it.turnSeq > max) max = it.turnSeq;
+    }
+    return max;
+  });
+
+  latestPreview: string = $derived.by(() => {
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const it = this.items[i];
+      if (!it) continue;
+      if (it.kind === 'tool') {
+        const prefix = it.finished ? (it.ok ? '✓' : '✕') : '⋯';
+        return `${prefix} ${it.name}${it.summary ? `: ${it.summary}` : ''}`;
+      }
+      if (it.kind === 'file_diff') {
+        return `Edited ${it.path} (+${it.linesAdded} -${it.linesRemoved})`;
+      }
+      if (it.kind === 'assistant' && it.text.trim()) {
+        const clean = it.text.trim().replace(/\s+/g, ' ');
+        return clean.length > 140 ? `${clean.slice(0, 140)}…` : clean;
+      }
+      if (it.kind === 'thinking' && !it.done) {
+        return 'Thinking…';
+      }
+      if (it.kind === 'rewound') {
+        return `Rewound to turn #${it.targetTurnSeq}`;
+      }
+      if (it.kind === 'error') {
+        return `Error: ${it.message}`;
+      }
+      if (it.kind === 'user' && it.text.trim()) {
+        return `> ${it.text.trim().slice(0, 120)}`;
+      }
+    }
+    return '';
+  });
+
+  #ws: WebSocket | null = null;
+  #lastSeq = 0;
+  #attempt = 0;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #disposed = false;
+  #gen = 0;
+  #toolIndexByCall = new Map<string, number>();
+  #auditIndexByCall = new Map<string, number>();
+  #diffByPath = new Map<string, SessionDiffFile>();
+  #subagentById = new Map<string, SubagentEntry>();
+  #turnCounter = 0;
+  #turnSeqById = new Map<string, number>();
+
+  #turnSeqFor(turnId: string, authoritativeSeq?: number | null): number {
+    if (authoritativeSeq !== null && authoritativeSeq !== undefined) {
+      this.#turnSeqById.set(turnId, authoritativeSeq);
+      if (authoritativeSeq > this.#turnCounter) this.#turnCounter = authoritativeSeq;
+      return authoritativeSeq;
+    }
+    const existing = this.#turnSeqById.get(turnId);
+    if (existing !== undefined) return existing;
+    const m = /^hist-(\d+)$/.exec(turnId);
+    const next = m ? Number(m[1]) : ++this.#turnCounter;
+    if (next > this.#turnCounter) this.#turnCounter = next;
+    this.#turnSeqById.set(turnId, next);
+    return next;
+  }
+
+  constructor(initial: Session) {
+    this.sessionId = initial.id;
+    this.#syncFromSession(initial);
+  }
+
+  #syncFromSession(s: Session): void {
+    this.session = s;
+    this.status = s.status;
+    this.providerId = s.provider_id ?? this.providerId;
+    this.modelId = s.model_id ?? this.modelId;
+    if (s.effort) this.effort = s.effort;
+    if (s.permission_mode) this.permissionMode = s.permission_mode;
+    this.tokensIn = s.tokens_in;
+    this.tokensOut = s.tokens_out;
+    this.cacheRead = s.cache_read_tokens;
+    this.cacheWrite = s.cache_write_tokens;
+    this.contextUsed = s.context_used;
+    this.contextLimit = s.context_limit;
+    this.costUsd = s.cost_usd;
+  }
+
+  /** Called when the global `app.sessions` store receives an updated Session row. */
+  updateSessionMeta(s: Session): void {
+    if (s.id !== this.sessionId) return;
+    this.session = s;
+    if (!this.hasSnapshot || this.conn !== 'open') {
+      this.#syncFromSession(s);
+    } else {
+      // Keep status/title/branch synchronized even between turn events.
+      this.status = s.status;
+      if (!isLive(s.status)) {
+        this.activeTurnId = null;
+        this.turnStartedAt = null;
+      }
+    }
+  }
+
+  connect(): void {
+    if (this.#disposed) return;
+    this.#connectInternal();
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#gen++;
+    clearTimeout(this.#timer);
+    if (this.#ws) {
+      this.#ws.close(1000);
+      this.#ws = null;
+    }
+    this.conn = 'closed';
+  }
+
+  #connectInternal(): void {
+    if (this.#disposed) return;
+    this.conn = this.#attempt === 0 ? 'connecting' : 'reconnecting';
+    this.readonly = false;
+    const gen = ++this.#gen;
+    const seq = this.#lastSeq;
+    socketUrl(harnessWsPath(this.sessionId)).then(
+      (baseUrl) => {
+        if (this.#disposed || gen !== this.#gen) return;
+        const url =
+          seq > 0 ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}after_seq=${seq}` : baseUrl;
+        this.#openSocket(url, gen);
+      },
+      () => {
+        if (this.#disposed || gen !== this.#gen) return;
+        this.#scheduleRetry();
+      },
+    );
+  }
+
+  #openSocket(url: string, gen: number): void {
+    const ws = new WebSocket(url);
+    this.#ws = ws;
+    ws.onopen = () => {
+      if (this.#disposed || gen !== this.#gen) {
+        ws.close(1000);
+        return;
+      }
+      this.#attempt = 0;
+      this.conn = 'open';
+    };
+    ws.onmessage = (ev: MessageEvent<unknown>) => {
+      if (this.#disposed || gen !== this.#gen || typeof ev.data !== 'string') return;
+      this.#handleRaw(ev.data);
+    };
+    ws.onclose = () => {
+      if (this.#disposed || this.#ws !== ws) return;
+      this.#ws = null;
+      if (this.conn === 'exited') return;
+      this.#scheduleRetry();
+    };
+  }
+
+  #scheduleRetry(): void {
+    if (this.#disposed) return;
+    const live = app.sessionById.get(this.sessionId);
+    if (live && !isLive(live.status) && this.hasSnapshot) {
+      this.conn = 'exited';
+      return;
+    }
+    this.conn = 'reconnecting';
+    this.#timer = setTimeout(() => this.#connectInternal(), backoffDelay(this.#attempt++));
+  }
+
+  #handleRaw(raw: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      console.warn('blirp: ignoring malformed harness ws frame');
+      return;
+    }
+    if (!isServerMessage(parsed)) return;
+    switch (parsed.type) {
+      case 'snapshot': {
+        this.hasSnapshot = true;
+        this.#syncFromSession(parsed.session);
+        this.board = parsed.board;
+        this.pendingApprovals = parsed.pending_approvals;
+        this.queuedPrompts = parsed.queued_prompts;
+        this.subagentIds = parsed.subagent_ids;
+        this.#rebuildFromEvents(parsed.events);
+        this.#lastSeq = parsed.last_seq;
+        for (const id of parsed.subagent_ids) {
+          if (!this.#subagentById.has(id)) {
+            const known = app.sessionById.get(id);
+            this.#subagentById.set(id, {
+              id,
+              role: known?.title ?? 'Subagent',
+              status: known?.status ?? 'working',
+              ts: known?.started_at ?? Date.now(),
+            });
+          }
+        }
+        this.subagents = [...this.#subagentById.values()];
+        if (!isLive(parsed.session.status)) {
+          this.activeTurnId = null;
+          this.turnStartedAt = null;
+        }
+        break;
+      }
+      case 'replay': {
+        this.#applyBatch(parsed.events);
+        if (parsed.last_seq > this.#lastSeq) this.#lastSeq = parsed.last_seq;
+        break;
+      }
+      case 'event': {
+        if (parsed.entry.seq === 0 || parsed.entry.seq > this.#lastSeq) {
+          this.#applyBatch([parsed.entry]);
+          if (parsed.entry.seq > this.#lastSeq) this.#lastSeq = parsed.entry.seq;
+        }
+        break;
+      }
+      case 'readonly': {
+        this.readonly = true;
+        break;
+      }
+      case 'lag_reset': {
+        // Server immediately follows `lag_reset` with a full `snapshot` on the same socket.
+        this.#lastSeq = 0;
+        break;
+      }
+      case 'exit': {
+        this.status = parsed.status;
+        this.activeTurnId = null;
+        this.turnStartedAt = null;
+        this.conn = 'exited';
+        break;
+      }
+    }
+  }
+
+  #rebuildFromEvents(events: readonly SequencedHarnessEvent[]): void {
+    const items: StreamItem[] = [];
+    const audit: AuditEntry[] = [];
+    this.#toolIndexByCall.clear();
+    this.#auditIndexByCall.clear();
+    this.#diffByPath.clear();
+    this.#subagentById.clear();
+    this.#turnCounter = 0;
+    this.#turnSeqById.clear();
+    this.activeTurnId = null;
+    this.turnStartedAt = null;
+
+    for (const entry of events) {
+      this.#reduceEvent(entry, items, audit, true);
+    }
+    this.items = items;
+    this.auditLog = audit;
+    this.liveDiffs = [...this.#diffByPath.values()];
+    this.subagents = [...this.#subagentById.values()];
+  }
+
+  #applyBatch(entries: readonly SequencedHarnessEvent[]): void {
+    if (entries.length === 0) return;
+    const items = [...this.items];
+    const audit = [...this.auditLog];
+    let diffsChanged = false;
+    let subagentsChanged = false;
+
+    for (const entry of entries) {
+      const res = this.#reduceEvent(entry, items, audit, false);
+      if (res.diffChanged) diffsChanged = true;
+      if (res.subagentChanged) subagentsChanged = true;
+    }
+
+    this.items = items;
+    this.auditLog = audit;
+    if (diffsChanged) this.liveDiffs = [...this.#diffByPath.values()];
+    if (subagentsChanged) this.subagents = [...this.#subagentById.values()];
+  }
+
+  #reduceEvent(
+    entry: SequencedHarnessEvent,
+    items: StreamItem[],
+    audit: AuditEntry[],
+    replayingSnapshot: boolean,
+  ): { diffChanged: boolean; subagentChanged: boolean } {
+    const ev: HarnessEvent = entry.event;
+    const seq = entry.seq;
+    const ts = entry.ts;
+    let diffChanged = false;
+    let subagentChanged = false;
+
+    switch (ev.type) {
+      case 'user_message': {
+        const turnSeq = this.#turnSeqFor(ev.turn_id, ev.turn_seq);
+        items.push({
+          kind: 'user',
+          id: `u-${seq}`,
+          turnId: ev.turn_id,
+          turnSeq,
+          ts,
+          text: ev.text,
+          attachments: ev.attachments,
+        });
+        if (!replayingSnapshot && this.queuedPrompts.length > 0 && this.queuedPrompts[0] === ev.text) {
+          this.queuedPrompts = this.queuedPrompts.slice(1);
+        }
+        break;
+      }
+      case 'turn_started': {
+        this.#turnSeqFor(ev.turn_id);
+        this.activeTurnId = ev.turn_id;
+        this.turnStartedAt = ts;
+        this.status = 'working';
+        this.providerId = ev.provider_id;
+        this.modelId = ev.model_id;
+        this.effort = ev.effort;
+        break;
+      }
+      case 'thinking_delta': {
+        const turnSeq = this.#turnSeqFor(ev.turn_id);
+        const last = items[items.length - 1];
+        if (last && last.kind === 'thinking' && last.turnId === ev.turn_id && !last.done) {
+          items[items.length - 1] = { ...last, text: last.text + ev.text };
+        } else {
+          items.push({
+            kind: 'thinking',
+            id: `th-${seq}`,
+            turnId: ev.turn_id,
+            turnSeq,
+            ts,
+            text: ev.text,
+            done: false,
+            durationMs: null,
+          });
+        }
+        break;
+      }
+      case 'thinking_done': {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it && it.kind === 'thinking' && it.turnId === ev.turn_id && !it.done) {
+            items[i] = { ...it, done: true, durationMs: ev.duration_ms };
+            break;
+          }
+        }
+        break;
+      }
+      case 'text_delta': {
+        const turnSeq = this.#turnSeqFor(ev.turn_id);
+        const last = items[items.length - 1];
+        if (last && last.kind === 'assistant' && last.turnId === ev.turn_id) {
+          items[items.length - 1] = { ...last, text: last.text + ev.text };
+        } else {
+          items.push({
+            kind: 'assistant',
+            id: `a-${seq}`,
+            turnId: ev.turn_id,
+            turnSeq,
+            ts,
+            text: ev.text,
+          });
+        }
+        break;
+      }
+      case 'tool_call_started': {
+        const turnSeq = this.#turnSeqFor(ev.turn_id);
+        const idx = items.length;
+        this.#toolIndexByCall.set(ev.call_id, idx);
+        items.push({
+          kind: 'tool',
+          id: `tc-${seq}`,
+          turnId: ev.turn_id,
+          turnSeq,
+          callId: ev.call_id,
+          ts,
+          name: ev.name,
+          category: ev.category,
+          inputPreview: ev.input_preview,
+          output: '',
+          stderr: '',
+          ok: null,
+          durationMs: null,
+          summary: null,
+          finished: false,
+        });
+        const aIdx = audit.length;
+        this.#auditIndexByCall.set(ev.call_id, aIdx);
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'tool',
+          title: ev.name,
+          detail: summarizeInput(ev.input_preview),
+          ok: null,
+          durationMs: null,
+          category: ev.category,
+          callId: ev.call_id,
+        });
+        break;
+      }
+      case 'tool_output_delta': {
+        const idx = this.#toolIndexByCall.get(ev.call_id);
+        if (idx !== undefined) {
+          const cur = items[idx];
+          if (cur && cur.kind === 'tool') {
+            items[idx] = {
+              ...cur,
+              output: cur.output + ev.chunk,
+              stderr: ev.stream === 'stderr' ? cur.stderr + ev.chunk : cur.stderr,
+            };
+          }
+        }
+        break;
+      }
+      case 'file_diff': {
+        const turnSeq = this.#turnSeqFor(ev.turn_id);
+        items.push({
+          kind: 'file_diff',
+          id: `fd-${seq}`,
+          turnId: ev.turn_id,
+          turnSeq,
+          callId: ev.call_id,
+          ts,
+          path: ev.path,
+          hunks: ev.hunks,
+          checkpointId: ev.checkpoint_id,
+          linesAdded: ev.lines_added,
+          linesRemoved: ev.lines_removed,
+          reverted: false,
+        });
+        this.#diffByPath.set(ev.path, {
+          path: ev.path,
+          checkpoint_id: ev.checkpoint_id,
+          lines_added: ev.lines_added,
+          lines_removed: ev.lines_removed,
+          hunks: ev.hunks,
+        });
+        diffChanged = true;
+        break;
+      }
+      case 'tool_call_finished': {
+        const idx = this.#toolIndexByCall.get(ev.call_id);
+        if (idx !== undefined) {
+          const cur = items[idx];
+          if (cur && cur.kind === 'tool') {
+            items[idx] = {
+              ...cur,
+              ok: ev.ok,
+              durationMs: ev.duration_ms,
+              summary: ev.summary,
+              finished: true,
+            };
+          }
+        }
+        const aIdx = this.#auditIndexByCall.get(ev.call_id);
+        if (aIdx !== undefined) {
+          const cur = audit[aIdx];
+          if (cur) {
+            audit[aIdx] = {
+              ...cur,
+              ok: ev.ok,
+              durationMs: ev.duration_ms,
+              detail: ev.summary || cur.detail,
+            };
+          }
+        }
+        break;
+      }
+      case 'approval_requested': {
+        if (!replayingSnapshot) {
+          if (!this.pendingApprovals.some((a) => a.request_id === ev.approval.request_id)) {
+            this.pendingApprovals = [...this.pendingApprovals, ev.approval];
+          }
+          this.status = 'waiting';
+        }
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'approval',
+          title: `Approval requested: ${ev.approval.tool}`,
+          detail: ev.approval.command_or_path ?? ev.approval.summary,
+          ok: null,
+          durationMs: null,
+        });
+        break;
+      }
+      case 'approval_resolved': {
+        if (!replayingSnapshot) {
+          this.pendingApprovals = this.pendingApprovals.filter((a) => a.request_id !== ev.request_id);
+          if (this.pendingApprovals.length === 0 && this.activeTurnId !== null) {
+            this.status = 'working';
+          }
+        }
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'approval',
+          title: `Decision: ${ev.decision.replace('_', ' ')}`,
+          detail: ev.request_id,
+          ok: ev.decision !== 'deny',
+          durationMs: null,
+        });
+        break;
+      }
+      case 'usage_updated': {
+        this.tokensIn = ev.tokens_in;
+        this.tokensOut = ev.tokens_out;
+        this.cacheRead = ev.cache_read;
+        this.cacheWrite = ev.cache_write;
+        this.contextUsed = ev.context_used;
+        if (ev.context_limit > 0) this.contextLimit = ev.context_limit;
+        this.costUsd = ev.cost_usd;
+        break;
+      }
+      case 'board_updated': {
+        this.board = ev.items;
+        break;
+      }
+      case 'subagent_spawned': {
+        items.push({
+          kind: 'subagent',
+          id: `sub-${seq}`,
+          ts,
+          childSessionId: ev.child_session_id,
+          role: ev.role,
+          status: ev.status,
+        });
+        this.#subagentById.set(ev.child_session_id, {
+          id: ev.child_session_id,
+          role: ev.role,
+          status: ev.status,
+          ts,
+        });
+        if (!this.subagentIds.includes(ev.child_session_id)) {
+          this.subagentIds = [...this.subagentIds, ev.child_session_id];
+        }
+        subagentChanged = true;
+        break;
+      }
+      case 'model_switched': {
+        this.providerId = ev.to_provider;
+        this.modelId = ev.to_model;
+        items.push({
+          kind: 'model_switch',
+          id: `ms-${seq}`,
+          ts,
+          fromProvider: ev.from_provider,
+          fromModel: ev.from_model,
+          toProvider: ev.to_provider,
+          toModel: ev.to_model,
+          mode: ev.mode,
+        });
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'model',
+          title: `Switched model -> ${ev.to_model}`,
+          detail: `${ev.from_provider}/${ev.from_model} -> ${ev.to_provider}/${ev.to_model} (${ev.mode})`,
+          ok: true,
+          durationMs: null,
+        });
+        break;
+      }
+      case 'permission_mode_changed': {
+        this.permissionMode = ev.mode;
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'mode',
+          title: `Permission mode: ${ev.mode}`,
+          detail: permissionLabel(ev.mode),
+          ok: true,
+          durationMs: null,
+        });
+        break;
+      }
+      case 'effort_changed': {
+        this.effort = ev.effort;
+        break;
+      }
+      case 'compacted': {
+        this.contextUsed = ev.after_tokens;
+        items.push({
+          kind: 'compacted',
+          id: `cmp-${seq}`,
+          ts,
+          beforeTokens: ev.before_tokens,
+          afterTokens: ev.after_tokens,
+          summaryPreview: ev.summary_preview,
+        });
+        break;
+      }
+      case 'turn_rewound': {
+        if (ev.removed_turns > 0) {
+          const kept = items.filter((it) => !('turnSeq' in it) || it.turnSeq <= ev.target_turn_seq);
+          items.length = 0;
+          items.push(...kept);
+          this.#toolIndexByCall.clear();
+          items.forEach((it, idx) => {
+            if (it.kind === 'tool') this.#toolIndexByCall.set(it.callId, idx);
+          });
+          this.#turnCounter = Math.max(0, ev.target_turn_seq);
+          for (const [tid, tseq] of this.#turnSeqById) {
+            if (tseq > ev.target_turn_seq) this.#turnSeqById.delete(tid);
+          }
+          if (this.clearedBeforeIndex > items.length) {
+            this.clearedBeforeIndex = 0;
+          }
+        }
+        if (ev.restored_files.length > 0) {
+          for (const path of ev.restored_files) {
+            this.#diffByPath.delete(path);
+          }
+          diffChanged = true;
+        }
+        items.push({
+          kind: 'rewound',
+          id: `rw-${seq}`,
+          ts,
+          targetTurnSeq: ev.target_turn_seq,
+          restoredFiles: ev.restored_files,
+          removedTurns: ev.removed_turns,
+        });
+        const parts: string[] = [];
+        if (ev.restored_files.length > 0) {
+          parts.push(
+            `restored ${ev.restored_files.length} ${ev.restored_files.length === 1 ? 'file' : 'files'}`,
+          );
+        }
+        if (ev.removed_turns > 0) {
+          parts.push(`removed ${ev.removed_turns} ${ev.removed_turns === 1 ? 'turn' : 'turns'}`);
+        }
+        const detail = parts.length > 0 ? parts.join(' · ') : 'rewind completed';
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'mode',
+          title: `Rewound to turn #${ev.target_turn_seq}`,
+          detail,
+          ok: true,
+          durationMs: null,
+        });
+        if (!replayingSnapshot) {
+          this.activeTurnId = null;
+          this.turnStartedAt = null;
+          app.toast(`Rewound to turn #${ev.target_turn_seq} (${detail})`, 'info');
+        }
+        break;
+      }
+      case 'turn_finished': {
+        this.activeTurnId = null;
+        this.turnStartedAt = null;
+        if (ev.stop_reason === 'error') {
+          this.status = 'idle';
+        } else if (isLive(this.status)) {
+          this.status = 'idle';
+        }
+        break;
+      }
+      case 'error': {
+        items.push({
+          kind: 'error',
+          id: seq > 0 ? `err-${seq}` : `err-0-${ts}-${items.length}`,
+          ts,
+          code: ev.code,
+          message: ev.message,
+          retryable: ev.retryable,
+        });
+        audit.push({
+          id: seq > 0 ? `aud-${seq}` : `aud-0-${ts}-${audit.length}`,
+          ts,
+          kind: 'error',
+          title: `Error (${ev.code})`,
+          detail: ev.message,
+          ok: false,
+          durationMs: null,
+        });
+        break;
+      }
+    }
+
+    return { diffChanged, subagentChanged };
+  }
+
+  #send(msg: HarnessClientMessage): boolean {
+    if (this.readonly || !app.control) {
+      app.toast('Read-only: this device cannot control harness sessions.');
+      return false;
+    }
+    if (this.#ws?.readyState !== WebSocket.OPEN) {
+      app.toast('Not connected to session stream yet.');
+      return false;
+    }
+    this.#ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  sendPrompt(text: string, attachments: string[] = [], mode: PromptQueueMode = 'queue'): boolean {
+    const trimmed = text.trim();
+    if (!trimmed && attachments.length === 0) return false;
+    const sent = this.#send({ type: 'send_prompt', text: trimmed, attachments, mode });
+    if (sent && mode === 'queue' && this.isWorking) {
+      this.queuedPrompts = [...this.queuedPrompts, trimmed];
+    }
+    return sent;
+  }
+
+  removeQueuedPrompt(index: number): void {
+    this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
+  }
+
+  cancelTurn(): boolean {
+    return this.#send({ type: 'cancel_turn' });
+  }
+
+  approve(requestId: string, decision: ApprovalDecision, message: string | null = null): boolean {
+    const sent = this.#send({ type: 'approve', request_id: requestId, decision, message });
+    if (sent) {
+      this.pendingApprovals = this.pendingApprovals.filter((a) => a.request_id !== requestId);
+    }
+    return sent;
+  }
+
+  respondApproval(requestId: string, decision: ApprovalDecision, message: string | null = null): boolean {
+    return this.approve(requestId, decision, message);
+  }
+
+  switchModel(providerId: string, modelId: string): boolean {
+    return this.#send({ type: 'switch_model', provider_id: providerId, model_id: modelId });
+  }
+
+  setEffort(effort: EffortLevel): boolean {
+    const sent = this.#send({ type: 'set_effort', effort });
+    if (sent) this.effort = effort;
+    return sent;
+  }
+
+  setPermissionMode(mode: PermissionMode): boolean {
+    const sent = this.#send({ type: 'set_permission_mode', mode });
+    if (sent) this.permissionMode = mode;
+    return sent;
+  }
+
+  compact(focus: string | null = null): boolean {
+    return this.#send({ type: 'compact', focus });
+  }
+
+  clearLocalView(): void {
+    this.clearedBeforeIndex = this.items.length;
+  }
+
+  markReverted(checkpointId: string): void {
+    this.items = this.items.map((it) =>
+      it.kind === 'file_diff' && it.checkpointId === checkpointId ? { ...it, reverted: true } : it,
+    );
+  }
+}
+
+export function summarizeInput(input: JsonValue): string {
+  if (input === null || input === undefined) return '';
+  if (typeof input === 'string') return stripAnsi(input).slice(0, 140);
+  if (typeof input === 'object' && !Array.isArray(input)) {
+    const obj = input as Record<string, JsonValue>;
+    const preferred =
+      obj.command ?? obj.cmd ?? obj.path ?? obj.file_path ?? obj.pattern ?? obj.query ?? obj.url ?? obj.prompt;
+    if (typeof preferred === 'string' && preferred.trim()) {
+      return preferred.trim().slice(0, 140);
+    }
+  }
+  try {
+    const s = JSON.stringify(input);
+    return s.length > 140 ? `${s.slice(0, 140)}…` : s;
+  } catch {
+    return '';
+  }
+}
+
+export function extractShellCommand(input: JsonValue): string {
+  if (typeof input === 'string') return input;
+  if (typeof input === 'object' && input !== null && !Array.isArray(input)) {
+    const obj = input as Record<string, JsonValue>;
+    if (typeof obj.command === 'string') return obj.command;
+    if (typeof obj.cmd === 'string') return obj.cmd;
+  }
+  return summarizeInput(input);
+}

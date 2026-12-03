@@ -2,6 +2,8 @@
 import type {
   AgentInfo,
   AppliedFiles,
+  ApprovalDecision,
+  AttentionItem,
   Brief,
   BrowserInvite,
   CloneJob,
@@ -10,6 +12,9 @@ import type {
   CreateRecord,
   CreateResource,
   CreateWikiPage,
+  CrossModelReviewRequest,
+  CrossModelReviewResponse,
+  CustomCommandItem,
   Device,
   DirListing,
   DownloadJob,
@@ -20,7 +25,12 @@ import type {
   FilesOverview,
   FilesPreview,
   HeldAction,
+  GitCommitRequest,
+  GitCommitResponse,
+  GitCreatePrRequest,
   GitDiff,
+  GitPrStatus,
+  GitStageRequest,
   GitStatus,
   Health,
   Injection,
@@ -31,10 +41,14 @@ import type {
   LeftHub,
   MachineInfo,
   MachineDirs,
+  MentionItem,
+  OAuthStartResponse,
   OpenTarget,
   PatchDevice,
   PatchRecord,
   PatchResource,
+  ProviderInfo,
+  ProvidersOverview,
   PrunedWorktree,
   ProjectFiles,
   ProjectMemory,
@@ -43,12 +57,18 @@ import type {
   Record as MemoryRecord,
   Resource,
   RevertBrief,
+  RevertCheckpointRequest,
+  RevertCheckpointResponse,
+  RewindRequest,
+  RewindResponse,
   SearchHitKind,
   SearchResults,
   Session,
   SessionDetail,
+  SessionDiff,
   SessionStatus,
   SessionsPage,
+  SetProviderSecret,
   SettingsPatch,
   SettingsView,
   Suggestion,
@@ -58,6 +78,7 @@ import type {
   SyncStatus,
   UpdateStatus,
   UploadedFile,
+  UsageSummary,
   WikiPage,
   WorktreeInfo,
   WsTicket,
@@ -213,6 +234,7 @@ export const api = {
     /** Another machine's answers are relayed through the hub. */
     health: (id: string) => request<Health>('GET', `/api/machines/${enc(id)}/health`),
     agents: (id: string) => request<AgentInfo[]>('GET', `/api/machines/${enc(id)}/agents`),
+    providers: (id: string) => request<ProvidersOverview>('GET', `/api/machines/${enc(id)}/providers`),
     /** Folders (never files) inside that machine's home; `path` is absolute, empty for home. */
     dirs: (id: string, path: string, hidden: boolean) =>
       request<MachineDirs>('GET', `/api/machines/${enc(id)}/dirs`, undefined, { path, hidden }),
@@ -351,6 +373,61 @@ export const api = {
      */
     upload: (id: string, file: File) =>
       request<UploadedFile>('POST', `${s(id)}/uploads`, file, { name: file.name }),
+    /** Aggregated unified diffs for all files modified in a harness session. */
+    diff: (id: string) => request<SessionDiff>('GET', `${s(id)}/diff`),
+    /** Restore a file from a harness checkpoint. */
+    revert: (id: string, body: RevertCheckpointRequest) =>
+      request<RevertCheckpointResponse>('POST', `${s(id)}/revert`, body),
+    /** Atomically rewind code and/or chat to an earlier turn (or fork from it). */
+    rewind: (id: string, body: RewindRequest): Promise<RewindResponse> =>
+      request<RewindResponse>('POST', `${s(id)}/rewind`, body),
+    /** Run a 1-click cross-model code review child session. */
+    review: (id: string, body: Partial<CrossModelReviewRequest> = {}): Promise<CrossModelReviewResponse> =>
+      request<CrossModelReviewResponse>('POST', `${s(id)}/review`, {
+        provider_id: body.provider_id ?? null,
+        model_id: body.model_id ?? null,
+        prompt: body.prompt ?? null,
+      }),
+    /** Stage or unstage files in the session's working tree. */
+    gitStage: (id: string, body: GitStageRequest): Promise<GitStatus> =>
+      request<GitStatus>('POST', `${s(id)}/git/stage`, body),
+    /** Commit (and optionally push) changes in the session's working tree. */
+    gitCommit: (id: string, body: GitCommitRequest): Promise<GitCommitResponse> =>
+      request<GitCommitResponse>('POST', `${s(id)}/git/commit`, body),
+    /** Live GitHub CLI PR status for the session's branch. */
+    gitPrStatus: (id: string): Promise<GitPrStatus> =>
+      request<GitPrStatus>('GET', `${s(id)}/git/pr`),
+    /** Create a GitHub PR for the session's branch via `gh`. */
+    gitCreatePr: (id: string, body: GitCreatePrRequest): Promise<GitPrStatus> =>
+      request<GitPrStatus>('POST', `${s(id)}/git/pr`, body),
+    /** Autocomplete `@`-mentions (files, symbols, git refs) for a session. */
+    mentions: (id: string, q?: string): Promise<MentionItem[]> =>
+      request<MentionItem[]>('GET', `${s(id)}/mentions`, undefined, { q }),
+    /** Custom slash commands and skills discovered for a session. */
+    commands: (id: string): Promise<CustomCommandItem[]> =>
+      request<CustomCommandItem[]>('GET', `${s(id)}/commands`),
+    /** Resolve a pending harness tool approval or ask_user prompt over HTTP. */
+    resolveApproval: (
+      id: string,
+      requestId: string,
+      decision: ApprovalDecision,
+      message?: string,
+    ): Promise<void> =>
+      request<void>('POST', `${s(id)}/approvals/${enc(requestId)}`, {
+        decision,
+        message: message ?? null,
+      }),
+  },
+  /** Aggregated spend across sessions plus OpenRouter credit balance when configured. */
+  usage: (): Promise<UsageSummary> => request<UsageSummary>('GET', '/api/usage'),
+  /** Cross-project/machine sessions currently awaiting approval or user input. */
+  attention: (): Promise<AttentionItem[]> => request<AttentionItem[]>('GET', '/api/attention'),
+  providers: {
+    list: () => request<ProvidersOverview>('GET', '/api/providers'),
+    setSecret: (id: string, body: SetProviderSecret) =>
+      request<ProviderInfo>('PUT', `/api/providers/${enc(id)}/secret`, body),
+    clearSecret: (id: string) => request<ProviderInfo>('DELETE', `/api/providers/${enc(id)}/secret`),
+    startOpenRouterOAuth: () => request<OAuthStartResponse>('POST', '/api/providers/openrouter/oauth/start'),
   },
   search: (q: SearchQuery) => request<SearchResults>('GET', '/api/search', undefined, { ...q }),
   agents: {
@@ -412,4 +489,5 @@ export async function socketUrl(path: string, loc: Pick<Location, 'protocol' | '
 }
 
 export const terminalWsPath = (id: string): string => `/api/terminals/${enc(id)}/ws`;
+export const harnessWsPath = (id: string): string => `/api/sessions/${enc(id)}/ws`;
 export const eventsWsPath = '/api/events/ws';

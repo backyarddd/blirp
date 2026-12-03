@@ -14,7 +14,9 @@ import type {
   SyncStatus,
 } from './api/types.gen';
 import { backoffDelay } from './terminal/protocol';
-import { hasTerminal, isSubagent, sessionOrder, sessionTitle, type LiveContext } from './status';
+import { hasTerminal, isHarnessSession, isLive, isSubagent, sessionOrder, sessionTitle, type LiveContext } from './status';
+
+const isLiveOwned = (s: Session): boolean => hasTerminal(s) || (isHarnessSession(s) && isLive(s.status));
 import { readPref, writePref } from './prefs';
 import { readPanes, writePanes } from './panes';
 import {
@@ -79,6 +81,7 @@ function isServerEvent(v: unknown): v is ServerEvent {
 
 class AppState {
   auth: AuthState = $state('checking');
+  booted = $state(false);
   bootError: string | null = $state(null);
   health: Health | null = $state.raw(null);
 
@@ -99,6 +102,7 @@ class AppState {
 
   /** Pushed by `sync_updated`; null until loaded. */
   sync: SyncStatus | null = $state.raw(null);
+  syncError: string | null = $state(null);
   /** Paired machines (replicated); empty when this machine is standalone. */
   machines: MachineInfo[] = $state.raw([]);
   machineById: Map<string, MachineInfo> = $derived(new Map(this.machines.map((m) => [m.id, m])));
@@ -128,7 +132,11 @@ class AppState {
   toasts: Toast[] = $state([]);
 
   paletteOpen = $state(false);
-  newSession: { open: boolean; projectId: string | null } = $state({ open: false, projectId: null });
+  newSession: { open: boolean; projectId: string | null; machineId: string | null } = $state({
+    open: false,
+    projectId: null,
+    machineId: null,
+  });
   /** Sessions a launch with `continue_from` is waiting on (the daemon may summarize them first, §9). */
   handoffFrom = new SvelteSet<string>();
   sidebarOpen = $state(false);
@@ -164,7 +172,7 @@ class AppState {
   /** Projects as listed and picked: without the machines' Chats buckets. */
   realProjects: ProjectSummary[] = $derived(this.projects.filter((p) => !p.chats));
   sessionById: Map<string, Session> = $derived(new Map(this.sessions.map((s) => [s.id, s])));
-  liveSessions: Session[] = $derived(this.sessions.filter(hasTerminal));
+  liveSessions: Session[] = $derived(this.sessions.filter(isLiveOwned));
   /** What lists show: subagent children sit under their parent's card instead. */
   topSessions: Session[] = $derived(this.sessions.filter((s) => !isSubagent(s)));
 
@@ -190,6 +198,7 @@ class AppState {
       this.stopStream();
     });
     this.auth = 'checking';
+    this.booted = false;
     this.bootError = null;
     try {
       this.health = await api.health();
@@ -203,7 +212,10 @@ class AppState {
     this.#watchFocus();
     this.startStream();
     await Promise.all([this.refreshProjects(), this.refreshSessions(), this.refreshAgents(), this.refreshSync()]);
-    this.#restoreOpenSession();
+    if (!this.consumeNewSessionQuery()) {
+      this.#restoreOpenSession();
+    }
+    this.booted = true;
     void this.refreshAwake();
     clearInterval(this.#awakeTimer);
     this.#awakeTimer = setInterval(() => void this.refreshAwake(), AWAKE_POLL_MS);
@@ -214,9 +226,26 @@ class AppState {
     }, CLOCK_TICK_MS);
   }
 
+  /**
+   * Handles `blirp://new` deep links (`/sessions?new=1`): opens the New Session dialog and
+   * strips `new=1` from the URL. Returns true when handled.
+   */
+  consumeNewSessionQuery(): boolean {
+    if (this.auth !== 'ok' || nav.route.name !== 'sessions') return false;
+    const search = window.location?.search ?? location.search;
+    const params = new URLSearchParams(search);
+    if (params.get('new') !== '1') return false;
+    params.delete('new');
+    const qs = params.toString();
+    const basePath = nav.route.sessionId ? href.sessions(nav.route.sessionId) : href.sessions();
+    navigate(qs ? `${basePath}?${qs}` : basePath, { replace: true });
+    this.openNewSession();
+    return true;
+  }
+
   /** Opening the app without a session in the URL shows the one this client had open last. */
   #restoreOpenSession(): void {
-    if (nav.route.name !== 'sessions' || nav.route.sessionId !== null) return;
+    if (nav.route.name !== 'sessions' || nav.route.sessionId !== null || this.newSession.open) return;
     const id = sessionToRestore(readOpenSessions(), this.sessionById);
     if (id) navigate(href.sessions(id), { replace: true });
   }
@@ -293,14 +322,17 @@ class AppState {
 
   async refreshSync(): Promise<void> {
     try {
+      this.syncError = null;
       this.setSync(await api.sync.status());
     } catch (e) {
+      this.syncError = errorMessage(e);
       console.warn('blirp: sync status unavailable', e);
     }
   }
 
   setSync(status: SyncStatus): void {
     this.sync = status;
+    this.syncError = null;
     this.syncTick++;
     void this.refreshFiles();
     void this.refreshMachines();
@@ -376,7 +408,7 @@ class AppState {
     if (this.#goneProjects.has(s.project_id)) return;
     const prev = this.sessionById.get(s.id);
     // A session started or ended somewhere: keep-awake follows within a status tick.
-    if (!prev || hasTerminal(prev) !== hasTerminal(s)) this.#awakeSoon();
+    if (!prev || isLiveOwned(prev) !== isLiveOwned(s)) this.#awakeSoon();
     // Activity and status move a session within the list, not only its arrival.
     this.sessions = (prev ? this.sessions.map((x) => (x.id === s.id ? s : x)) : [s, ...this.sessions]).sort(sessionOrder(this.liveContext()));
     if (prev) this.#maybeNotify(prev, s);
@@ -597,13 +629,13 @@ class AppState {
     if (nav.route.name !== 'grid') navigate(href.sessions(id));
   }
 
-  openNewSession(projectId: string | null = null): void {
+  openNewSession(projectId: string | null = null, machineId: string | null = null): void {
     this.paletteOpen = false;
     if (!this.control) {
       this.toast('This device may not start sessions. Allow terminal control for it under Settings > Machines & Sync on the hub.', 'info');
       return;
     }
-    this.newSession = { open: true, projectId };
+    this.newSession = { open: true, projectId, machineId };
   }
 
   setMemoryPanel(open: boolean): void {
@@ -650,7 +682,7 @@ class AppState {
   /** The session is on screen: its own pane, or its tile in the grid. */
   #viewing(s: Session): boolean {
     const r = nav.route;
-    return (r.name === 'sessions' && r.sessionId === s.id) || (r.name === 'grid' && hasTerminal(s));
+    return (r.name === 'sessions' && r.sessionId === s.id) || (r.name === 'grid' && isLiveOwned(s));
   }
 
   #maybeNotify(prev: Session, next: Session): void {

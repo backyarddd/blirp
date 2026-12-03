@@ -61,6 +61,7 @@
   }
 
   let adding = $state(false);
+  let savingThread = $state(false);
   let newTitle = $state('');
   let newBody = $state('');
   let raw = $state(false);
@@ -79,10 +80,12 @@
   async function addThread(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     const title = newTitle.trim();
-    if (!title) return;
+    if (!title || savingThread) return;
+    savingThread = true;
     const r = await app.act(() =>
       api.projects.createRecord(pid, { kind: 'open_thread', title, body: newBody.trim() }),
     );
+    savingThread = false;
     if (r) {
       patchMemory((m) => ({ ...m, records: [r, ...m.records] }));
       newTitle = '';
@@ -154,7 +157,7 @@
     {#if chats}
       <p class="muted small" data-testid="chats-memory">
         This session is a chat: it belongs to no project, so it gets no project memory and adds none. Move it to a project
-        (the folder icon above) when it turns out to be part of one.
+        (Move… in the session menu) when it turns out to be part of one.
       </p>
     {:else}
     <Loadable loading={memory.loading} error={memory.error} empty={!memory.data} onretry={() => memory.load()}>
@@ -184,8 +187,8 @@
             <textarea class="textarea" rows="3" placeholder="Details (optional)" aria-label="Thread details" bind:value={newBody}></textarea>
             <div class="row">
               <span class="spacer"></span>
-              <button type="button" class="btn sm" onclick={() => (adding = false)}>Cancel</button>
-              <button type="submit" class="btn sm primary" disabled={!newTitle.trim()}>Add</button>
+              <button type="button" class="btn sm" onclick={() => (adding = false)} disabled={savingThread}>Cancel</button>
+              <button type="submit" class="btn sm primary" disabled={savingThread || !newTitle.trim()}>{savingThread ? 'Adding…' : 'Add'}</button>
             </div>
           </form>
         {/if}

@@ -233,7 +233,7 @@ export function markProject(kind: MarkKind, p: ProjectSummary, on: boolean, undo
   );
 }
 
-async function stopSession(s: Session): Promise<void> {
+export async function stopSession(s: Session): Promise<void> {
   const ok = await dialogs.confirm({
     title: 'Stop session?',
     body: `Stop ${quoted(s)}? This ends the agent process and everything it started. You can resume it later.`,
@@ -243,7 +243,7 @@ async function stopSession(s: Session): Promise<void> {
   if (ok) await onSession(s, 'stop the session', () => api.sessions.stop(s.id));
 }
 
-async function resumeSession(s: Session): Promise<void> {
+export async function resumeSession(s: Session): Promise<void> {
   const out = await onSession(s, 'resume the session', () => api.sessions.resume(s.id));
   if (out) app.upsertSession(out);
 }

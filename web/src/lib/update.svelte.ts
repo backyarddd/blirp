@@ -3,6 +3,7 @@
 // starts it again; this page waits for that and reloads.
 import { ApiError, api, errorMessage } from './api/client';
 import { app } from './app.svelte';
+import { dialogs } from './dialogs.svelte';
 import type { UpdateStatus } from './api/types.gen';
 import {
   DESKTOP_RESTART_PATH,
@@ -103,7 +104,12 @@ class UpdateState {
   async updateNow(): Promise<void> {
     const version = this.status?.latest;
     if (!version || this.starting || this.phase === 'updating') return;
-    if (!confirm(`Update blirp to ${version}? The daemon restarts, so running sessions end (you can resume them).`)) return;
+    const ok = await dialogs.confirm({
+      title: `Update blirp to ${version}?`,
+      body: 'The daemon restarts, so running sessions end (you can resume them).',
+      confirm: 'Update now',
+    });
+    if (!ok) return;
     const before = this.status?.last_update?.finished_at ?? null;
     this.starting = true;
     try {

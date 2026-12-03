@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Copy from '@lucide/svelte/icons/copy';
+  import Play from '@lucide/svelte/icons/play';
+  import TerminalIcon from '@lucide/svelte/icons/terminal';
   import { api, errorMessage } from '../../lib/api/client';
   import type { Device, Machine, SettingsView, SyncInvite } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
@@ -15,7 +17,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Portal from './Portal.svelte';
 
-  let { settings, onsaved }: { settings: SettingsView; onsaved: (s: SettingsView) => void } = $props();
+  let { settings, onsaved, fromPortal = false }: { settings: SettingsView; onsaved: (s: SettingsView) => void; fromPortal?: boolean } = $props();
 
   const machines = new Resource(() => api.machines.list());
   const devices = new Resource(() => api.devices.list());
@@ -63,15 +65,18 @@
   });
 
   let machineName = $derived(settings.config.machine.name);
+  let savingName = $state(false);
 
   async function saveName(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     const name = machineName.trim();
-    if (!name) return;
+    if (!name || savingName) return;
+    savingName = true;
     const s = await app.saveSettings(
       { config: { ...settings.config, machine: { ...settings.config.machine, name } }, base: settings.config },
       'Machine name saved',
     );
+    savingName = false;
     if (s) onsaved(s);
   }
 
@@ -89,20 +94,37 @@
     }
   }
 
-  function enableHub(): void {
-    if (!confirm('Make this machine the hub? Other machines pair with it and replicate memory through it.')) return;
-    void roleChange(() => api.sync.enableHub(), 'This machine is now the hub');
+  async function enableHub(): Promise<void> {
+    const ok = await dialogs.confirm({
+      title: 'Make this machine the hub?',
+      body: 'Other machines pair with it and replicate memory through it.',
+      confirm: 'Enable hub',
+    });
+    if (!ok) return;
+    await roleChange(() => api.sync.enableHub(), 'This machine is now the hub');
   }
 
-  function disableHub(): void {
-    if (!confirm('Stop being the hub? Paired machines stop syncing until a hub is set up again.')) return;
+  async function disableHub(): Promise<void> {
+    const ok = await dialogs.confirm({
+      title: 'Stop being the hub?',
+      body: 'Paired machines stop syncing until a hub is set up again.',
+      confirm: 'Disable hub',
+      danger: true,
+    });
+    if (!ok) return;
     invite = null;
-    void roleChange(() => api.sync.disableHub(), 'Hub disabled');
+    await roleChange(() => api.sync.disableHub(), 'Hub disabled');
   }
 
-  function leaveHub(): void {
-    if (!confirm('Leave the hub? This machine stops syncing and becomes standalone.')) return;
-    void roleChange(async () => {
+  async function leaveHub(): Promise<void> {
+    const ok = await dialogs.confirm({
+      title: 'Leave the hub?',
+      body: 'This machine stops syncing and becomes standalone.',
+      confirm: 'Leave hub',
+      danger: true,
+    });
+    if (!ok) return;
+    await roleChange(async () => {
       const left = await api.sync.leave();
       // The hub could not be told, or changes made here did not reach it.
       app.toast(left.warning ?? 'Left the hub', left.warning ? 'error' : 'info');
@@ -134,6 +156,31 @@
   let allowControl = $state(false);
 
   const fingerprint = (id: string): string => id.match(/.{1,4}/g)?.join(' ') ?? id;
+
+  // Smart paste: pasting a `blirp://join/...` URI or `blirp pair <invite> <code>`
+  // into the Invite box extracts both fields automatically.
+  function handleInviteInput(raw: string): void {
+    const trimmed = raw.trim();
+    const pairCmd = trimmed.match(/^blirp\s+pair\s+(blirp1-\S+)\s+([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})$/i);
+    if (pairCmd) {
+      joinInvite = pairCmd[1]!;
+      joinCode = pairCmd[2]!.toUpperCase();
+      return;
+    }
+    if (trimmed.toLowerCase().startsWith('blirp://join/')) {
+      try {
+        const u = new URL(trimmed);
+        const inv = u.pathname.replace(/^\/+/, '');
+        const c = u.searchParams.get('code');
+        if (inv) joinInvite = inv;
+        if (c && !joinCode.trim()) joinCode = c.toUpperCase();
+        return;
+      } catch {
+        // Fall through to plain value
+      }
+    }
+    joinInvite = raw;
+  }
 
   // Step 1: read the hub's id from the invite (nothing is contacted) and ask for confirmation.
   async function join(e: SubmitEvent): Promise<void> {
@@ -184,11 +231,17 @@
   // Node only: whether the hub (and machines paired with it) may control this machine.
   let savingControl = $state(false);
   async function setHubControl(on: boolean, input: HTMLInputElement): Promise<void> {
-    const warning =
-      'Allow the hub to control this machine? The hub and every machine paired with it could start agents and shells here and type into them, which means running any command as you.';
-    if (on && !confirm(warning)) {
-      input.checked = false;
-      return;
+    if (on) {
+      const ok = await dialogs.confirm({
+        title: 'Allow hub to control this machine?',
+        body: 'The hub and every machine paired with it could start agents and shells here and type into them, which means running any command as you.',
+        confirm: 'Allow control',
+        danger: true,
+      });
+      if (!ok) {
+        input.checked = false;
+        return;
+      }
     }
     savingControl = true;
     const s = await app.saveSettings(
@@ -228,8 +281,12 @@
     } else input.checked = settings.config.sync.project_files;
   }
 
+  let pausingFiles = $state(false);
   async function setFilesPaused(on: boolean, input: HTMLInputElement): Promise<void> {
+    if (pausingFiles) return;
+    pausingFiles = true;
     const o = await app.act(() => api.files.pause(on), on ? 'File sync paused' : 'File sync resumed');
+    pausingFiles = false;
     if (o) app.files = o;
     else input.checked = !on;
   }
@@ -243,13 +300,25 @@
     }
   }
 
+  let revokingMachineId: string | null = $state(null);
   async function revokeMachine(m: Machine): Promise<void> {
-    if (!confirm(`Revoke ${m.name}? It can no longer sync or be controlled.`)) return;
-    const ok = await app.act(() => api.machines.revoke(m.id).then(() => true), `${m.name} revoked`);
-    if (ok) void machines.reload();
+    if (revokingMachineId !== null) return;
+    const ok = await dialogs.confirm({
+      title: `Revoke ${m.name}?`,
+      body: `${m.name} will no longer be able to sync or be controlled.`,
+      confirm: 'Revoke',
+      danger: true,
+    });
+    if (!ok) return;
+    revokingMachineId = m.id;
+    const done = await app.act(() => api.machines.revoke(m.id).then(() => true), `${m.name} revoked`);
+    revokingMachineId = null;
+    if (done) void machines.reload();
   }
 
+  let forgettingMachineId: string | null = $state(null);
   async function forgetMachine(m: Machine): Promise<void> {
+    if (forgettingMachineId !== null) return;
     const ok = await dialogs.confirm({
       title: 'Forget machine?',
       body:
@@ -259,17 +328,29 @@
       danger: true,
     });
     if (!ok) return;
+    forgettingMachineId = m.id;
     const done = await app.act(() => api.machines.forget(m.id).then(() => true), `${m.name} forgotten`);
+    forgettingMachineId = null;
     if (done) {
       void machines.reload();
       void devices.reload();
     }
   }
 
+  let revokingDeviceId: string | null = $state(null);
   async function revokeDevice(d: Device): Promise<void> {
-    if (!confirm(`Revoke ${d.name}? It is disconnected immediately.`)) return;
-    const ok = await app.act(() => api.devices.revoke(d.id).then(() => true), `${d.name} revoked`);
-    if (ok) void devices.reload();
+    if (revokingDeviceId !== null) return;
+    const ok = await dialogs.confirm({
+      title: `Revoke ${d.name}?`,
+      body: `${d.name} will be disconnected immediately.`,
+      confirm: 'Revoke',
+      danger: true,
+    });
+    if (!ok) return;
+    revokingDeviceId = d.id;
+    const done = await app.act(() => api.devices.revoke(d.id).then(() => true), `${d.name} revoked`);
+    revokingDeviceId = null;
+    if (done) void devices.reload();
   }
 
   async function setFiles(d: Device, on: boolean): Promise<void> {
@@ -293,17 +374,34 @@
       <input class="input" bind:value={machineName} required readonly={!app.admin} />
     </label>
     {#if app.admin}
-      <button type="submit" class="btn" disabled={machineName.trim() === settings.config.machine.name}>Save</button>
+      <button
+        type="submit"
+        class="btn"
+        disabled={savingName || !machineName.trim() || machineName.trim() === settings.config.machine.name}
+        >{savingName ? 'Saving…' : 'Save'}</button
+      >
     {/if}
   </form>
   {#if !status}
-    <p class="muted small">Loading sync status…</p>
+    {#if app.syncError}
+      <div class="row wrap gap" role="alert">
+        <span class="err small">Could not load sync status: {app.syncError}</span>
+        <button type="button" class="btn sm" onclick={() => app.refreshSync()}>Retry</button>
+      </div>
+    {:else}
+      <p class="muted small">Loading sync status…</p>
+    {/if}
   {:else}
       <dl class="facts">
         <dt>Role</dt>
         <dd><span class="badge accent" data-testid="sync-role">{status.role}</span></dd>
         <dt>Machine id</dt>
-        <dd class="mono small ellipsis" title={status.machine_id}>{status.machine_id}</dd>
+        <dd class="id-dd">
+          <span class="mono small ellipsis" title={status.machine_id}>{status.machine_id}</span>
+          <button type="button" class="icon-btn sm" aria-label="Copy machine id" title="Copy machine id" onclick={() => copy(status.machine_id, 'Machine id')}
+            ><Copy size={13} /></button
+          >
+        </dd>
         {#if status.role === 'node'}
           <dt>Hub</dt>
           <dd class="mono small ellipsis">{status.hub ?? 'unknown'}</dd>
@@ -399,7 +497,7 @@
           <input
             type="checkbox"
             checked={app.files?.paused ?? false}
-            disabled={!app.control}
+            disabled={!app.control || pausingFiles}
             onchange={(e) => setFilesPaused(e.currentTarget.checked, e.currentTarget)}
           />
           Pause file sync on this machine
@@ -440,16 +538,23 @@
       <form class="opt" onsubmit={join} aria-label="Join a hub">
         <h3>Join a hub</h3>
         <label class="field">
-          <span>Invite <span class="faint">(optional on the same network)</span></span>
-          <input class="input mono" bind:value={joinInvite} placeholder="blirp1-… or blirp://join/…" spellcheck="false" autocomplete="off" />
+          <span>Invite <span class="faint">(optional on LAN · paste link or CLI command)</span></span>
+          <input
+            class="input mono"
+            value={joinInvite}
+            oninput={(e) => handleInviteInput(e.currentTarget.value)}
+            placeholder="blirp1-…, blirp://join/…, or blirp pair …"
+            spellcheck="false"
+            autocomplete="off"
+          />
         </label>
         <label class="field">
           <span>Pairing code</span>
           <input class="input mono code-in" bind:value={joinCode} placeholder="XXXX-XXXX" required spellcheck="false" autocomplete="one-time-code" />
         </label>
-        <p class="small muted">Leave the invite empty to find the hub on this local network by its code alone.</p>
+        <p class="small muted">On the same Wi-Fi/LAN you only need the 8-character code. Across networks, paste the invite or join link from your hub PC.</p>
         {#if joinError}<p class="err" role="alert">{joinError}</p>{/if}
-        <button type="submit" class="btn" disabled={joining}>{joining ? 'Pairing…' : 'Pair with hub'}</button>
+        <button type="submit" class="btn primary" disabled={joining}>{joining ? 'Pairing…' : 'Pair with hub'}</button>
       </form>
     </div>
   </section>
@@ -490,7 +595,16 @@
               <button type="button" class="icon-btn" aria-label="Copy join link" onclick={() => copy(invite?.uri ?? '', 'Join link')}><Copy size={15} /></button>
             </div>
           </div>
-          <Expiry at={invite.expires_at} />
+          <div class="row wrap gap">
+            <button
+              type="button"
+              class="btn sm"
+              onclick={() => copy(`blirp pair ${invite?.invite ?? ''} ${invite?.code ?? ''}`, 'CLI command')}
+            >
+              <TerminalIcon size={12} aria-hidden="true" />Copy <code>blirp pair</code> command
+            </button>
+            <Expiry at={invite.expires_at} />
+          </div>
         </div>
       </div>
     {/if}
@@ -525,7 +639,9 @@
                   Files
                 </label>
               {/if}
-              <button type="button" class="btn sm danger" onclick={() => revokeDevice(d)}>Revoke</button>
+              <button type="button" class="btn sm danger" disabled={revokingDeviceId === d.id} onclick={() => revokeDevice(d)}
+                >{revokingDeviceId === d.id ? 'Revoking…' : 'Revoke'}</button
+              >
             {/if}
           </li>
         {/each}
@@ -543,6 +659,7 @@
           <li class="dev" class:revoked={m.revoked}>
             <div class="grow">
               <div class="row wrap">
+                <span class="dot" class:ok={m.id === status?.machine_id || m.online === true} aria-hidden="true"></span>
                 <strong>{m.name}</strong>
                 <span class="badge">{m.role}</span>
                 <span class="small muted">{m.os}</span>
@@ -550,15 +667,28 @@
                 {#if m.revoked}<span class="badge">revoked</span>{/if}
               </div>
               <span class="small muted"
-                >{#if m.online === true}Online{:else if m.online === false}Offline · last seen {m.last_seen
+                >{#if m.id === status?.machine_id}This PC · ready{:else if m.online === true}Online · ready for remote sessions{:else if m.online === false}Offline · last seen {m.last_seen
                     ? formatRelative(m.last_seen)
                     : 'never'}{:else}Last seen {m.last_seen ? formatRelative(m.last_seen) : 'never'}{/if}</span
               >
             </div>
+            {#if !m.revoked && app.control && (m.id === status?.machine_id || m.online !== false)}
+              <button
+                type="button"
+                class="btn sm"
+                onclick={() => app.openNewSession(null, m.id === status?.machine_id ? null : m.id)}
+              >
+                <Play size={11} aria-hidden="true" />Start session
+              </button>
+            {/if}
             {#if app.admin && role === 'hub' && !m.revoked && m.id !== status?.machine_id}
-              <button type="button" class="btn sm danger" onclick={() => revokeMachine(m)}>Revoke</button>
+              <button type="button" class="btn sm danger" disabled={revokingMachineId === m.id} onclick={() => revokeMachine(m)}
+                >{revokingMachineId === m.id ? 'Revoking…' : 'Revoke'}</button
+              >
             {:else if app.admin && role === 'hub' && m.revoked}
-              <button type="button" class="btn sm" onclick={() => forgetMachine(m)}>Forget…</button>
+              <button type="button" class="btn sm" disabled={forgettingMachineId === m.id} onclick={() => forgetMachine(m)}
+                >{forgettingMachineId === m.id ? 'Forgetting…' : 'Forget…'}</button
+              >
             {/if}
           </li>
         {/each}
@@ -611,6 +741,13 @@
 
 {#if role === 'hub' || settings.config.portal.lan}
   <Portal {settings} {onsaved} />
+{:else if fromPortal}
+  <section class="card panel-pad">
+    <h2 class="h">LAN portal</h2>
+    <p class="small muted">
+      The LAN portal runs while this machine is a hub. Enable the hub above to serve blirp on your local network and sign in phones or browsers.
+    </p>
+  </section>
 {/if}
 
 <style>
@@ -647,6 +784,10 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+  }
+  .id-dd {
+    min-width: 0;
   }
   .dot {
     width: 8px;

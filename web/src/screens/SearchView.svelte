@@ -31,10 +31,16 @@
     void results.load();
   });
 
-  function submit(e: SubmitEvent): void {
-    e.preventDefault();
+  function applyFilters(): void {
     navigate(href.search(text.trim(), projectSel || null, kindSel || null));
   }
+
+  function submit(e: SubmitEvent): void {
+    e.preventDefault();
+    applyFilters();
+  }
+
+  const chatProjects = $derived(app.projects.filter((p) => p.chats));
 
   const hits = $derived(results.data?.hits ?? []);
   const hitKey = (h: SearchHit): string => `${h.kind}:${h.session_id ?? ''}:${h.seq ?? ''}:${h.record_id ?? ''}`;
@@ -55,11 +61,14 @@
       <SearchIcon size={18} aria-hidden="true" />
       <!-- svelte-ignore a11y_autofocus -->
       <input class="q" type="search" bind:value={text} placeholder="Search sessions and memory" aria-label="Search query" autofocus />
-      <select class="select f" bind:value={projectSel} aria-label="Project">
+      <select class="select f" bind:value={projectSel} onchange={applyFilters} aria-label="Project">
         <option value="">All projects</option>
+        {#each chatProjects as c (c.id)}
+          <option value={c.id}>{chatProjects.length > 1 ? c.name : 'Chats'}</option>
+        {/each}
         {#each app.realProjects as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
       </select>
-      <select class="select f" bind:value={kindSel} aria-label="Result type">
+      <select class="select f" bind:value={kindSel} onchange={applyFilters} aria-label="Result type">
         <option value="">Everything</option>
         <option value="event">Transcripts</option>
         <option value="record">Memory records</option>
@@ -120,6 +129,10 @@
     gap: 8px;
     padding: 8px 8px 8px 14px;
     color: var(--text-2);
+    transition: border-color 0.12s ease;
+  }
+  .bar:focus-within {
+    border-color: var(--focus);
   }
   .q {
     flex: 1;

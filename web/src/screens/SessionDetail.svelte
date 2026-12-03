@@ -8,7 +8,9 @@
   import Info from '@lucide/svelte/icons/info';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Pencil from '@lucide/svelte/icons/pencil';
-  import { renameSession } from '../lib/manage';
+  import Copy from '@lucide/svelte/icons/copy';
+  import Folder from '@lucide/svelte/icons/folder';
+  import { copyText, renameSession } from '../lib/manage';
   import { api, errorMessage } from '../lib/api/client';
   import type { Event as SessionEvent, EventKind, Session } from '../lib/api/types.gen';
   import { parseSummary } from '../lib/memory';
@@ -87,6 +89,15 @@
     busy = false;
   }
 
+  type EventFilter = 'all' | 'conversation' | 'tools';
+  let eventFilter: EventFilter = $state('all');
+  const filteredEvents = $derived.by(() => {
+    if (eventFilter === 'all') return events;
+    if (eventFilter === 'conversation')
+      return events.filter((ev) => ev.kind === 'user' || ev.kind === 'assistant' || ev.kind === 'summary');
+    return events.filter((ev) => ev.kind === 'tool_call' || ev.kind === 'tool_result' || ev.kind === 'file_edit');
+  });
+
   const ICONS: Record<EventKind, typeof User> = {
     user: User,
     assistant: Bot,
@@ -158,10 +169,24 @@
         {#if session.cost_usd > 0}<span>· ${session.cost_usd.toFixed(2)}</span>{/if}
         {#if session.exit_code !== null && session.exit_code !== 0}<span>· exit code {session.exit_code}</span>{/if}
       </div>
+      <div class="row wrap small faint sub-meta">
+        <span class="cwd-wrap ellipsis">
+          <Folder size={12} aria-hidden="true" />
+          <span class="mono ellipsis" title={session.cwd}>{session.cwd}</span>
+        </span>
+        <button type="button" class="icon-btn sm" aria-label="Copy folder path" title="Copy folder path" onclick={() => copyText(session.cwd, 'Folder path')}
+          ><Copy size={12} /></button
+        >
+        <button type="button" class="btn sm ghost" title="Copy session id ({session.id})" onclick={() => copyText(session.id, 'Session id')}
+          ><Copy size={12} aria-hidden="true" />Copy ID</button
+        >
+      </div>
     </div>
     {#if app.control}
       <div class="row wrap actions">
-        <button type="button" class="btn sm" onclick={distill} disabled={busy}>Distill now</button>
+        <button type="button" class="btn sm" onclick={distill} disabled={busy}>
+          <Sparkles size={13} aria-hidden="true" />{busy ? 'Queuing…' : 'Distill now'}
+        </button>
       </div>
     {/if}
   </header>
@@ -207,16 +232,32 @@
       <p class="muted small">No summary yet. blirp distills sessions after they go idle or end.</p>
     {/if}
 
-    <h2 class="section-title transcript-title">Transcript</h2>
+    <div class="row wrap transcript-bar">
+      <h2 class="section-title transcript-title">Transcript</h2>
+      <span class="spacer"></span>
+      {#if events.length > 0}
+        <div class="pills" role="tablist" aria-label="Filter transcript events">
+          <button type="button" role="tab" class="pill" aria-selected={eventFilter === 'all'} onclick={() => (eventFilter = 'all')}>All</button>
+          <button
+            type="button"
+            role="tab"
+            class="pill"
+            aria-selected={eventFilter === 'conversation'}
+            onclick={() => (eventFilter = 'conversation')}>Conversation</button
+          >
+          <button type="button" role="tab" class="pill" aria-selected={eventFilter === 'tools'} onclick={() => (eventFilter = 'tools')}>Tools</button>
+        </div>
+      {/if}
+    </div>
     <Loadable
       loading={eventsLoading}
       error={events.length === 0 ? eventsError : null}
-      empty={events.length === 0}
-      emptyText="No transcript events were recorded for this session."
+      empty={filteredEvents.length === 0}
+      emptyText={events.length === 0 ? 'No transcript events were recorded for this session.' : 'No events match this filter.'}
       onretry={() => loadMore(session.id)}
     >
       <ol class="events">
-        {#each events as ev (ev.seq)}
+        {#each filteredEvents as ev (ev.seq)}
           {@const Icon = ICONS[ev.kind]}
           <li class="ev {ev.kind}">
             <div class="ev-head">
@@ -318,8 +359,26 @@
     list-style: none;
     padding-left: 0 !important;
   }
+  .sub-meta {
+    margin-top: 4px;
+    gap: 4px 6px;
+    min-width: 0;
+  }
+  .cwd-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .cwd-wrap :global(svg) {
+    flex: none;
+  }
+  .transcript-bar {
+    margin: 8px 0;
+  }
   .transcript-title {
-    margin-top: 8px;
+    margin: 0;
   }
   .events {
     list-style: none;

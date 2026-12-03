@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../../lib/api/client';
   import { app } from '../../lib/app.svelte';
+  import { dialogs } from '../../lib/dialogs.svelte';
   import { updates } from '../../lib/update.svelte';
   import { formatDateTime, formatRelative } from '../../lib/time';
 
@@ -14,7 +15,13 @@
   });
 
   async function shutdown(): Promise<void> {
-    if (!confirm('Stop the blirp daemon? Every running session on this machine ends, and this page disconnects.')) return;
+    const confirmed = await dialogs.confirm({
+      title: 'Stop the blirp daemon?',
+      body: 'Every running session on this machine ends, and this page disconnects.',
+      confirm: 'Stop daemon',
+      danger: true,
+    });
+    if (!confirmed) return;
     stopping = true;
     const ok = await app.act(() => api.shutdown().then(() => true));
     if (!ok) {

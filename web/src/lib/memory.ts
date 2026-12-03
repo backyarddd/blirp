@@ -81,11 +81,13 @@ export function proposalMarkdown(s: Pick<Suggestion, 'target' | 'proposal'>): st
 export function describeAutoSummarizer(p: SummarizerPick): string {
   const agent = agentLabel(p.default_agent);
   if (!p.backend) {
-    return 'Automatic finds no summarizer: install and sign in to Claude Code (or Codex as your default agent), or start Ollama.';
+    return 'Automatic finds no summarizer: sign in to Claude Code or Codex, add a provider key in Settings > Providers & Models, or start Ollama.';
   }
   // claude's model is an alias (`sonnet`): shown as a name. Ollama tags stay as typed.
   const model = p.backend === 'claude' && p.model ? p.model.charAt(0).toUpperCase() + p.model.slice(1) : p.model;
-  const name = `${p.backend === 'ollama' ? 'Ollama' : agentLabel(p.backend)} (${model ?? 'its default model'})`;
+  const label =
+    p.backend === 'ollama' ? 'Ollama' : p.backend === 'native' ? 'Native Harness' : agentLabel(p.backend);
+  const name = `${label} (${model ?? 'its default model'})`;
   switch (p.fallback) {
     case null:
       return `Automatic uses ${name}, your default agent.`;

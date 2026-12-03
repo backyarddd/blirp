@@ -33,14 +33,30 @@
 
   const MARGIN = 8;
 
-  /** Keep the open menu inside the viewport. */
+  /** Keep the open menu inside the viewport without overlapping its trigger. */
   function clamp(m: HTMLElement): void {
     const r = m.getBoundingClientRect();
     const left = Math.min(Math.max(MARGIN, r.left), window.innerWidth - r.width - MARGIN);
-    const top = r.bottom > window.innerHeight - MARGIN ? Math.max(MARGIN, r.top - r.height - (trigger ? trigger.offsetHeight + 8 : 0)) : r.top;
+    let top = r.top;
+    let maxHeight = window.innerHeight - MARGIN * 2;
+    if (trigger) {
+      const tr = trigger.getBoundingClientRect();
+      const below = window.innerHeight - tr.bottom - MARGIN - 4;
+      const above = tr.top - MARGIN - 4;
+      if (r.height > below && above > below) {
+        maxHeight = Math.max(80, above);
+        top = Math.max(MARGIN, tr.top - Math.min(r.height, maxHeight) - 4);
+      } else {
+        maxHeight = Math.max(80, below);
+        top = tr.bottom + 4;
+      }
+    } else if (r.bottom > window.innerHeight - MARGIN) {
+      top = Math.max(MARGIN, r.top - r.height);
+    }
     m.style.right = 'auto';
     m.style.left = `${Math.round(Math.max(MARGIN, left))}px`;
     m.style.top = `${Math.round(top)}px`;
+    m.style.maxHeight = `${Math.round(Math.min(maxHeight, window.innerHeight - MARGIN * 2))}px`;
   }
 
   function focusItem(which: 'first' | 'last'): void {
@@ -138,6 +154,7 @@
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     e.preventDefault();
     const buttons = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+    if (buttons.length === 0) return;
     const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
     const next = buttons[(i + (e.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length];
     next?.focus();
@@ -157,6 +174,7 @@
     aria-label={label}
     {title}
     aria-haspopup="menu"
+    aria-expanded={open}
     popovertarget={id}
     {disabled}>{@render children()}</button
   >
@@ -190,10 +208,10 @@
     min-width: 200px;
     max-width: min(320px, calc(100vw - 16px));
     max-height: calc(100vh - 16px);
-    overflow: auto;
+    overflow-y: auto;
     padding: 4px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
     background: var(--panel);
     color: var(--text);
     box-shadow: var(--shadow-lg);

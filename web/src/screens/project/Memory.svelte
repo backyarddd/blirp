@@ -13,6 +13,7 @@
   } from '../../lib/api/types.gen';
   import { proposalMarkdown } from '../../lib/memory';
   import { app } from '../../lib/app.svelte';
+  import { dialogs } from '../../lib/dialogs.svelte';
   import { Resource } from '../../lib/resource.svelte';
   import { href } from '../../lib/router';
   import { formatDateTime, formatRelative } from '../../lib/time';
@@ -50,15 +51,26 @@
   const KINDS: RecordKind[] = ['decision', 'plan', 'note', 'open_thread', 'gotcha'];
   let kind: RecordKind | 'all' = $state('all');
   let statusFilter: RecordStatus | 'all' = $state('active');
+  let recordQuery = $state('');
+  const recordNeedle = $derived(recordQuery.trim().toLowerCase());
   const visible = $derived(
     (records.data ?? [])
-      .filter((r) => (kind === 'all' || r.kind === kind) && (statusFilter === 'all' || r.status === statusFilter))
+      .filter(
+        (r) =>
+          (kind === 'all' || r.kind === kind) &&
+          (statusFilter === 'all' || r.status === statusFilter) &&
+          (recordNeedle === '' ||
+            r.title.toLowerCase().includes(recordNeedle) ||
+            r.body.toLowerCase().includes(recordNeedle)),
+      )
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at - a.updated_at),
   );
   const counts = $derived.by(() => {
     const c: Record<string, number> = { all: 0 };
     for (const r of records.data ?? []) {
       if (statusFilter !== 'all' && r.status !== statusFilter) continue;
+      if (recordNeedle !== '' && !r.title.toLowerCase().includes(recordNeedle) && !r.body.toLowerCase().includes(recordNeedle))
+        continue;
       c.all = (c.all ?? 0) + 1;
       c[r.kind] = (c[r.kind] ?? 0) + 1;
     }
@@ -69,6 +81,7 @@
   const order = $derived(visible.map((r) => r.id));
 
   let creating = $state(false);
+  let creatingBusy = $state(false);
   let newKind: RecordKind = $state('note');
   let newTitle = $state('');
   let newBody = $state('');
@@ -81,8 +94,10 @@
   async function create(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     const title = newTitle.trim();
-    if (!title) return;
+    if (!title || creatingBusy) return;
+    creatingBusy = true;
     const r = await app.act(() => api.projects.createRecord(pid, { kind: newKind, title, body: newBody.trim() }));
+    creatingBusy = false;
     if (r) {
       records.data = [r, ...(records.data ?? [])];
       newTitle = '';
@@ -95,18 +110,31 @@
   // older blirp versions have no id and fall back to the number.
   const isCurrent = (v: Brief): boolean => (v.id && brief?.id ? v.id === brief.id : v.version === brief?.version);
 
+  let reverting = $state(false);
   async function revert(v: Brief): Promise<void> {
-    if (!confirm(`Revert the brief to version ${v.version}? The current text stays in history.`)) return;
+    if (reverting) return;
+    const sure = await dialogs.confirm({
+      title: `Revert brief to v${v.version}?`,
+      body: `Revert the brief to version ${v.version}? The current text stays in history.`,
+      confirm: 'Revert',
+    });
+    if (!sure) return;
+    reverting = true;
     const target = v.id ? { id: v.id } : { version: v.version };
     const b = await app.act(() => api.projects.revertBrief(pid, target), `Brief reverted to v${v.version}`);
+    reverting = false;
     if (b) {
       brief = b;
       void history.reload();
     }
   }
 
+  let decidingId: string | null = $state(null);
   async function decide(s: Suggestion, decision: 'accept' | 'reject' | 'dismiss'): Promise<void> {
+    if (decidingId !== null) return;
+    decidingId = s.id;
     const out = await app.act(() => api.suggestions.decide(s.id, decision));
+    decidingId = null;
     if (!out) return;
     suggestions.data = (suggestions.data ?? []).filter((x) => x.id !== s.id);
     if (decision === 'accept') {
@@ -145,7 +173,7 @@
                   <div class="ver-body"><Markdown source={v.body_md || '_Empty_'} /></div>
                 </details>
                 {#if !isCurrent(v) && app.control}
-                  <button type="button" class="btn sm" onclick={() => revert(v)}>Revert</button>
+                  <button type="button" class="btn sm" disabled={reverting} onclick={() => revert(v)}>{reverting ? 'Reverting…' : 'Revert'}</button>
                 {:else if isCurrent(v)}
                   <span class="badge accent">current</span>
                 {/if}
@@ -183,9 +211,9 @@
             {#if app.control}
               <div class="row">
                 <span class="spacer"></span>
-                <button type="button" class="btn sm ghost" onclick={() => decide(s, 'dismiss')}>Dismiss</button>
-                <button type="button" class="btn sm" onclick={() => decide(s, 'reject')}>Reject</button>
-                <button type="button" class="btn sm primary" onclick={() => decide(s, 'accept')}>Accept</button>
+                <button type="button" class="btn sm ghost" disabled={decidingId === s.id} onclick={() => decide(s, 'dismiss')}>Dismiss</button>
+                <button type="button" class="btn sm" disabled={decidingId === s.id} onclick={() => decide(s, 'reject')}>Reject</button>
+                <button type="button" class="btn sm primary" disabled={decidingId === s.id} onclick={() => decide(s, 'accept')}>Accept</button>
               </div>
             {/if}
           </li>
@@ -198,14 +226,23 @@
     <div class="row wrap">
       <h2 class="h">Records</h2>
       <span class="spacer"></span>
-      <select class="select st" bind:value={statusFilter} aria-label="Record status">
+      <input
+        class="input sm search-rec"
+        type="search"
+        bind:value={recordQuery}
+        placeholder="Filter records…"
+        aria-label="Filter records"
+      />
+      <select class="select sm st" bind:value={statusFilter} aria-label="Record status">
         <option value="active">Active</option>
         <option value="resolved">Resolved</option>
         <option value="archived">Archived</option>
         <option value="all">All</option>
       </select>
       {#if app.control && !selection.active}
-        <button type="button" class="btn ghost sm" onclick={() => selection.start()}><ListChecks size={14} aria-hidden="true" />Select</button>
+        <button type="button" class="btn ghost sm" disabled={visible.length === 0} onclick={() => selection.start()}
+          ><ListChecks size={14} aria-hidden="true" />Select</button
+        >
       {/if}
       {#if app.control}
         <button type="button" class="btn sm primary" onclick={() => (creating = !creating)} aria-expanded={creating}>
@@ -233,8 +270,8 @@
         <textarea class="textarea" rows="3" placeholder="Details (markdown)" aria-label="Details" bind:value={newBody}></textarea>
         <div class="row">
           <span class="spacer"></span>
-          <button type="button" class="btn sm" onclick={() => (creating = false)}>Cancel</button>
-          <button type="submit" class="btn sm primary" disabled={!newTitle.trim()}>Create</button>
+          <button type="button" class="btn sm" disabled={creatingBusy} onclick={() => (creating = false)}>Cancel</button>
+          <button type="submit" class="btn sm primary" disabled={creatingBusy || !newTitle.trim()}>{creatingBusy ? 'Creating…' : 'Create'}</button>
         </div>
       </form>
     {/if}
@@ -333,6 +370,9 @@
   .st,
   .kind-sel {
     width: auto;
+  }
+  .search-rec {
+    width: 190px;
   }
   .grow {
     flex: 1;

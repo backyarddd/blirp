@@ -39,14 +39,35 @@
   let body = $state('');
   let preview = $state(false);
   let saving = $state(false);
+  let restoringSlug: string | null = $state(null);
   let formError: string | null = $state(null);
+
+  const dirty = $derived.by(() => {
+    if (mode === 'new') return title.trim() !== '' || body.trim() !== '' || (slugTouched && pageSlug.trim() !== '');
+    if (mode === 'edit' && current) {
+      const effectiveSlug = slugTouched ? pageSlug : slugify(title);
+      return title !== current.title || body !== current.body_md || effectiveSlug !== current.slug;
+    }
+    return false;
+  });
+
+  async function confirmDiscard(): Promise<boolean> {
+    if (mode === 'view' || !dirty) return true;
+    return dialogs.confirm({
+      title: 'Discard unsaved changes?',
+      body: 'You have unsaved edits to this wiki page. Leave without saving?',
+      confirm: 'Discard',
+      danger: true,
+    });
+  }
 
   $effect(() => {
     void slug;
     mode = 'view';
   });
 
-  function startNew(): void {
+  async function startNew(): Promise<void> {
+    if (!(await confirmDiscard())) return;
     title = '';
     pageSlug = '';
     slugTouched = false;
@@ -54,6 +75,16 @@
     preview = false;
     formError = null;
     mode = 'new';
+  }
+
+  async function openPage(e: MouseEvent, targetSlug: string): Promise<void> {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    if (mode === 'view' || !dirty) return;
+    e.preventDefault();
+    if (await confirmDiscard()) {
+      mode = 'view';
+      navigate(href.project(pid, 'wiki', targetSlug));
+    }
   }
 
   function startEdit(p: WikiPage): void {
@@ -107,6 +138,7 @@
       mode = 'view';
       navigate(href.project(pid, 'wiki', saved.slug));
     } catch (err) {
+      app.noteForbidden(err);
       formError = errorMessage(err);
     } finally {
       saving = false;
@@ -133,7 +165,10 @@
   }
 
   async function restore(p: WikiPage, undoable = true): Promise<void> {
+    if (restoringSlug !== null) return;
+    restoringSlug = p.slug;
     const back = await app.act(() => api.projects.restoreWiki(pid, p.slug));
+    restoringSlug = null;
     if (!back) return;
     pages.data = [...(pages.data ?? []).filter((x) => x.id !== back.id), back];
     deleted.data = (deleted.data ?? []).filter((x) => x.id !== back.id);
@@ -175,7 +210,12 @@
       <ul class="pages">
         {#each sorted as p (p.id)}
           <li>
-            <a href={href.project(pid, 'wiki', p.slug)} aria-current={p.slug === slug ? 'page' : undefined} class="ellipsis">{p.title}</a>
+            <a
+              href={href.project(pid, 'wiki', p.slug)}
+              aria-current={p.slug === slug ? 'page' : undefined}
+              class="ellipsis"
+              onclick={(e) => openPage(e, p.slug)}>{p.title}</a
+            >
           </li>
         {/each}
       </ul>
@@ -195,8 +235,13 @@
               <span class="ellipsis grow-name" title={p.slug}>{p.title}</span>
               <span class="faint small">{formatRelative(p.updated_at)}</span>
               {#if app.control}
-                <button type="button" class="icon-btn sm" aria-label="Restore {p.title}" title="Restore" onclick={() => restore(p)}
-                  ><RotateCcw size={14} /></button
+                <button
+                  type="button"
+                  class="icon-btn sm"
+                  aria-label="Restore {p.title}"
+                  title="Restore"
+                  disabled={restoringSlug === p.slug}
+                  onclick={() => restore(p)}><RotateCcw size={14} /></button
                 >
               {/if}
             </li>

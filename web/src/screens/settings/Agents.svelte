@@ -3,6 +3,7 @@
   import { api } from '../../lib/api/client';
   import type { AgentInfo, AgentToken, Config, InjectMode, IntegrationState, SettingsView } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
+  import { dialogs } from '../../lib/dialogs.svelte';
   import { href } from '../../lib/router';
   import { agentLabel } from '../../lib/status';
   import Modal from '../../lib/components/Modal.svelte';
@@ -92,23 +93,40 @@
   }
 
   async function clearToken(): Promise<void> {
-    if (!confirm('Remove the stored Claude login token? New claude sessions on this machine then use its normal login again.')) return;
+    const ok = await dialogs.confirm({
+      title: 'Remove Claude login token?',
+      body: 'New claude sessions on this machine will use its normal login again.',
+      confirm: 'Remove token',
+      danger: true,
+    });
+    if (!ok) return;
     savingToken = true;
     const updated = await app.act(() => api.agents.clearToken('claude'), 'Claude login token removed');
     savingToken = false;
     if (updated) replaceAgent(updated);
   }
 
-  function uninstall(a: AgentInfo): void {
-    if (confirm(`Remove blirp's hooks and MCP server from ${nameOf(a)}'s user config? Other entries are left alone.`)) {
-      void run(a, false);
-    }
+  async function uninstall(a: AgentInfo): Promise<void> {
+    const ok = await dialogs.confirm({
+      title: `Uninstall ${nameOf(a)} integration?`,
+      body: `Remove blirp's hooks and MCP server from ${nameOf(a)}'s user config? Other entries are left alone.`,
+      confirm: 'Uninstall',
+      danger: true,
+    });
+    if (ok) void run(a, false);
   }
 
+  let savingDefaults = $state(false);
   // Sent with its base, so only this change is applied (§11).
-  async function saveConfig(change: (c: Config) => Config): Promise<void> {
+  async function saveConfig(change: (c: Config) => Config): Promise<boolean> {
+    savingDefaults = true;
     const s = await app.saveSettings({ config: change(settings.config), base: settings.config }, 'Saved');
-    if (s) onsaved(s);
+    savingDefaults = false;
+    if (s) {
+      onsaved(s);
+      return true;
+    }
+    return false;
   }
 </script>
 
@@ -231,11 +249,14 @@
     <span>Default agent for new sessions</span>
     <select
       class="select narrow"
-      disabled={!app.admin}
+      disabled={!app.admin || savingDefaults}
       value={settings.config.agents.default}
-      onchange={(e) => {
-        const value = e.currentTarget.value;
-        void saveConfig((c) => ({ ...c, agents: { ...c.agents, default: value } }));
+      onchange={async (e) => {
+        const el = e.currentTarget;
+        const value = el.value;
+        if (!(await saveConfig((c) => ({ ...c, agents: { ...c.agents, default: value } })))) {
+          el.value = settings.config.agents.default;
+        }
       }}
     >
       {#each app.agents.filter((a) => a.installed || a.id === settings.config.agents.default) as a (a.id)}
@@ -246,11 +267,14 @@
   <label class="check">
     <input
       type="checkbox"
-      disabled={!app.admin}
+      disabled={!app.admin || savingDefaults}
       checked={settings.config.sessions.worktree_default}
-      onchange={(e) => {
-        const on = e.currentTarget.checked;
-        void saveConfig((c) => ({ ...c, sessions: { ...c.sessions, worktree_default: on } }));
+      onchange={async (e) => {
+        const el = e.currentTarget;
+        const on = el.checked;
+        if (!(await saveConfig((c) => ({ ...c, sessions: { ...c.sessions, worktree_default: on } })))) {
+          el.checked = settings.config.sessions.worktree_default;
+        }
       }}
     />
     <span>Start sessions in git projects in a new worktree by default</span>

@@ -209,7 +209,9 @@
         <option value="archived">All + archived</option>
       </select>
       {#if !selection.active}
-        <button type="button" class="btn ghost sm" onclick={() => selection.start()}><ListChecks size={14} aria-hidden="true" />Select</button>
+        <button type="button" class="btn ghost sm" disabled={shown.length === 0} onclick={() => selection.start()}
+          ><ListChecks size={14} aria-hidden="true" />Select</button
+        >
       {/if}
     </div>
     {#if selection.active}<BulkBar {selection} {shown} />{/if}
@@ -236,7 +238,13 @@
       {#each groups as g (g.key)}
         {@const gp = g.menuProject}
         <section class="group" aria-label={g.name}>
-          <header use:contextmenu={{ items: () => (gp ? projectActions(gp, actionEnv(), projectOps) : []), label: g.name }}>
+          <header
+            use:contextmenu={{
+              items: () => (gp ? projectActions(gp, actionEnv(), projectOps) : []),
+              label: g.name,
+              rename: gp && app.control && !gp.chats ? () => projectOps.rename(gp) : undefined,
+            }}
+          >
             <button
               type="button"
               class="icon-btn sm chev"
@@ -297,7 +305,18 @@
                   class:archived={isArchived}
                   href={href.sessions(s.id)}
                   aria-current={s.id === selectedId ? 'page' : undefined}
-                  onclick={() => (app.sidebarOpen = false)}
+                  onclick={(e) => {
+                    if (selection.active) {
+                      e.preventDefault();
+                      selection.toggle(
+                        s.id,
+                        e.shiftKey,
+                        shown.map((x) => x.id),
+                      );
+                    } else {
+                      app.sidebarOpen = false;
+                    }
+                  }}
                   use:contextmenu={{
                     items: () => sessionActions(s, actionEnv(), sessionOps),
                     label: sessionTitle(s),
@@ -476,17 +495,20 @@
     display: grid;
     gap: 3px;
     padding: 8px 10px;
-    border-radius: 10px;
+    border-radius: var(--radius);
     border: 1px solid var(--border);
     background: var(--panel);
     text-decoration: none;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
   }
   .scard:hover {
     border-color: var(--border-strong);
   }
   .scard.selected {
     background: var(--selected);
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    border-color: var(--border-strong);
   }
   .scard.archived {
     opacity: 0.7;

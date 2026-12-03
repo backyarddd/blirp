@@ -2,10 +2,14 @@
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
   import Ellipsis from '@lucide/svelte/icons/ellipsis';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import SquareTerminal from '@lucide/svelte/icons/square-terminal';
+  import Copy from '@lucide/svelte/icons/copy';
   import { app } from '../lib/app.svelte';
   import { href, type ProjectTab } from '../lib/router';
   import { folderActions, projectActions } from '../lib/actions';
   import { actionEnv, projectOps, renameProject } from '../lib/manage';
+  import { tidy, type MenuItem } from '../lib/menu';
   import { contextmenu } from '../lib/contextmenu';
   import Menu from '../lib/components/Menu.svelte';
   import ProjectBadge from '../lib/components/ProjectBadge.svelte';
@@ -50,11 +54,25 @@
 
   let renaming = $state(false);
   let newName = $state('');
+  let renameBusy = $state(false);
 
   async function rename(e: SubmitEvent): Promise<void> {
     e.preventDefault();
-    if (!project) return;
-    if (await renameProject(project, newName)) renaming = false;
+    if (!project || renameBusy) return;
+    renameBusy = true;
+    const ok = await renameProject(project, newName);
+    renameBusy = false;
+    if (ok) renaming = false;
+  }
+
+  function workspaceActions(ws: string): MenuItem[] {
+    if (!project) return [];
+    const p = project;
+    return tidy([
+      ...(app.admin ? [{ label: 'Open folder', icon: FolderOpen, onselect: () => projectOps.open(p, 'folder', ws) }] : []),
+      ...(app.control ? [{ label: 'Open terminal here', icon: SquareTerminal, onselect: () => projectOps.terminalHere(p, ws) }] : []),
+      { label: 'Copy path', icon: Copy, onselect: () => projectOps.copy(ws, 'Workspace path') },
+    ]);
   }
 
   const actions = $derived(project ? projectActions(project, actionEnv(), projectOps) : []);
@@ -81,18 +99,30 @@
           <h1 class="page-title">Chats</h1>
           <p class="muted">
             Sessions that belong to no project are chats. They are listed under Chats in Sessions, searchable and summarized, but get
-            no project memory. Move one into a project from its session toolbar.
+            no project memory. Move one into a project from its session menu.
           </p>
           <a class="btn" href={href.sessions()}>Sessions</a>
         </div>
       {:else}
-      <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.projects()}>Projects</a> / <span aria-current="page">{project.name}</span></nav>
+      <nav class="crumbs small" aria-label="Breadcrumb"><a href={href.projects()}>Projects</a> <span class="sep" aria-hidden="true">/</span> <span class="current" aria-current="page">{project.name}</span></nav>
       <div class="row wrap head">
         {#if renaming}
           <form class="row" onsubmit={rename}>
-            <input class="input" bind:value={newName} aria-label="Project name" required />
-            <button type="submit" class="btn sm primary">Save</button>
-            <button type="button" class="btn sm" onclick={() => (renaming = false)}>Cancel</button>
+            <input
+              class="input"
+              bind:value={newName}
+              aria-label="Project name"
+              required
+              disabled={renameBusy}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  renaming = false;
+                }
+              }}
+            />
+            <button type="submit" class="btn sm primary" disabled={renameBusy || !newName.trim()}>{renameBusy ? 'Saving…' : 'Save'}</button>
+            <button type="button" class="btn sm" disabled={renameBusy} onclick={() => (renaming = false)}>Cancel</button>
           </form>
         {:else}
           <h1 class="page-title ellipsis">{project.name}</h1>
@@ -133,9 +163,13 @@
           </li>
         {/each}
         {#if project.workspace !== null}
-          <li class="row" data-testid="workspace">
+          {@const ws = project.workspace}
+          <li class="row" data-testid="workspace" use:contextmenu={{ items: () => workspaceActions(ws), label: ws }}>
             <span class="badge">blirp workspace</span>
-            <span class="mono ellipsis" title={project.workspace}>{project.workspace}</span>
+            <span class="mono ellipsis" title={ws}>{ws}</span>
+            <Menu items={workspaceActions(ws)} label="Actions for workspace {ws}" title="Workspace actions" triggerClass="icon-btn sm"
+              ><Ellipsis size={13} /></Menu
+            >
           </li>
           <li class="faint">
             No folder: sessions start in this machine's blirp workspace (created with the first one). Put agent settings there, such
@@ -162,15 +196,23 @@
         {:else if tab === 'resources'}
           <Resources {project} />
         {:else if tab === 'files'}
-          {#if hasLocal}
+          {#if !app.canFiles}
+            <p class="muted">This device does not have permission to access project files.</p>
+          {:else if hasLocal}
             <Files {project} />
           {:else}
             <p class="muted">This project has no folder on this machine.</p>
           {/if}
         {:else if tab === 'hub-files'}
-          <HubFiles {project} />
+          {#if !app.canFiles}
+            <p class="muted">This device does not have permission to access project files.</p>
+          {:else}
+            <HubFiles {project} />
+          {/if}
         {:else if tab === 'git'}
-          {#if hasGit}
+          {#if !app.canFiles}
+            <p class="muted">This device does not have permission to access project files.</p>
+          {:else if hasGit}
             <Git {project} />
           {:else}
             <p class="muted">This project is a plain folder, so there is no git view.</p>
@@ -183,14 +225,6 @@
 </div>
 
 <style>
-  .crumbs a {
-    color: var(--text-2);
-    text-decoration: none;
-  }
-  .crumbs {
-    color: var(--text-3);
-    margin-bottom: 6px;
-  }
   .head {
     gap: 10px;
   }
