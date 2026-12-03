@@ -10,6 +10,21 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-03
+
+### Added
+
+- **Dedicated blirp harness configuration across all engines**: skills, custom slash commands, and global instructions now resolve exclusively from blirp's own directories (`.blirp/skills`, `~/.blirp/skills`, `.blirp/commands`, `~/.blirp/commands`, and `~/.blirp/AGENTS.md`) while scanning repository `AGENTS.md`, `CLAUDE.md`, and `.blirp/AGENTS.md` first. Trusted project MCP configs check `.blirp/mcp.json` before `.mcp.json`, and the unified blirp context + MCP set is projected into Native, Claude Code (`--setting-sources ""`, `--strict-mcp-config`, `--disable-slash-commands`, `--mcp-config`), Codex (`-c project_doc_max_bytes=0`, `-c mcp_servers=...`), and ACP (`mcpServers`) runtimes, ignoring `~/.claude`, `~/.codex`, and `~/.agents`.
+- **Inline `[Image #N]` tokens + desktop attachment previews**: pasting, dropping, or attaching images inserts inline `[Image #N]` references at the caret alongside `#N`-labeled desktop thumbnail cards, renumbers automatically on removal, renders clickable inline pills in sent user messages, and forwards image attachments safely (confined to `cwd` and the session uploads folder) to Native, ACP, Claude Code, and Codex runtimes.
+- **Runtime subagent visibility**: subagents spawned inside external runtimes (`invoke_subagent`, `Task`, `Agent`, etc.) now appear in the Agents bar, composer badge (with active indicator), and Board drawer, and clicking a tool-backed subagent scrolls to and expands its tool card in the stream.
+
+### Fixed
+
+- **Sent user messages disappearing in live streams**: suppressed historical ACP `session/load` replay updates so prior turns are no longer duplicated or flooding the ring buffer; coalesced streaming deltas in `LiveHarnessSession` snapshots (preserving exact raw replay frames and bumping broadcast capacity); and added optimistic pending user messages with sequence- and attachment-aware reconciliation.
+- **Thinking timers and collapse toggle**: ACP, Claude Code, and Codex runtimes now emit `ThinkingDone` when thinking finishes; the stream store auto-finalizes open thinking blocks on subsequent output/tools/turn completion/ended snapshots and preserves start timestamps across coalescing so only an active thinking block ticks; and clicking the thinking chevron now collapses and expands both live and completed thinking blocks.
+- **Slash-command & `@`-mention popup overlap**: constrained flex truncation on command names, source badges, and descriptions so long labels or file paths ellipsize cleanly without overlapping.
+- **Rewind attachment alignment**: `reconstruct_events_from_turns` now paginates session events and matches user attachments by `turn_seq` instead of positional indexing.
+
 ## [0.5.1] - 2026-12-03
 
 ### Added
@@ -562,7 +577,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/backyarddd/blirp/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/backyarddd/blirp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/backyarddd/blirp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/backyarddd/blirp/compare/v0.4.0...v0.4.1
