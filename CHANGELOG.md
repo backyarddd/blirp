@@ -10,6 +10,23 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- **Native Multi-Model Agent Harness** (`blirp-agent`): direct HTTP/SSE provider clients (Anthropic, OpenAI Responses, DeepSeek, OpenRouter with 1-click OAuth PKCE, Gemini, Ollama / custom OpenAI-compatible) alongside zero-PTY headless subscription and ACP runtimes (`codex`, `claude_code`, `antigravity` / `agy`, `opencode`, `copilot`, `gemini_cli`, and custom ACP binaries) with automatic local binary detection.
+- **Mid-session switching & steering**: live `/model` (`Ctrl+M` / `Cmd+M`) switching across providers and engines via canonical IR and handoff bridges, `/effort`, `/mode` (`Shift+Tab`: `ask`, `auto_edit`, `plan`, `bypass`), prompt queueing, `Ctrl+Enter` mid-turn steering, real-time context & prompt-cache meter, and auto/manual `/compact`.
+- **Interactive Review-to-Ship drawer & atomic `/rewind`**: Unified and Split diff views, inline line review comments routed back to the agent, per-file stage/unstage, commit, push, GitHub PR status/creation via `gh`, 1-click Cross-Model Review, and turn-level rewind (`Restore code + chat`, `Code only`, or `Fork from turn`).
+- **Parallel worktree-isolated subagents, skills, hooks & tools**: concurrent subagents on any provider/model with parent permission ceiling and approval forwarding, native progressive-disclosure `SKILL.md` / custom slash command / hierarchical `AGENTS.md` discovery, `@`-mentions autocomplete, deterministic lifecycle hooks (`PreToolUse`, `PostEdit`, `PostToolUse`, `PreCompact`, `Stop`), glob allow/deny rules, provider failover chains, per-session USD spend caps, DNS-pinned SSRF-safe `web_fetch`, structured `ask_user`, project-scoped trusted `.mcp.json`, media attachments + lightbox, and push-to-talk voice dictation.
+- **Global Attention Inbox & workspace upgrades**: cross-project/cross-machine Needs Attention popover in the top bar with inline approve/deny/`ask_user` replies and `Alt+N` next-waiting shortcut, session presets, 2-model Split View bakeoff, `.worktreeinclude` / `.blirp/worktree.toml` worktree bootstrap + `BLIRP_PORT`, dedicated `distill_provider`/`distill_model` overrides, spend/OpenRouter credit telemetry, and redacted SSRF-safe webhook notifications.
+- **CLI & desktop integrations**: headless `blirp run` command, `blirp acp` ACP v1 stdio server for Zed/JetBrains/Neovim, Antigravity CLI (`agy`) built-in auto-detection, and `blirp://session/<id>`, `blirp://project/<id>`, and `blirp://new` deep links.
+
+### Changed
+
+- Refreshed the entire web & desktop UI with a high-contrast dark workspace aesthetic, rebuilt New Session and Machines & Sync flows, and replaced native `window.confirm()` dialogs with styled modal confirmations.
+- Sync protocol upgraded to v4 and local SQLite schema upgraded to V21 (`harness_turns`, `harness_checkpoints`, `harness_board`, `harness_allowlist`); remote harness WebSockets, diffs, reverts, and media tunnel over `iroh`.
+- The Detached status is now called Interrupted.
+
 ### Fixed
 
 - Sidebar: sessions no longer jump around when their status changes or a new
@@ -20,10 +37,11 @@ so every tag needs one.
 - Sessions ended by a Windows shutdown, restart or logoff are no longer marked
   Failed; they are Interrupted and can be resumed. Existing ones are fixed on
   upgrade.
+- Upgraded `rusqlite` to `0.41.1` (`libsqlite3-sys 0.39.1`) and refreshed Rust dependencies to resolve upstream security advisories.
 
-### Changed
+### Notes
 
-- The Detached status is now called Interrupted.
+- Update every paired machine to 0.5.0 for sync protocol v4 remote harness tunneling.
 
 ## [0.4.1] - 2026-10-14
 
@@ -526,7 +544,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/backyarddd/blirp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/backyarddd/blirp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/backyarddd/blirp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/backyarddd/blirp/compare/v0.2.1...v0.3.0
