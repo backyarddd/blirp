@@ -56,6 +56,20 @@
   let activeDrawer: DrawerTab | null = $state(null);
   let modelPickerOpen = $state(false);
   let showAgentsBar = $state(false);
+  let lastAutoOpenedSubCount = 0;
+
+  $effect(() => {
+    const count = stream.subagents.length;
+    const hasActive = stream.subagents.some(
+      (s) => s.status === 'working' || s.status === 'starting',
+    );
+    if (count > lastAutoOpenedSubCount && hasActive) {
+      showAgentsBar = true;
+      lastAutoOpenedSubCount = count;
+    } else if (count < lastAutoOpenedSubCount) {
+      lastAutoOpenedSubCount = count;
+    }
+  });
   let diffTick = $state(0);
   let lightboxItem: LightboxItem | null = $state(null);
   let paneDragDepth = $state(0);

@@ -32,6 +32,8 @@ pub struct RuntimeTurnParams {
     pub system_prompt: Option<String>,
     pub external_session_id: Option<String>,
     pub extra_env: Vec<(String, String)>,
+    pub attachments: Vec<String>,
+    pub blirp_home: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +70,7 @@ impl RuntimeEngine {
         });
 
         let segment_id = blirp_core::new_id();
-        self.persist_canonical_turn(
+        let user_turn_seq = self.persist_canonical_turn(
             &params.session_id,
             &segment_id,
             &params.provider_id,
@@ -80,7 +82,11 @@ impl RuntimeEngine {
             &params.session_id,
             EventKind::User,
             &params.prompt,
-            Some(json!({ "turn_id": params.turn_id })),
+            Some(json!({
+                "turn_id": params.turn_id,
+                "turn_seq": user_turn_seq,
+                "attachments": params.attachments,
+            })),
         );
 
         let approve_store = self.store.clone();
@@ -137,6 +143,8 @@ impl RuntimeEngine {
             permission_mode: params.permission_mode,
             external_session_id: params.external_session_id.clone(),
             extra_env: params.extra_env,
+            attachments: params.attachments,
+            blirp_home: params.blirp_home,
         };
 
         let result = run_runtime_turn(
@@ -233,7 +241,7 @@ impl RuntimeEngine {
         model_id: &str,
         role: &str,
         msg: &CanonicalMessage,
-    ) {
+    ) -> i64 {
         let canonical_json = serde_json::to_string(msg).unwrap_or_else(|_| "{}".into());
         let turn = StoredTurn {
             session_id: session_id.to_string(),
@@ -246,7 +254,7 @@ impl RuntimeEngine {
             canonical_json,
             created_at: blirp_core::now_ms(),
         };
-        let _ = self.store.append_harness_turn(&turn);
+        self.store.append_harness_turn(&turn).unwrap_or(0)
     }
 
     fn persist_event(

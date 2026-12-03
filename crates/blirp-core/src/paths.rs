@@ -157,6 +157,18 @@ impl Paths {
     pub fn worktrees_dir(&self) -> PathBuf {
         self.home.join("worktrees")
     }
+    /// Global blirp `SKILL.md` skills (`BLIRP_HOME/skills/<name>/SKILL.md`).
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home.join("skills")
+    }
+    /// Global blirp custom slash commands (`BLIRP_HOME/commands/<name>.md`).
+    pub fn commands_dir(&self) -> PathBuf {
+        self.home.join("commands")
+    }
+    /// Global blirp agent instructions (`BLIRP_HOME/AGENTS.md`).
+    pub fn global_agents_md(&self) -> PathBuf {
+        self.home.join("AGENTS.md")
+    }
     /// Summarizer scratch dirs (§9). Inside the data dir and outside
     /// `worktrees/`, so ingest skips transcripts recorded there (§8).
     pub fn distill_dir(&self) -> PathBuf {
@@ -239,6 +251,8 @@ impl Paths {
             self.logs_dir(),
             self.worktrees_dir(),
             self.workspaces_dir(),
+            self.skills_dir(),
+            self.commands_dir(),
             self.home.join("launch"),
         ] {
             std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
@@ -365,6 +379,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path());
         paths.ensure_dirs().unwrap();
+        assert!(paths.skills_dir().is_dir());
+        assert!(paths.commands_dir().is_dir());
+        assert_eq!(paths.global_agents_md(), dir.path().join("AGENTS.md"));
         assert_eq!(RuntimeInfo::read(&paths).unwrap(), None);
         let info = RuntimeInfo {
             pid: 42,

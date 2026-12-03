@@ -1,0 +1,769 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  HarnessEvent,
+  HarnessServerMessage,
+  SequencedHarnessEvent,
+  Session,
+} from '../api/types.gen';
+
+const FakeWebSocket = vi.hoisted(() => {
+  class MockWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    static instances: MockWebSocket[] = [];
+
+    readonly url: string;
+    readyState = MockWebSocket.CONNECTING;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: unknown }) => void) | null = null;
+    onclose: (() => void) | null = null;
+
+    constructor(url: string) {
+      this.url = url;
+      MockWebSocket.instances.push(this);
+    }
+
+    open(): void {
+      this.readyState = MockWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    receive(msg: HarnessServerMessage): void {
+      this.onmessage?.({ data: JSON.stringify(msg) });
+    }
+
+    send(data: string): void {
+      this.sent.push(data);
+    }
+
+    close(): void {
+      this.readyState = MockWebSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+
+  const g = globalThis as Record<string, unknown>;
+  g.WebSocket = MockWebSocket;
+  return MockWebSocket;
+});
+
+type FakeWebSocketInstance = InstanceType<typeof FakeWebSocket>;
+
+vi.mock('../api/client', () => ({
+  harnessWsPath: (id: string) => `/api/sessions/${id}/ws`,
+  socketUrl: async (path: string) => `ws://127.0.0.1${path}`,
+}));
+
+const toastMock = vi.hoisted(() => vi.fn());
+vi.mock('../app.svelte', () => ({
+  app: {
+    control: true,
+    sessionById: new Map<string, Session>(),
+    toast: toastMock,
+  },
+}));
+
+const { HarnessStreamStore, extractSubagentRole, isSubagentTool } = await import(
+  './stream.svelte'
+);
+
+function makeSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'sess-1',
+    project_id: 'proj-1',
+    machine_id: 'mach-1',
+    agent: 'codex',
+    agent_session_id: null,
+    origin: 'blirp',
+    cwd: '/repo',
+    title: 'Test session',
+    status: 'idle',
+    branch: 'main',
+    worktree: null,
+    transcript_path: null,
+    started_at: 1000,
+    ended_at: null,
+    last_activity_at: 1000,
+    exit_code: null,
+    summary: null,
+    distilled_through_seq: 0,
+    tokens_in: 0,
+    tokens_out: 0,
+    cost_usd: 0,
+    parent_session_id: null,
+    stopped_by_user: false,
+    title_updated_at: 0,
+    project_updated_at: 0,
+    compacted_at: null,
+    context_near_full_at: null,
+    engine_kind: 'runtime',
+    provider_id: 'codex',
+    model_id: 'gpt-5',
+    effort: 'medium',
+    permission_mode: 'ask',
+    context_used: 0,
+    context_limit: 200_000,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    ...overrides,
+  };
+}
+
+function seqEvent(seq: number, ts: number, event: HarnessEvent): SequencedHarnessEvent {
+  return { seq, ts, event };
+}
+
+async function openStore(
+  session: Session = makeSession(),
+): Promise<{ store: InstanceType<typeof HarnessStreamStore>; ws: FakeWebSocketInstance }> {
+  const store = new HarnessStreamStore(session);
+  store.connect();
+  await Promise.resolve();
+  await Promise.resolve();
+  const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+  if (!ws) throw new Error('expected FakeWebSocket to be created');
+  ws.open();
+  return { store, ws };
+}
+
+describe('subagent tool detection & role extraction', () => {
+  it('detects subagent tools by category, name, or structured payload', () => {
+    expect(isSubagentTool('invoke_subagent', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('spawn_subagent', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('Task', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('Agent', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('custom_subagent_runner', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('custom_tool', 'agent', null)).toBe(true);
+    expect(
+      isSubagentTool('delegate', 'mcp', { Role: 'Reviewer', TypeName: 'explore' }),
+    ).toBe(true);
+    expect(isSubagentTool('delegate', 'mcp', { subagent_type: 'research' })).toBe(true);
+
+    expect(isSubagentTool('read_file', 'read', { path: 'src/main.ts' })).toBe(false);
+    expect(isSubagentTool('bash', 'shell', { command: 'ls' })).toBe(false);
+    expect(isSubagentTool('search', 'search', ['a', 'b'])).toBe(false);
+    expect(isSubagentTool('search', 'search', null)).toBe(false);
+  });
+
+  it('extracts readable subagent roles with truncation and fallback', () => {
+    expect(
+      extractSubagentRole('invoke_subagent', { Role: 'Code Reviewer', TypeName: 'reviewer' }),
+    ).toBe('Code Reviewer (reviewer)');
+    expect(extractSubagentRole('Task', { description: '  Audit API routes  ' })).toBe(
+      'Audit API routes',
+    );
+    expect(extractSubagentRole('Agent', { subagent_type: 'explore' })).toBe('explore');
+    expect(extractSubagentRole('Agent', { agent: 'planner' })).toBe('planner');
+    expect(extractSubagentRole('Task', {})).toBe('Task');
+    expect(extractSubagentRole('Task', null)).toBe('Task');
+
+    const longDesc = 'A'.repeat(80);
+    const extracted = extractSubagentRole('Task', { description: longDesc });
+    expect(extracted.length).toBeLessThanOrEqual(60);
+    expect(extracted.endsWith('…')).toBe(true);
+  });
+});
+
+describe('HarnessStreamStore', () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    toastMock.mockReset();
+  });
+
+  afterEach(() => {
+    for (const ws of FakeWebSocket.instances) {
+      if (ws.readyState === FakeWebSocket.OPEN) ws.close();
+    }
+  });
+
+  it('shows optimistic user messages immediately and reconciles with server user_message', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'idle' }));
+
+    const sent = store.sendPrompt('Check [Image #1]', ['/uploads/shot.png'], 'queue');
+    expect(sent).toBe(true);
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      text: 'Check [Image #1]',
+      attachments: ['/uploads/shot.png'],
+      pending: true,
+      turnSeq: -1,
+    });
+
+    // Authoritative event replaces the pending item in-place without duplicating.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 2000, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: 'Check [Image #1]',
+        attachments: ['/uploads/shot.png'],
+      }),
+    });
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      id: 'u-1',
+      turnId: 't1',
+      turnSeq: 1,
+      text: 'Check [Image #1]',
+    });
+    expect('pending' in store.items[0]!).toBe(false);
+
+    store.dispose();
+  });
+
+  it('preserves pending optimistic user messages across reconnect snapshots until echoed', async () => {
+    const session = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(session);
+
+    store.sendPrompt('Pending prompt', [], 'queue');
+    expect(store.items).toHaveLength(1);
+
+    // Snapshot arrives without the just-sent prompt yet -> preserved at the end.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't0',
+          turn_seq: 0,
+          text: 'Earlier prompt',
+          attachments: [],
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items.map((it) => (it.kind === 'user' ? it.text : ''))).toEqual([
+      'Earlier prompt',
+      'Pending prompt',
+    ]);
+    expect(store.items[1]).toMatchObject({ kind: 'user', pending: true });
+
+    // Later snapshot includes the authoritative message -> no duplicate.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't0',
+          turn_seq: 0,
+          text: 'Earlier prompt',
+          attachments: [],
+        }),
+        seqEvent(2, 2000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'Pending prompt',
+          attachments: [],
+        }),
+      ],
+      last_seq: 2,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[1]).toMatchObject({ kind: 'user', id: 'u-2', turnSeq: 1 });
+    expect('pending' in store.items[1]!).toBe(false);
+
+    store.dispose();
+  });
+
+  it('keeps queued and runtime-steered prompts visible while working', async () => {
+    const { store, ws } = await openStore(
+      makeSession({ status: 'working', engine_kind: 'runtime' }),
+    );
+
+    expect(store.isWorking).toBe(true);
+    expect(store.sendPrompt('Follow-up steer', [], 'steer')).toBe(true);
+    expect(store.sendPrompt('', ['/uploads/a.png'], 'queue')).toBe(true);
+    expect(store.queuedPrompts).toEqual(['Follow-up steer', '[1 attachment(s)]']);
+    // Working prompts do not add pending user bubbles directly into the active turn.
+    expect(store.items).toHaveLength(0);
+
+    // When the queued prompt starts executing, it pops from queuedPrompts.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 3000, {
+        type: 'user_message',
+        turn_id: 't2',
+        turn_seq: 2,
+        text: 'Follow-up steer',
+        attachments: [],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['[1 attachment(s)]']);
+
+    store.dispose();
+  });
+
+  it('auto-finalizes open thinking blocks on text, tool, diff, new turn, error, and exit', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    // Thinking #1 -> finalized by text_delta
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, { type: 'thinking_delta', turn_id: 't1', text: 'First thought' }),
+    });
+    expect(store.items[0]).toMatchObject({ kind: 'thinking', done: false, durationMs: null });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2500, { type: 'text_delta', turn_id: 't1', text: 'Answer' }),
+    });
+    expect(store.items[0]).toMatchObject({ kind: 'thinking', done: true, durationMs: 1500 });
+
+    // Thinking #2 in same turn -> finalized by tool_call_started
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 3000, { type: 'thinking_delta', turn_id: 't1', text: 'Second thought' }),
+    });
+    expect(store.items[2]).toMatchObject({ kind: 'thinking', done: false });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 3800, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'c1',
+        name: 'read_file',
+        category: 'read',
+        input_preview: { path: 'a.ts' },
+      }),
+    });
+    expect(store.items[2]).toMatchObject({ kind: 'thinking', done: true, durationMs: 800 });
+
+    // Thinking #3 -> finalized by file_diff
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 4000, { type: 'thinking_delta', turn_id: 't1', text: 'Third thought' }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 4400, {
+        type: 'file_diff',
+        turn_id: 't1',
+        call_id: 'c2',
+        path: 'a.ts',
+        hunks: [],
+        checkpoint_id: 'cp1',
+        lines_added: 1,
+        lines_removed: 0,
+      }),
+    });
+    expect(store.items[4]).toMatchObject({ kind: 'thinking', done: true, durationMs: 400 });
+
+    // Thinking #4 -> finalized by thinking_delta for a new turn
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 5000, { type: 'thinking_delta', turn_id: 't1', text: 'Fourth thought' }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(8, 5600, { type: 'thinking_delta', turn_id: 't2', text: 'Turn 2 thought' }),
+    });
+    expect(store.items[6]).toMatchObject({ kind: 'thinking', done: true, durationMs: 600 });
+    expect(store.items[7]).toMatchObject({ kind: 'thinking', done: false });
+
+    // Thinking #5 -> finalized by turn_finished
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(9, 6100, {
+        type: 'turn_finished',
+        turn_id: 't2',
+        stop_reason: 'end_turn',
+        duration_ms: 500,
+      }),
+    });
+    expect(store.items[7]).toMatchObject({ kind: 'thinking', done: true, durationMs: 500 });
+
+    // Thinking #6 -> finalized by error
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(10, 7000, { type: 'thinking_delta', turn_id: 't3', text: 'Will error' }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(11, 7250, {
+        type: 'error',
+        code: 'rate_limit',
+        message: 'slow down',
+        retryable: true,
+      }),
+    });
+    expect(store.items[8]).toMatchObject({ kind: 'thinking', done: true, durationMs: 250 });
+
+    // Thinking #7 -> finalized by server exit frame
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(12, Date.now() - 500, {
+        type: 'thinking_delta',
+        turn_id: 't4',
+        text: 'Exiting mid-thought',
+      }),
+    });
+    expect(store.items[10]).toMatchObject({ kind: 'thinking', done: false });
+    ws.receive({ type: 'exit', status: 'completed' });
+    expect(store.items[10]).toMatchObject({ kind: 'thinking', done: true });
+    expect(
+      store.items[10]?.kind === 'thinking' && (store.items[10].durationMs ?? -1) >= 0,
+    ).toBe(true);
+
+    store.dispose();
+  });
+
+  it('tracks runtime subagent tool calls in stream.subagents without duplicating spawn_subagent', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    // Runtime tool-backed subagent (invoke_subagent)
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-sub-1',
+        name: 'invoke_subagent',
+        category: 'agent',
+        input_preview: { Role: 'Explorer', TypeName: 'explore' },
+      }),
+    });
+    expect(store.subagents).toEqual([
+      {
+        id: 'tool:call-sub-1',
+        role: 'Explorer (explore)',
+        status: 'working',
+        ts: 1000,
+        kind: 'tool',
+        toolCallId: 'call-sub-1',
+      },
+    ]);
+
+    // Tool finishes successfully -> status transitions to completed
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2000, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-sub-1',
+        ok: true,
+        duration_ms: 1000,
+        summary: 'done',
+      }),
+    });
+    expect(store.subagents[0]?.status).toBe('completed');
+
+    // Failed Task subagent -> status transitions to failed
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 3000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-sub-2',
+        name: 'Task',
+        category: 'mcp',
+        input_preview: { description: 'Run security audit' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 3500, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-sub-2',
+        ok: false,
+        duration_ms: 500,
+        summary: 'timed out',
+      }),
+    });
+    expect(store.subagents[1]).toMatchObject({
+      id: 'tool:call-sub-2',
+      role: 'Run security audit',
+      status: 'failed',
+      kind: 'tool',
+      toolCallId: 'call-sub-2',
+    });
+
+    // Native spawn_subagent tool does not create a duplicate tool: entry; subagent_spawned creates session entry
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 4000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-native-spawn',
+        name: 'spawn_subagent',
+        category: 'agent',
+        input_preview: { role: 'Implementer' },
+      }),
+    });
+    expect(store.subagents).toHaveLength(2);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 4100, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-sess-9',
+        role: 'Implementer',
+        status: 'working',
+      }),
+    });
+    expect(store.subagents).toHaveLength(3);
+    expect(store.subagents[2]).toEqual({
+      id: 'child-sess-9',
+      role: 'Implementer',
+      status: 'working',
+      ts: 4100,
+      kind: 'session',
+    });
+
+    store.dispose();
+  });
+
+  it('reconciles repeat prompts using sentAfterSeq without dropping or duplicating pending messages', async () => {
+    const session = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(session);
+
+    // Initial snapshot already has an earlier "continue" user message at seq 1.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'continue',
+          attachments: [],
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+
+    // User sends another "continue" prompt after seq 1.
+    expect(store.sendPrompt('continue', [], 'queue')).toBe(true);
+    expect(store.items).toHaveLength(2);
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      text: 'continue',
+      pending: true,
+      sentAfterSeq: 1,
+    });
+
+    // Reconnect snapshot BEFORE the new prompt is echoed must preserve the pending item.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'continue',
+          attachments: [],
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', text: 'continue' });
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      text: 'continue',
+      pending: true,
+      sentAfterSeq: 1,
+    });
+
+    // Snapshot with the echoed prompt at seq 2 (> sentAfterSeq) reconciles cleanly without duplication.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'continue',
+          attachments: [],
+        }),
+        seqEvent(2, 2000, {
+          type: 'user_message',
+          turn_id: 't2',
+          turn_seq: 2,
+          text: 'continue',
+          attachments: [],
+        }),
+      ],
+      last_seq: 2,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', turnSeq: 1, text: 'continue' });
+    expect(store.items[1]).toMatchObject({ kind: 'user', id: 'u-2', turnSeq: 2, text: 'continue' });
+    expect('pending' in store.items[1]!).toBe(false);
+
+    store.dispose();
+  });
+
+  it('reconciles distinct empty-text image-only prompts strictly by exact attachment equality', async () => {
+    const session = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(session);
+
+    // Send two distinct image-only prompts with empty text.
+    expect(store.sendPrompt('', ['/uploads/a.png'], 'queue')).toBe(true);
+    expect(store.sendPrompt('', ['/uploads/b.png'], 'queue')).toBe(true);
+    expect(store.items).toHaveLength(2);
+
+    // Live echo for b.png must match b.png, NOT falsely match a.png.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1500, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: '',
+        attachments: ['/uploads/b.png'],
+      }),
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      text: '',
+      attachments: ['/uploads/a.png'],
+      pending: true,
+    });
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      id: 'u-1',
+      text: '',
+      attachments: ['/uploads/b.png'],
+    });
+    expect('pending' in store.items[1]!).toBe(false);
+
+    // Snapshot containing only b.png must preserve pending a.png.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1500, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: '',
+          attachments: ['/uploads/b.png'],
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      id: 'u-1',
+      attachments: ['/uploads/b.png'],
+    });
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      attachments: ['/uploads/a.png'],
+      pending: true,
+    });
+
+    // Snapshot containing both reconciles a.png as well.
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1500, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: '',
+          attachments: ['/uploads/b.png'],
+        }),
+        seqEvent(2, 2000, {
+          type: 'user_message',
+          turn_id: 't2',
+          turn_seq: 2,
+          text: '',
+          attachments: ['/uploads/a.png'],
+        }),
+      ],
+      last_seq: 2,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+    expect(store.items).toHaveLength(2);
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      id: 'u-2',
+      attachments: ['/uploads/a.png'],
+    });
+    expect('pending' in store.items[1]!).toBe(false);
+
+    store.dispose();
+  });
+
+  it('finalizes unclosed thinking blocks when rebuilding a non-live session snapshot', async () => {
+    const endedSession = makeSession({
+      status: 'completed',
+      started_at: 1000,
+      last_activity_at: 3000,
+      ended_at: 4500,
+    });
+    const { store, ws } = await openStore(endedSession);
+
+    ws.receive({
+      type: 'snapshot',
+      session: endedSession,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 2000, {
+          type: 'thinking_delta',
+          turn_id: 't1',
+          text: 'Still thinking when session ended',
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+    });
+
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Still thinking when session ended',
+      done: true,
+      durationMs: 2500,
+    });
+
+    store.dispose();
+  });
+});

@@ -5,10 +5,11 @@
 //! with zero PTY allocation.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use blirp_core::config::Config;
+use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, BoardItem, BoardStatus, HarnessEvent, OutputStream, PendingApproval,
     ToolCategory,
@@ -20,8 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, spawn_runtime_stdio, spawn_stderr_drain,
-    truncate_summary, write_json_line,
+    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Mutable per-turn parser state for ACP `session/update` notifications.
@@ -31,6 +33,7 @@ pub struct AcpStreamState {
     pub started_tools: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
     pub finished_tools: HashSet<String>,
+    pub thinking_started: Option<Instant>,
 }
 
 /// One selectable option advertised in an ACP `session/request_permission` request.
@@ -69,7 +72,45 @@ pub fn build_acp_session_request(
     id: u64,
     cwd: &str,
     external_session_id: Option<&str>,
+    mcp_servers: &[McpServerConfig],
 ) -> JsonValue {
+    let acp_mcp: Vec<JsonValue> = mcp_servers
+        .iter()
+        .filter_map(|srv| match srv.transport {
+            McpTransport::Stdio => {
+                let cmd = srv
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())?;
+                let env: Vec<JsonValue> = srv
+                    .env
+                    .iter()
+                    .map(|(k, v)| json!({ "name": k, "value": v }))
+                    .collect();
+                Some(json!({
+                    "name": srv.name,
+                    "command": cmd,
+                    "args": srv.args,
+                    "env": env,
+                }))
+            }
+            McpTransport::StreamableHttp => {
+                let url = srv
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())?;
+                Some(json!({
+                    "type": "http",
+                    "name": srv.name,
+                    "url": url,
+                    "headers": [],
+                }))
+            }
+        })
+        .collect();
+
     if let Some(sid) = external_session_id.filter(|s| !s.trim().is_empty()) {
         json!({
             "jsonrpc": "2.0",
@@ -78,7 +119,7 @@ pub fn build_acp_session_request(
             "params": {
                 "sessionId": sid,
                 "cwd": cwd,
-                "mcpServers": [],
+                "mcpServers": acp_mcp,
             }
         })
     } else {
@@ -88,37 +129,70 @@ pub fn build_acp_session_request(
             "method": "session/new",
             "params": {
                 "cwd": cwd,
-                "mcpServers": [],
+                "mcpServers": acp_mcp,
             }
         })
     }
 }
 
 /// Build an ACP `session/prompt` JSON-RPC request frame.
+#[allow(clippy::too_many_arguments)]
 pub fn build_acp_prompt_request(
     id: u64,
     session_id: &str,
     prompt: &str,
     system_prompt: Option<&str>,
+    cwd: &Path,
+    blirp_home: &Path,
+    blirp_session_id: &str,
+    attachments: &[String],
 ) -> JsonValue {
+    let user_text = format_prompt_with_attachments(prompt, attachments);
     let text = match system_prompt.filter(|s| !s.trim().is_empty()) {
-        Some(sys) => format!("{sys}\n\n{prompt}"),
-        None => prompt.to_string(),
+        Some(sys) => format!("{sys}\n\n{user_text}"),
+        None => user_text,
     };
+    let mut blocks = vec![json!({
+        "type": "text",
+        "text": text,
+    })];
+    for att in attachments {
+        if let Some((_path, mime, b64)) =
+            load_runtime_image_attachment(cwd, blirp_home, blirp_session_id, att)
+        {
+            blocks.push(json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": mime,
+            }));
+        }
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/prompt",
         "params": {
             "sessionId": session_id,
-            "prompt": [
-                {
-                    "type": "text",
-                    "text": text,
-                }
-            ]
+            "prompt": blocks,
         }
     })
+}
+
+fn flush_acp_thinking(turn_id: &str, state: &mut AcpStreamState, events: &mut Vec<HarnessEvent>) {
+    if let Some(started) = state.thinking_started.take() {
+        events.push(HarnessEvent::ThinkingDone {
+            turn_id: turn_id.to_string(),
+            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        });
+    }
+}
+
+fn is_acp_subagent_tool(name: &str, input_preview: &JsonValue) -> bool {
+    if classify_tool_category(name) == ToolCategory::Agent {
+        return true;
+    }
+    (input_preview.get("Role").is_some() && input_preview.get("TypeName").is_some())
+        || input_preview.get("subagent_type").is_some()
 }
 
 /// Parse an ACP `session/update` notification payload into normalized `HarnessEvent`s.
@@ -140,6 +214,7 @@ pub fn parse_acp_session_update(
             if let Some(text) = extract_acp_chunk_text(update)
                 && !text.is_empty()
             {
+                flush_acp_thinking(turn_id, state, &mut events);
                 state.final_text.push_str(&text);
                 events.push(HarnessEvent::TextDelta {
                     turn_id: turn_id.to_string(),
@@ -151,6 +226,7 @@ pub fn parse_acp_session_update(
             if let Some(text) = extract_acp_chunk_text(update)
                 && !text.is_empty()
             {
+                state.thinking_started.get_or_insert_with(Instant::now);
                 events.push(HarnessEvent::ThinkingDelta {
                     turn_id: turn_id.to_string(),
                     text,
@@ -158,6 +234,7 @@ pub fn parse_acp_session_update(
             }
         }
         "tool_call" => {
+            flush_acp_thinking(turn_id, state, &mut events);
             let call_id = update
                 .get("toolCallId")
                 .or_else(|| update.get("id"))
@@ -171,12 +248,16 @@ pub fn parse_acp_session_update(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let category = map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
             let input_preview = update
                 .get("rawInput")
                 .or_else(|| update.get("input"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let mut category =
+                map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
+            if is_acp_subagent_tool(&name, &input_preview) {
+                category = ToolCategory::Agent;
+            }
 
             if state.started_tools.insert(call_id.clone()) {
                 state.tool_starts.insert(call_id.clone(), Instant::now());
@@ -224,6 +305,7 @@ pub fn parse_acp_session_update(
             }
         }
         "tool_call_update" => {
+            flush_acp_thinking(turn_id, state, &mut events);
             let call_id = update
                 .get("toolCallId")
                 .or_else(|| update.get("id"))
@@ -240,9 +322,16 @@ pub fn parse_acp_session_update(
                     .and_then(JsonValue::as_str)
                     .unwrap_or("tool")
                     .to_string();
-                let category =
+                let input_preview = update
+                    .get("rawInput")
+                    .or_else(|| update.get("input"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut category =
                     map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
-                let input_preview = update.get("rawInput").cloned().unwrap_or_else(|| json!({}));
+                if is_acp_subagent_tool(&name, &input_preview) {
+                    category = ToolCategory::Agent;
+                }
                 state.tool_starts.insert(call_id.clone(), Instant::now());
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
@@ -295,6 +384,7 @@ pub fn parse_acp_session_update(
             }
         }
         "plan" => {
+            flush_acp_thinking(turn_id, state, &mut events);
             if let Some(entries) = update.get("entries").and_then(JsonValue::as_array) {
                 let items: Vec<BoardItem> = entries
                     .iter()
@@ -694,8 +784,8 @@ async fn handle_acp_server_request(
 }
 
 /// Wait for an ACP JSON-RPC response matching `expected_id`, streaming any
-/// interleaved `session/update` notifications and `session/request_permission`
-/// requests along the way.
+/// interleaved `session/update` notifications (unless `suppress_updates` is set)
+/// and `session/request_permission` requests along the way.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_acp_response(
     expected_id: u64,
@@ -709,6 +799,7 @@ async fn wait_for_acp_response(
     approve: &Arc<ApprovalResponder>,
     cancel: &CancellationToken,
     state: &mut AcpStreamState,
+    suppress_updates: bool,
 ) -> Result<Result<JsonValue, JsonValue>, RuntimeError> {
     loop {
         let next_line = tokio::select! {
@@ -759,7 +850,7 @@ async fn wait_for_acp_response(
         }
 
         if let Some(m) = method {
-            if m == "session/update" {
+            if m == "session/update" && !suppress_updates {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
                 for ev in parse_acp_session_update(turn_id, params, state) {
                     let _ = tx.send(ev);
@@ -840,6 +931,7 @@ pub async fn run_turn(
     let mut next_id: u64 = 1;
 
     // 1. initialize
+    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
     let init_id = next_id;
     next_id += 1;
     let init_req = build_acp_initialize_request(init_id);
@@ -856,6 +948,7 @@ pub async fn run_turn(
         &approve,
         &cancel,
         &mut state,
+        true,
     )
     .await?
     .map_err(|err| {
@@ -883,7 +976,7 @@ pub async fn run_turn(
     {
         let load_id = next_id;
         next_id += 1;
-        let load_req = build_acp_session_request(load_id, &cwd_str, Some(ext_id));
+        let load_req = build_acp_session_request(load_id, &cwd_str, Some(ext_id), &mcp_servers);
         write_json_line(&mut stdin, &load_req).await?;
         match wait_for_acp_response(
             load_id,
@@ -897,6 +990,7 @@ pub async fn run_turn(
             &approve,
             &cancel,
             &mut state,
+            true,
         )
         .await?
         {
@@ -917,12 +1011,13 @@ pub async fn run_turn(
         }
     }
 
+    let loaded_existing = session_id.is_some();
     let session_id = match session_id {
         Some(sid) => sid,
         None => {
             let new_id = next_id;
             next_id += 1;
-            let new_req = build_acp_session_request(new_id, &cwd_str, None);
+            let new_req = build_acp_session_request(new_id, &cwd_str, None, &mcp_servers);
             write_json_line(&mut stdin, &new_req).await?;
             let new_res = wait_for_acp_response(
                 new_id,
@@ -936,6 +1031,7 @@ pub async fn run_turn(
                 &approve,
                 &cancel,
                 &mut state,
+                true,
             )
             .await?
             .map_err(|err| {
@@ -987,6 +1083,7 @@ pub async fn run_turn(
             &approve,
             &cancel,
             &mut state,
+            true,
         )
         .await?
         {
@@ -1005,12 +1102,21 @@ pub async fn run_turn(
 
     // 4. session/prompt
     let prompt_id = next_id;
-    let sys_prompt = if req.external_session_id.is_none() {
+    let sys_prompt = if !loaded_existing {
         req.system_prompt.as_deref()
     } else {
         None
     };
-    let prompt_req = build_acp_prompt_request(prompt_id, &session_id, &req.prompt, sys_prompt);
+    let prompt_req = build_acp_prompt_request(
+        prompt_id,
+        &session_id,
+        &req.prompt,
+        sys_prompt,
+        &req.cwd,
+        &req.blirp_home,
+        &req.session_id,
+        &req.attachments,
+    );
     write_json_line(&mut stdin, &prompt_req).await?;
 
     let prompt_res = wait_for_acp_response(
@@ -1025,8 +1131,16 @@ pub async fn run_turn(
         &approve,
         &cancel,
         &mut state,
+        false,
     )
     .await?;
+
+    if let Some(started) = state.thinking_started.take() {
+        let _ = tx.send(HarnessEvent::ThinkingDone {
+            turn_id: req.turn_id.clone(),
+            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        });
+    }
 
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(500)).await;
@@ -1060,22 +1174,107 @@ mod tests {
         assert_eq!(init["params"]["protocolVersion"], 1);
         assert_eq!(init["params"]["clientCapabilities"]["terminal"], false);
 
-        let new_sess = build_acp_session_request(2, "/repo", None);
+        let new_sess = build_acp_session_request(2, "/repo", None, &[]);
         assert_eq!(new_sess["method"], "session/new");
         assert_eq!(new_sess["params"]["cwd"], "/repo");
         assert_eq!(new_sess["params"]["mcpServers"], json!([]));
 
-        let load_sess = build_acp_session_request(2, "/repo", Some("sess_9"));
+        let load_sess = build_acp_session_request(2, "/repo", Some("sess_9"), &[]);
         assert_eq!(load_sess["method"], "session/load");
         assert_eq!(load_sess["params"]["sessionId"], "sess_9");
 
-        let prompt = build_acp_prompt_request(3, "sess_9", "Fix tests", Some("Be brief."));
+        let prompt = build_acp_prompt_request(
+            3,
+            "sess_9",
+            "Fix tests",
+            Some("Be brief."),
+            Path::new("/repo"),
+            Path::new("/blirp"),
+            "blirp_sess_9",
+            &[],
+        );
         assert_eq!(prompt["method"], "session/prompt");
         assert_eq!(prompt["params"]["sessionId"], "sess_9");
         assert_eq!(
             prompt["params"]["prompt"][0]["text"],
             "Be brief.\n\nFix tests"
         );
+    }
+
+    #[test]
+    fn acp_session_request_serializes_stdio_and_http_mcp_servers() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("API_KEY".to_string(), "secret".to_string());
+        let servers = vec![
+            McpServerConfig {
+                name: "fs".into(),
+                enabled: true,
+                transport: McpTransport::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "mcp-fs".into()],
+                url: None,
+                env,
+            },
+            McpServerConfig {
+                name: "docs".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("https://mcp.example.com/sse".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+        ];
+
+        let req = build_acp_session_request(2, "/repo", None, &servers);
+        assert_eq!(
+            req["params"]["mcpServers"],
+            json!([
+                {
+                    "name": "fs",
+                    "command": "npx",
+                    "args": ["-y", "mcp-fs"],
+                    "env": [{ "name": "API_KEY", "value": "secret" }]
+                },
+                {
+                    "type": "http",
+                    "name": "docs",
+                    "url": "https://mcp.example.com/sse",
+                    "headers": []
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn acp_prompt_request_attaches_image_block_and_path_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("shot.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let req = build_acp_prompt_request(
+            4,
+            "sess_1",
+            "Check screenshot",
+            None,
+            dir.path(),
+            dir.path(),
+            "blirp_sess_1",
+            &["shot.png".to_string()],
+        );
+        let blocks = req["params"]["prompt"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("- [Image #1]: shot.png")
+        );
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert_eq!(blocks[1]["data"], data_encoding::BASE64.encode(png_bytes));
     }
 
     #[test]
@@ -1111,12 +1310,17 @@ mod tests {
             }),
             &mut state,
         );
+        assert_eq!(msg.len(), 2);
+        assert!(matches!(
+            &msg[0],
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t1"
+        ));
         assert_eq!(
-            msg,
-            vec![HarnessEvent::TextDelta {
+            msg[1],
+            HarnessEvent::TextDelta {
                 turn_id: "t1".into(),
                 text: "Running checks now.".into(),
-            }]
+            }
         );
         assert_eq!(state.final_text, "Running checks now.");
 
@@ -1315,5 +1519,50 @@ mod tests {
             ),
             vec!["acp", "--dangerously-skip-permissions", "--sandbox"]
         );
+    }
+
+    #[test]
+    fn acp_flushes_thinking_on_tool_call_and_classifies_subagents() {
+        let mut state = AcpStreamState::default();
+
+        let _ = parse_acp_session_update(
+            "t2",
+            &json!({
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Delegating to worker" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_some());
+
+        let tool_ev = parse_acp_session_update(
+            "t2",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_sub",
+                    "title": "Delegate work",
+                    "kind": "execute",
+                    "rawInput": { "Role": "implementer", "TypeName": "Subagent" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_none());
+        assert_eq!(tool_ev.len(), 2);
+        assert!(matches!(
+            &tool_ev[0],
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t2"
+        ));
+        assert!(matches!(
+            &tool_ev[1],
+            HarnessEvent::ToolCallStarted {
+                call_id,
+                category: ToolCategory::Agent,
+                ..
+            } if call_id == "tc_sub"
+        ));
     }
 }

@@ -14,7 +14,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -117,25 +117,12 @@ impl McpManager {
         guard.statuses = statuses;
     }
 
-    /// Discover and connect project-scoped MCP servers from `<cwd>/.mcp.json`
-    /// ONLY when `cwd` (or its git repo root) is explicitly listed in
-    /// `config.harness.trusted_mcp_projects`.
+    /// Discover and connect project-scoped MCP servers from `<cwd>/.blirp/mcp.json`
+    /// and `<cwd>/.mcp.json` ONLY when `cwd` (or its git repo root) is explicitly
+    /// listed in `config.harness.trusted_mcp_projects`.
     pub async fn sync_project_mcp_json(&self, cwd: &Path, config: &Config) {
-        if !is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects) {
-            return;
-        }
-        let mcp_path = cwd.join(".mcp.json");
-        let Ok(raw) = std::fs::read_to_string(&mcp_path) else {
-            return;
-        };
-        let parsed: ProjectMcpFile = match serde_json::from_str(&raw) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(path = %mcp_path.display(), error = %e, "failed to parse project .mcp.json");
-                return;
-            }
-        };
-        if parsed.mcp_servers.is_empty() {
+        let candidates = load_project_mcp_servers(cwd, config);
+        if candidates.is_empty() {
             return;
         }
 
@@ -143,22 +130,8 @@ impl McpManager {
         let mut to_connect = Vec::new();
         {
             let guard = self.inner.read().await;
-            for (name, entry) in parsed.mcp_servers {
-                if entry.disabled.unwrap_or(false) || entry.enabled == Some(false) {
-                    continue;
-                }
-                let transport = if entry.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
-                    McpTransport::StreamableHttp
-                } else if entry
-                    .command
-                    .as_deref()
-                    .is_some_and(|c| !c.trim().is_empty())
-                {
-                    McpTransport::Stdio
-                } else {
-                    continue;
-                };
-                let clean_name = sanitize_server_name(&name);
+            for srv in candidates {
+                let clean_name = sanitize_server_name(&srv.name);
                 if guard.servers.contains_key(&(None, clean_name.clone()))
                     || guard
                         .servers
@@ -166,18 +139,7 @@ impl McpManager {
                 {
                     continue;
                 }
-                to_connect.push((
-                    clean_name,
-                    McpServerConfig {
-                        name,
-                        enabled: true,
-                        transport,
-                        command: entry.command,
-                        args: entry.args,
-                        url: entry.url,
-                        env: entry.env,
-                    },
-                ));
+                to_connect.push((clean_name, srv));
             }
         }
 
@@ -375,6 +337,90 @@ impl McpManager {
             }
         }
     }
+}
+
+fn load_project_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig> {
+    if !is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects) {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for mcp_path in [cwd.join(".blirp").join("mcp.json"), cwd.join(".mcp.json")] {
+        let Ok(raw) = std::fs::read_to_string(&mcp_path) else {
+            continue;
+        };
+        let parsed: ProjectMcpFile = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    path = %mcp_path.display(),
+                    error = %e,
+                    "failed to parse project MCP config"
+                );
+                continue;
+            }
+        };
+        for (name, entry) in parsed.mcp_servers {
+            if entry.disabled.unwrap_or(false) || entry.enabled == Some(false) {
+                continue;
+            }
+            let transport = if entry.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                McpTransport::StreamableHttp
+            } else if entry
+                .command
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+            {
+                McpTransport::Stdio
+            } else {
+                continue;
+            };
+            let clean_name = sanitize_server_name(&name);
+            if !seen.insert(clean_name) {
+                continue;
+            }
+            out.push(McpServerConfig {
+                name,
+                enabled: true,
+                transport,
+                command: entry.command,
+                args: entry.args,
+                url: entry.url,
+                env: entry.env,
+            });
+        }
+    }
+
+    out
+}
+
+/// Return enabled global `[mcp]` servers plus trusted project MCP servers
+/// (`<cwd>/.blirp/mcp.json`, then `<cwd>/.mcp.json`), deduplicated by
+/// sanitized server name with global servers taking precedence.
+pub fn collect_effective_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for srv in &config.mcp.servers {
+        if !srv.enabled {
+            continue;
+        }
+        let clean_name = sanitize_server_name(&srv.name);
+        if seen.insert(clean_name) {
+            out.push(srv.clone());
+        }
+    }
+
+    for srv in load_project_mcp_servers(cwd, config) {
+        let clean_name = sanitize_server_name(&srv.name);
+        if seen.insert(clean_name) {
+            out.push(srv);
+        }
+    }
+
+    out
 }
 
 fn sanitize_server_name(raw: &str) -> String {
@@ -580,5 +626,81 @@ mod tests {
         assert!(is_server_visible_for_scope(Some(&scope_a), Some(&scope_a)));
         assert!(!is_server_visible_for_scope(Some(&scope_a), Some(&scope_b)));
         assert!(!is_server_visible_for_scope(Some(&scope_a), None));
+    }
+
+    #[test]
+    fn blirp_mcp_json_takes_precedence_and_collect_merges_global_and_trusted_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".blirp")).unwrap();
+
+        std::fs::write(
+            dir.path().join(".blirp/mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "shared": { "command": "blirp-cmd", "args": ["--from-blirp"] },
+                    "global-dup": { "command": "project-should-lose" },
+                    "disabled-srv": { "command": "nope", "disabled": true }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "shared": { "command": "legacy-cmd", "args": ["--from-legacy"] },
+                    "legacy-only": { "url": "https://example.invalid/mcp" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.mcp.servers.push(McpServerConfig {
+            name: "Global-Dup".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("global-cmd".into()),
+            args: vec![],
+            url: None,
+            env: BTreeMap::new(),
+        });
+        cfg.mcp.servers.push(McpServerConfig {
+            name: "disabled-global".into(),
+            enabled: false,
+            transport: McpTransport::Stdio,
+            command: Some("disabled-cmd".into()),
+            args: vec![],
+            url: None,
+            env: BTreeMap::new(),
+        });
+
+        // Untrusted project: only enabled global server is returned.
+        let untrusted = collect_effective_mcp_servers(dir.path(), &cfg);
+        assert_eq!(untrusted.len(), 1);
+        assert_eq!(untrusted[0].name, "Global-Dup");
+        assert_eq!(untrusted[0].command.as_deref(), Some("global-cmd"));
+
+        // Trusted project: global wins over project, .blirp/mcp.json wins over .mcp.json.
+        cfg.harness
+            .trusted_mcp_projects
+            .push(dir.path().to_string_lossy().into_owned());
+        let effective = collect_effective_mcp_servers(dir.path(), &cfg);
+        assert_eq!(effective.len(), 3);
+
+        assert_eq!(effective[0].name, "Global-Dup");
+        assert_eq!(effective[0].command.as_deref(), Some("global-cmd"));
+
+        assert_eq!(effective[1].name, "shared");
+        assert_eq!(effective[1].command.as_deref(), Some("blirp-cmd"));
+        assert_eq!(effective[1].args, vec!["--from-blirp".to_string()]);
+
+        assert_eq!(effective[2].name, "legacy-only");
+        assert_eq!(effective[2].transport, McpTransport::StreamableHttp);
+        assert_eq!(
+            effective[2].url.as_deref(),
+            Some("https://example.invalid/mcp")
+        );
     }
 }

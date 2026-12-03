@@ -524,6 +524,7 @@ mod tests {
             turn_id: "turn_1".into(),
             call_id: "call_1".into(),
             cwd: work,
+            blirp_home: paths.home().to_path_buf(),
             turn_seq: 1,
             store: store.clone(),
             tx,

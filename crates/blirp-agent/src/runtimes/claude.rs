@@ -7,10 +7,11 @@
 //! zero PTY allocation.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use blirp_core::config::Config;
+use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
 };
@@ -21,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, spawn_runtime_stdio, spawn_stderr_drain,
-    truncate_summary, write_json_line,
+    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Mutable per-turn parser state for Claude Code NDJSON streaming.
@@ -78,8 +80,97 @@ pub fn map_claude_effort(effort: EffortLevel) -> &'static str {
     }
 }
 
+/// Build a Claude Code `--mcp-config` JSON document from blirp's effective MCP servers.
+pub fn build_claude_mcp_config_json(servers: &[McpServerConfig]) -> JsonValue {
+    let mut map = serde_json::Map::new();
+    for srv in servers {
+        match srv.transport {
+            McpTransport::Stdio => {
+                let Some(cmd) = srv
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+                map.insert(
+                    srv.name.clone(),
+                    json!({
+                        "command": cmd,
+                        "args": srv.args,
+                        "env": srv.env,
+                    }),
+                );
+            }
+            McpTransport::StreamableHttp => {
+                let Some(url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                map.insert(
+                    srv.name.clone(),
+                    json!({
+                        "type": "http",
+                        "url": url,
+                    }),
+                );
+            }
+        }
+    }
+    json!({ "mcpServers": JsonValue::Object(map) })
+}
+
+/// Build the initial `stream-json` user message sent over Claude Code stdin,
+/// embedding valid image attachments as Anthropic base64 image blocks.
+pub fn build_claude_user_message(
+    prompt: &str,
+    cwd: &Path,
+    blirp_home: &Path,
+    session_id: &str,
+    attachments: &[String],
+) -> JsonValue {
+    let full_prompt = format_prompt_with_attachments(prompt, attachments);
+    let mut image_blocks = Vec::new();
+    for att in attachments {
+        if let Some((_path, mime, b64)) =
+            load_runtime_image_attachment(cwd, blirp_home, session_id, att)
+        {
+            image_blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": b64,
+                }
+            }));
+        }
+    }
+    let content = if image_blocks.is_empty() {
+        json!(full_prompt)
+    } else {
+        let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+        blocks.push(json!({
+            "type": "text",
+            "text": full_prompt,
+        }));
+        blocks.extend(image_blocks);
+        JsonValue::Array(blocks)
+    };
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content,
+        }
+    })
+}
+
 /// Build the CLI argument list for spawning Claude Code in bidirectional stream-json mode.
-pub fn build_claude_args(req: &RuntimeTurnRequest, extra_args: &[String]) -> Vec<String> {
+pub fn build_claude_args(
+    req: &RuntimeTurnRequest,
+    extra_args: &[String],
+    mcp_config_path: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--input-format".to_string(),
@@ -88,11 +179,19 @@ pub fn build_claude_args(req: &RuntimeTurnRequest, extra_args: &[String]) -> Vec
         "stream-json".to_string(),
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--disable-slash-commands".to_string(),
         "--permission-mode".to_string(),
         map_claude_permission_mode(req.permission_mode).to_string(),
         "--effort".to_string(),
         map_claude_effort(req.effort).to_string(),
     ];
+    if let Some(path) = mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(path.to_string_lossy().into_owned());
+    }
     if let Some(sid) = req
         .external_session_id
         .as_deref()
@@ -208,6 +307,13 @@ pub fn parse_claude_line(
             control_request = Some(parse_control_request(&val));
         }
         "result" => {
+            if let Some(started) = state.thinking_started.take() {
+                let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                events.push(HarnessEvent::ThinkingDone {
+                    turn_id: turn_id.to_string(),
+                    duration_ms,
+                });
+            }
             let is_error = val
                 .get("is_error")
                 .and_then(JsonValue::as_bool)
@@ -424,6 +530,10 @@ fn parse_assistant_message(
                         events.push(HarnessEvent::ThinkingDelta {
                             turn_id: turn_id.to_string(),
                             text: text.to_string(),
+                        });
+                        events.push(HarnessEvent::ThinkingDone {
+                            turn_id: turn_id.to_string(),
+                            duration_ms: 0,
                         });
                     }
                 }
@@ -705,7 +815,24 @@ pub async fn run_turn(
         .and_then(|p| p.command.as_deref())
         .unwrap_or("claude");
     let extra_args: &[String] = provider_cfg.map_or(&[], |p| p.args.as_slice());
-    let args = build_claude_args(&req, extra_args);
+    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
+    let mcp_config_path =
+        match blirp_core::paths::Paths::at(&req.blirp_home).launch_dir(&req.session_id) {
+            Ok(dir) => {
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let path = dir.join("claude-mcp.json");
+                    let payload = build_claude_mcp_config_json(&mcp_servers);
+                    serde_json::to_vec_pretty(&payload)
+                        .ok()
+                        .and_then(|bytes| std::fs::write(&path, bytes).ok())
+                        .map(|()| path)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+    let args = build_claude_args(&req, extra_args, mcp_config_path.as_deref());
 
     let mut child = spawn_runtime_stdio(binary, &args, &req.cwd, &req.extra_env)?;
     let mut stdin = child
@@ -733,13 +860,13 @@ pub async fn run_turn(
     };
 
     // Send the initial user prompt message over stream-json stdin.
-    let user_msg = json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": req.prompt,
-        }
-    });
+    let user_msg = build_claude_user_message(
+        &req.prompt,
+        &req.cwd,
+        &req.blirp_home,
+        &req.session_id,
+        &req.attachments,
+    );
     write_json_line(&mut stdin, &user_msg).await?;
 
     let mut turn_outcome: Option<Result<(), String>> = None;
@@ -860,10 +987,20 @@ mod tests {
             permission_mode: PermissionMode::AutoEdit,
             external_session_id: Some("sess-abc".into()),
             extra_env: Vec::new(),
+            attachments: Vec::new(),
+            blirp_home: std::path::PathBuf::from(".blirp"),
         };
-        let args = build_claude_args(&req, &[]);
+        let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
+        let args = build_claude_args(&req, &[], Some(&mcp_path));
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--include-partial-messages".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--mcp-config", "/tmp/claude-mcp.json"])
+        );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--permission-mode", "acceptEdits"])
@@ -875,6 +1012,136 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--append-system-prompt", "Be concise."])
         );
+    }
+
+    #[test]
+    fn build_claude_mcp_config_json_handles_empty_stdio_and_http() {
+        assert_eq!(
+            build_claude_mcp_config_json(&[]),
+            json!({ "mcpServers": {} })
+        );
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("TOKEN".to_string(), "abc".to_string());
+        let servers = vec![
+            McpServerConfig {
+                name: "local".into(),
+                enabled: true,
+                transport: McpTransport::Stdio,
+                command: Some("node".into()),
+                args: vec!["server.js".into()],
+                url: None,
+                env,
+            },
+            McpServerConfig {
+                name: "remote".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("https://mcp.example.com".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+        ];
+        assert_eq!(
+            build_claude_mcp_config_json(&servers),
+            json!({
+                "mcpServers": {
+                    "local": {
+                        "command": "node",
+                        "args": ["server.js"],
+                        "env": { "TOKEN": "abc" }
+                    },
+                    "remote": {
+                        "type": "http",
+                        "url": "https://mcp.example.com"
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn build_claude_user_message_supports_plain_and_multimodal_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = build_claude_user_message("Hello", dir.path(), dir.path(), "sess_1", &[]);
+        assert_eq!(plain["message"]["content"], "Hello");
+
+        let img_path = dir.path().join("diagram.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nclaude";
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let multi = build_claude_user_message(
+            "Inspect this",
+            dir.path(),
+            dir.path(),
+            "sess_1",
+            &["diagram.png".to_string()],
+        );
+        let blocks = multi["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("- [Image #1]: diagram.png")
+        );
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(
+            blocks[1]["source"]["data"],
+            data_encoding::BASE64.encode(png_bytes)
+        );
+    }
+
+    #[test]
+    fn claude_emits_thinking_done_on_fallback_assistant_and_result() {
+        let mut state = ClaudeStreamState::default();
+        let fallback = parse_claude_line(
+            "t_fb",
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Deep thought"},{"type":"text","text":"Answer"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback.events,
+            vec![
+                HarnessEvent::ThinkingDelta {
+                    turn_id: "t_fb".into(),
+                    text: "Deep thought".into(),
+                },
+                HarnessEvent::ThinkingDone {
+                    turn_id: "t_fb".into(),
+                    duration_ms: 0,
+                },
+                HarnessEvent::TextDelta {
+                    turn_id: "t_fb".into(),
+                    text: "Answer".into(),
+                },
+            ]
+        );
+
+        let mut state2 = ClaudeStreamState::default();
+        let _ = parse_claude_line(
+            "t_res",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Still thinking"}}}"#,
+            &mut state2,
+        )
+        .unwrap();
+        assert!(state2.thinking_started.is_some());
+        let res = parse_claude_line(
+            "t_res",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Done"}"#,
+            &mut state2,
+        )
+        .unwrap();
+        assert!(state2.thinking_started.is_none());
+        assert!(res.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t_res"
+        )));
     }
 
     #[test]

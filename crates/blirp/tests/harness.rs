@@ -863,10 +863,16 @@ async fn harness_new_endpoints_end_to_end() {
         "---\ndescription: Audit repo\n---\nAudit the repository for bugs.\n",
     )
     .unwrap();
-    std::fs::create_dir_all(repo.join(".agents/skills/my-skill")).unwrap();
+    std::fs::create_dir_all(repo.join(".blirp/skills/my-skill")).unwrap();
     std::fs::write(
-        repo.join(".agents/skills/my-skill/SKILL.md"),
+        repo.join(".blirp/skills/my-skill/SKILL.md"),
         "---\nname: my-skill\ndescription: Helper skill\n---\nRun helper checks.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join(".agents/skills/foreign-skill")).unwrap();
+    std::fs::write(
+        repo.join(".agents/skills/foreign-skill/SKILL.md"),
+        "---\nname: foreign-skill\ndescription: Ignored non-blirp skill\n---\nIgnored.\n",
     )
     .unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -989,6 +995,12 @@ async fn harness_new_endpoints_end_to_end() {
             .iter()
             .any(|m| m.kind == "skill" && m.label == "my-skill"),
         "expected skill mention: {mentions_all:?}"
+    );
+    assert!(
+        !mentions_all
+            .iter()
+            .any(|m| m.kind == "skill" && m.label == "foreign-skill"),
+        "non-blirp .agents/skills must be ignored: {mentions_all:?}"
     );
     assert!(
         mentions_all

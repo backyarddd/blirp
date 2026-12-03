@@ -4,10 +4,11 @@
 //! local ChatGPT Plus/Pro CLI login with zero PTY allocation.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use blirp_core::config::Config;
+use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, HarnessEvent, OutputStream, PendingApproval, PermissionMode, ToolCategory,
 };
@@ -18,8 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, spawn_runtime_stdio, spawn_stderr_drain,
-    truncate_summary, write_json_line,
+    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    resolve_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Mutable per-turn parser state for streaming Codex notifications.
@@ -46,6 +48,112 @@ pub fn map_codex_permission_mode(mode: PermissionMode) -> (&'static str, &'stati
         PermissionMode::AutoEdit => ("on-request", "workspace-write"),
         PermissionMode::Plan => ("never", "read-only"),
         PermissionMode::Bypass => ("never", "danger-full-access"),
+    }
+}
+
+fn toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a valid TOML inline table string for Codex `-c mcp_servers=...`.
+pub fn build_codex_mcp_override(servers: &[McpServerConfig]) -> String {
+    let mut entries = Vec::new();
+    for srv in servers {
+        let key = toml_basic_string(&srv.name);
+        match srv.transport {
+            McpTransport::Stdio => {
+                let Some(cmd) = srv
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+                let args: Vec<String> = srv.args.iter().map(|a| toml_basic_string(a)).collect();
+                let env_entries: Vec<String> = srv
+                    .env
+                    .iter()
+                    .map(|(k, v)| format!("{} = {}", toml_basic_string(k), toml_basic_string(v)))
+                    .collect();
+                let env_str = if env_entries.is_empty() {
+                    "{}".to_string()
+                } else {
+                    format!("{{ {} }}", env_entries.join(", "))
+                };
+                entries.push(format!(
+                    "{key} = {{ command = {}, args = [{}], env = {env_str} }}",
+                    toml_basic_string(cmd),
+                    args.join(", "),
+                ));
+            }
+            McpTransport::StreamableHttp => {
+                let Some(url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+                    continue;
+                };
+                entries.push(format!("{key} = {{ url = {} }}", toml_basic_string(url)));
+            }
+        }
+    }
+    if entries.is_empty() {
+        "{}".to_string()
+    } else {
+        format!("{{ {} }}", entries.join(", "))
+    }
+}
+
+/// Build the `input` array for Codex `turn/start`, appending `localImage` items
+/// for any valid local image attachments.
+pub fn build_codex_turn_input(
+    prompt: &str,
+    cwd: &Path,
+    blirp_home: &Path,
+    session_id: &str,
+    attachments: &[String],
+) -> JsonValue {
+    let full_prompt = format_prompt_with_attachments(prompt, attachments);
+    let mut items = vec![json!({ "type": "text", "text": full_prompt })];
+    for att in attachments {
+        if let Some((resolved_path, _mime)) =
+            resolve_runtime_image_attachment(cwd, blirp_home, session_id, att)
+        {
+            items.push(json!({
+                "type": "localImage",
+                "path": resolved_path.to_string_lossy(),
+            }));
+        }
+    }
+    JsonValue::Array(items)
+}
+
+fn flush_codex_thinking(
+    turn_id: &str,
+    state: &mut CodexStreamState,
+    events: &mut Vec<HarnessEvent>,
+) {
+    if let Some(started) = state.thinking_started.take() {
+        events.push(HarnessEvent::ThinkingDone {
+            turn_id: turn_id.to_string(),
+            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        });
     }
 }
 
@@ -157,6 +265,7 @@ pub fn parse_codex_notification(
             if let Some(delta) = extract_delta_text(params)
                 && !delta.is_empty()
             {
+                flush_codex_thinking(turn_id, state, &mut events);
                 state.streamed_text = true;
                 state.final_text.push_str(delta);
                 events.push(HarnessEvent::TextDelta {
@@ -187,6 +296,9 @@ pub fn parse_codex_notification(
                 .get("type")
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default();
+            if item_type != "reasoning" {
+                flush_codex_thinking(turn_id, state, &mut events);
+            }
             let call_id = item
                 .get("id")
                 .or_else(|| params.get("itemId"))
@@ -379,6 +491,7 @@ pub fn parse_codex_notification(
             }
         }
         "turn/completed" => {
+            flush_codex_thinking(turn_id, state, &mut events);
             let turn = params.get("turn").unwrap_or(params);
             let status = turn
                 .get("status")
@@ -397,6 +510,7 @@ pub fn parse_codex_notification(
             }
         }
         "turn/failed" => {
+            flush_codex_thinking(turn_id, state, &mut events);
             let msg = params
                 .get("error")
                 .and_then(|e| e.get("message").or(Some(e)))
@@ -743,7 +857,15 @@ pub async fn run_turn(
     let binary = provider_cfg
         .and_then(|p| p.command.as_deref())
         .unwrap_or("codex");
-    let mut args = vec!["app-server".to_string()];
+    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
+    let mcp_toml = build_codex_mcp_override(&mcp_servers);
+    let mut args = vec![
+        "app-server".to_string(),
+        "-c".to_string(),
+        "project_doc_max_bytes=0".to_string(),
+        "-c".to_string(),
+        format!("mcp_servers={mcp_toml}"),
+    ];
     if let Some(cfg) = provider_cfg {
         args.extend(cfg.args.iter().cloned());
     }
@@ -865,7 +987,13 @@ pub async fn run_turn(
     turn_params.insert("threadId".to_string(), json!(thread_id));
     turn_params.insert(
         "input".to_string(),
-        json!([{ "type": "text", "text": req.prompt }]),
+        build_codex_turn_input(
+            &req.prompt,
+            &req.cwd,
+            &req.blirp_home,
+            &req.session_id,
+            &req.attachments,
+        ),
     );
     turn_params.insert("effort".to_string(), json!(req.effort.as_str()));
     if let Some(model) = req.model_id.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -985,7 +1113,18 @@ mod tests {
             &json!({ "delta": "world!" }),
             &mut state,
         );
-        assert_eq!(r2.events.len(), 1);
+        assert_eq!(r2.events.len(), 2);
+        assert!(matches!(
+            &r2.events[0],
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t1"
+        ));
+        assert_eq!(
+            r2.events[1],
+            HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: "Hello ".into(),
+            }
+        );
         assert_eq!(r3.events.len(), 1);
         assert_eq!(state.final_text, "Hello world!");
 
@@ -1160,5 +1299,149 @@ mod tests {
             &mut state,
         );
         assert_eq!(failed.turn_completed, Some(Err("rate limited".into())));
+    }
+
+    #[test]
+    fn build_codex_mcp_override_produces_valid_toml_including_windows_paths() {
+        let empty = build_codex_mcp_override(&[]);
+        assert_eq!(empty, "{}");
+        let parsed_empty: toml::Value = toml::from_str(&format!("mcp_servers = {empty}")).unwrap();
+        assert!(parsed_empty["mcp_servers"].as_table().unwrap().is_empty());
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "DATA_DIR".to_string(),
+            r#"C:\Users\dev\my "data""#.to_string(),
+        );
+        env.insert("MULTI".to_string(), "line1\nline2".to_string());
+        let servers = vec![
+            McpServerConfig {
+                name: "win-fs".into(),
+                enabled: true,
+                transport: McpTransport::Stdio,
+                command: Some(r"C:\Program Files\nodejs\node.exe".into()),
+                args: vec![r"C:\Users\dev\mcp\server.js".into(), "--flag".into()],
+                url: None,
+                env,
+            },
+            McpServerConfig {
+                name: "docs".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("https://mcp.example.com/http".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+        ];
+
+        let encoded = build_codex_mcp_override(&servers);
+        let parsed: toml::Value = toml::from_str(&format!("mcp_servers = {encoded}")).unwrap();
+        let tbl = parsed["mcp_servers"].as_table().unwrap();
+
+        let win_fs = tbl["win-fs"].as_table().unwrap();
+        assert_eq!(
+            win_fs["command"].as_str().unwrap(),
+            r"C:\Program Files\nodejs\node.exe"
+        );
+        assert_eq!(
+            win_fs["args"].as_array().unwrap()[0].as_str().unwrap(),
+            r"C:\Users\dev\mcp\server.js"
+        );
+        assert_eq!(
+            win_fs["env"].as_table().unwrap()["DATA_DIR"]
+                .as_str()
+                .unwrap(),
+            r#"C:\Users\dev\my "data""#
+        );
+        assert_eq!(
+            win_fs["env"].as_table().unwrap()["MULTI"].as_str().unwrap(),
+            "line1\nline2"
+        );
+
+        let docs = tbl["docs"].as_table().unwrap();
+        assert_eq!(
+            docs["url"].as_str().unwrap(),
+            "https://mcp.example.com/http"
+        );
+    }
+
+    #[test]
+    fn build_codex_turn_input_adds_local_image_for_valid_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = build_codex_turn_input("Fix bug", dir.path(), dir.path(), "sess_1", &[]);
+        assert_eq!(plain, json!([{ "type": "text", "text": "Fix bug" }]));
+
+        let img = dir.path().join("ui.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\ncodex").unwrap();
+
+        let input = build_codex_turn_input(
+            "Inspect UI",
+            dir.path(),
+            dir.path(),
+            "sess_1",
+            &["ui.png".to_string()],
+        );
+        let arr = input.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["type"], "text");
+        assert!(
+            arr[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("- [Image #1]: ui.png")
+        );
+        assert_eq!(arr[1]["type"], "localImage");
+        let canonical = dunce::canonicalize(&img).unwrap();
+        assert_eq!(arr[1]["path"], canonical.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn codex_flushes_thinking_on_tool_start_and_turn_completion() {
+        let mut state = CodexStreamState::default();
+        let _ = parse_codex_notification(
+            "t4",
+            "item/reasoning/delta",
+            &json!({ "delta": "Planning shell check" }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_some());
+
+        let started = parse_codex_notification(
+            "t4",
+            "item/started",
+            &json!({ "item": { "id": "c1", "type": "commandExecution", "command": "ls" } }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_none());
+        assert_eq!(started.events.len(), 2);
+        assert!(matches!(
+            &started.events[0],
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t4"
+        ));
+        assert!(matches!(
+            &started.events[1],
+            HarnessEvent::ToolCallStarted { call_id, .. } if call_id == "c1"
+        ));
+
+        let _ = parse_codex_notification(
+            "t4",
+            "item/reasoning/delta",
+            &json!({ "delta": "Finalizing" }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_some());
+
+        let done = parse_codex_notification(
+            "t4",
+            "turn/completed",
+            &json!({ "turn": { "status": "completed" } }),
+            &mut state,
+        );
+        assert!(state.thinking_started.is_none());
+        assert!(done.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t4"
+        )));
     }
 }

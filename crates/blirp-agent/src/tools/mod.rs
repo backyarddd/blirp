@@ -50,6 +50,7 @@ pub struct ToolContext {
     pub turn_id: String,
     pub call_id: String,
     pub cwd: PathBuf,
+    pub blirp_home: PathBuf,
     pub turn_seq: i64,
     pub store: Arc<Store>,
     pub tx: mpsc::UnboundedSender<HarnessEvent>,
@@ -223,9 +224,10 @@ impl ToolRegistry {
                     return ToolOutput::err("missing required string argument `name`");
                 };
                 let cwd = ctx.cwd.clone();
+                let blirp_home = ctx.blirp_home.clone();
                 let name_for_summary = skill_name.clone();
                 match tokio::task::spawn_blocking(move || {
-                    crate::skills::read_skill_body(&cwd, &skill_name)
+                    crate::skills::read_skill_body_in(&cwd, Some(&blirp_home), &skill_name)
                 })
                 .await
                 {

@@ -1,9 +1,10 @@
 //! Progressive-disclosure `SKILL.md` discovery, custom slash commands
-//! (`.blirp/commands`, `.claude/commands`), and hierarchical `AGENTS.md` /
-//! `CLAUDE.md` instruction loading up to the git root.
+//! (`.blirp/commands`, `<BLIRP_HOME>/commands`), and hierarchical `AGENTS.md` /
+//! `CLAUDE.md` / `.blirp/AGENTS.md` instruction loading up to the git root,
+//! followed by `<BLIRP_HOME>/AGENTS.md`.
 
 use blirp_core::model::CustomCommandItem;
-use blirp_core::paths::{path_key, user_home};
+use blirp_core::paths::path_key;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -21,25 +22,26 @@ pub struct DiscoveredSkill {
     pub source: String,
 }
 
-/// Discover `SKILL.md` skills from project and user directories.
-///
-/// Scan order (first wins on duplicate skill names, so project overrides user):
-/// 1. `<cwd>/.agents/skills/*/SKILL.md`
-/// 2. `<cwd>/.claude/skills/*/SKILL.md`
-/// 3. `~/.agents/skills/*/SKILL.md`
-/// 4. `~/.claude/skills/*/SKILL.md`
-pub fn discover_skills(cwd: &Path) -> Vec<DiscoveredSkill> {
-    discover_skills_with_home(cwd, user_home().as_deref())
+fn default_blirp_home() -> Option<PathBuf> {
+    blirp_core::paths::Paths::resolve()
+        .ok()
+        .map(|p| p.home().to_path_buf())
 }
 
-fn discover_skills_with_home(cwd: &Path, home: Option<&Path>) -> Vec<DiscoveredSkill> {
-    let mut roots: Vec<(PathBuf, &str)> = vec![
-        (cwd.join(".agents").join("skills"), "project:.agents/skills"),
-        (cwd.join(".claude").join("skills"), "project:.claude/skills"),
-    ];
-    if let Some(h) = home {
-        roots.push((h.join(".agents").join("skills"), "user:.agents/skills"));
-        roots.push((h.join(".claude").join("skills"), "user:.claude/skills"));
+/// Discover `SKILL.md` skills from project and global blirp directories.
+///
+/// Scan order (first wins on duplicate skill names, so project overrides global):
+/// 1. `<cwd>/.blirp/skills/*/SKILL.md` (`source = "project"`)
+/// 2. `<blirp_home>/skills/*/SKILL.md` (`source = "global"`)
+pub fn discover_skills(cwd: &Path) -> Vec<DiscoveredSkill> {
+    discover_skills_in(cwd, default_blirp_home().as_deref())
+}
+
+/// Discover `SKILL.md` skills using an explicit `blirp_home` directory.
+pub fn discover_skills_in(cwd: &Path, blirp_home: Option<&Path>) -> Vec<DiscoveredSkill> {
+    let mut roots: Vec<(PathBuf, &str)> = vec![(cwd.join(".blirp").join("skills"), "project")];
+    if let Some(bh) = blirp_home {
+        roots.push((bh.join("skills"), "global"));
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -105,11 +107,21 @@ fn discover_skills_with_home(cwd: &Path, home: Option<&Path>) -> Vec<DiscoveredS
 
 /// Read the body of a discovered skill by exact name (capped at 32 KiB).
 pub fn read_skill_body(cwd: &Path, name: &str) -> Result<String, String> {
+    read_skill_body_in(cwd, default_blirp_home().as_deref(), name)
+}
+
+/// Read the body of a discovered skill by exact name using an explicit
+/// `blirp_home` directory (capped at 32 KiB).
+pub fn read_skill_body_in(
+    cwd: &Path,
+    blirp_home: Option<&Path>,
+    name: &str,
+) -> Result<String, String> {
     let target = name.trim();
     if target.is_empty() {
         return Err("skill `name` must not be empty".into());
     }
-    let skills = discover_skills(cwd);
+    let skills = discover_skills_in(cwd, blirp_home);
     let Some(skill) = skills.into_iter().find(|s| s.name == target) else {
         return Err(format!("skill `{target}` not found"));
     };
@@ -124,26 +136,20 @@ pub fn read_skill_body(cwd: &Path, name: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Discover custom slash commands from project/user command folders plus
+/// Discover custom slash commands from project/global blirp command folders plus
 /// discovered skills (exposed as `/<skill-name>`).
 pub fn discover_custom_commands(cwd: &Path) -> Vec<CustomCommandItem> {
-    discover_custom_commands_with_home(cwd, user_home().as_deref())
+    discover_custom_commands_in(cwd, default_blirp_home().as_deref())
 }
 
-fn discover_custom_commands_with_home(cwd: &Path, home: Option<&Path>) -> Vec<CustomCommandItem> {
-    let mut dirs: Vec<(PathBuf, &str)> = vec![
-        (
-            cwd.join(".blirp").join("commands"),
-            "project:.blirp/commands",
-        ),
-        (
-            cwd.join(".claude").join("commands"),
-            "project:.claude/commands",
-        ),
-    ];
-    if let Some(h) = home {
-        dirs.push((h.join(".blirp").join("commands"), "user:.blirp/commands"));
-        dirs.push((h.join(".claude").join("commands"), "user:.claude/commands"));
+/// Discover custom slash commands using an explicit `blirp_home` directory.
+pub fn discover_custom_commands_in(
+    cwd: &Path,
+    blirp_home: Option<&Path>,
+) -> Vec<CustomCommandItem> {
+    let mut dirs: Vec<(PathBuf, &str)> = vec![(cwd.join(".blirp").join("commands"), "project")];
+    if let Some(bh) = blirp_home {
+        dirs.push((bh.join("commands"), "global"));
     }
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -209,7 +215,7 @@ fn discover_custom_commands_with_home(cwd: &Path, home: Option<&Path>) -> Vec<Cu
         }
     }
 
-    for skill in discover_skills_with_home(cwd, home) {
+    for skill in discover_skills_in(cwd, blirp_home) {
         let clean = skill.name.trim().trim_start_matches('/');
         if clean.is_empty() {
             continue;
@@ -233,10 +239,19 @@ fn discover_custom_commands_with_home(cwd: &Path, home: Option<&Path>) -> Vec<Cu
 }
 
 /// Walk from the git root (or `cwd` alone if not inside a git repo) down to
-/// `cwd`, reading `AGENTS.md` and `CLAUDE.md` at each level (deduped, capped at
-/// 24,000 chars total). Returns `(display_label, content)` pairs ordered from
-/// outermost ancestor to `cwd`.
+/// `cwd`, reading `AGENTS.md`, `CLAUDE.md`, and `.blirp/AGENTS.md` at each
+/// level, then `<blirp_home>/AGENTS.md` (deduped, capped at 24,000 chars total).
+/// Returns `(display_label, content)` pairs ordered from outermost ancestor to
+/// `cwd`, followed by the global blirp instructions file if present.
 pub fn discover_instruction_files(cwd: &Path) -> Vec<(String, String)> {
+    discover_instruction_files_in(cwd, default_blirp_home().as_deref())
+}
+
+/// Discover instruction files using an explicit `blirp_home` directory.
+pub fn discover_instruction_files_in(
+    cwd: &Path,
+    blirp_home: Option<&Path>,
+) -> Vec<(String, String)> {
     let canon_cwd = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let git_root =
         blirp_core::git::find_git_root_fs(&canon_cwd).map(|r| dunce::canonicalize(&r).unwrap_or(r));
@@ -267,7 +282,7 @@ pub fn discover_instruction_files(cwd: &Path) -> Vec<(String, String)> {
     let mut used_chars = 0usize;
 
     for dir in dirs {
-        for filename in ["AGENTS.md", "CLAUDE.md"] {
+        for filename in ["AGENTS.md", "CLAUDE.md", ".blirp/AGENTS.md"] {
             if used_chars >= MAX_INSTRUCTIONS_CHARS {
                 return out;
             }
@@ -302,7 +317,71 @@ pub fn discover_instruction_files(cwd: &Path) -> Vec<(String, String)> {
         }
     }
 
+    if used_chars < MAX_INSTRUCTIONS_CHARS
+        && let Some(bh) = blirp_home
+    {
+        let global_path = bh.join("AGENTS.md");
+        if global_path.is_file() {
+            let canon = dunce::canonicalize(&global_path).unwrap_or_else(|_| global_path.clone());
+            if seen_paths.insert(path_key(&canon))
+                && let Ok(content) = std::fs::read_to_string(&canon)
+            {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    let remaining = MAX_INSTRUCTIONS_CHARS.saturating_sub(used_chars);
+                    let clipped: String = trimmed.chars().take(remaining).collect();
+                    if !clipped.is_empty() {
+                        out.push(("~/.blirp/AGENTS.md".to_string(), clipped));
+                    }
+                }
+            }
+        }
+    }
+
     out
+}
+
+/// Render instruction files and the progressive-disclosure skills index as
+/// markdown sections for injection into native or runtime engine prompts.
+pub fn render_blirp_context_sections(
+    cwd: &Path,
+    blirp_home: Option<&Path>,
+    include_skill_paths: bool,
+) -> Vec<String> {
+    let mut sections = Vec::new();
+
+    for (label, content) in discover_instruction_files_in(cwd, blirp_home) {
+        sections.push(format!("# {label}\n\n{content}"));
+    }
+
+    let skills = discover_skills_in(cwd, blirp_home);
+    if !skills.is_empty() {
+        let mut block = String::from(if include_skill_paths {
+            "## Available blirp Skills (read the SKILL.md path when relevant)\n"
+        } else {
+            "## Available Skills (call load_skill to read)\n"
+        });
+        for skill in skills {
+            if include_skill_paths {
+                let path = skill.path.display();
+                if skill.description.is_empty() {
+                    block.push_str(&format!("- `{}` (`{path}`)\n", skill.name));
+                } else {
+                    block.push_str(&format!(
+                        "- `{}` (`{path}`): {}\n",
+                        skill.name, skill.description
+                    ));
+                }
+            } else if skill.description.is_empty() {
+                block.push_str(&format!("- `{}`\n", skill.name));
+            } else {
+                block.push_str(&format!("- `{}`: {}\n", skill.name, skill.description));
+            }
+        }
+        sections.push(block.trim_end().to_string());
+    }
+
+    sections
 }
 
 /// Parse simple YAML frontmatter (`---\n...\n---`) for `name` and `description`,
@@ -383,22 +462,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovers_skills_with_frontmatter_and_project_override() {
+    fn discovers_only_blirp_skills_with_project_override_and_ignores_other_harnesses() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let fake_home = dir.path().join("home");
+        let user_home_dir = dir.path().join("user_home");
+        let blirp_home = user_home_dir.join(".blirp");
 
-        // User-level skill
-        let user_skill = fake_home.join(".agents/skills/rust-check");
-        std::fs::create_dir_all(&user_skill).unwrap();
+        // Global blirp skill (overridden by project)
+        let global_override = blirp_home.join("skills/rust-check");
+        std::fs::create_dir_all(&global_override).unwrap();
         std::fs::write(
-            user_skill.join("SKILL.md"),
-            "---\nname: rust-check\ndescription: \"User description\"\n---\n# Body\nRun clippy.\n",
+            global_override.join("SKILL.md"),
+            "---\nname: rust-check\ndescription: \"Global description\"\n---\nGlobal body.\n",
         )
         .unwrap();
 
-        // Project-level override with same name
-        let proj_skill = project.join(".agents/skills/rust-check");
+        // Global-only blirp skill
+        let global_only = blirp_home.join("skills/global-helper");
+        std::fs::create_dir_all(&global_only).unwrap();
+        std::fs::write(
+            global_only.join("SKILL.md"),
+            "# Global helper summary\nDetails.\n",
+        )
+        .unwrap();
+
+        // Project blirp override with same name
+        let proj_skill = project.join(".blirp/skills/rust-check");
         std::fs::create_dir_all(&proj_skill).unwrap();
         std::fs::write(
             proj_skill.join("SKILL.md"),
@@ -406,45 +495,69 @@ mod tests {
         )
         .unwrap();
 
-        // Skill without frontmatter (falls back to folder name & first line)
-        let fallback_skill = project.join(".claude/skills/lint-fix");
-        std::fs::create_dir_all(&fallback_skill).unwrap();
-        std::fs::write(
-            fallback_skill.join("SKILL.md"),
-            "# Fix lint warnings\nDetails here.\n",
-        )
-        .unwrap();
+        // Ignored legacy / other harness locations
+        for ignored in [
+            project.join(".agents/skills/ignored-proj-agents"),
+            project.join(".claude/skills/ignored-proj-claude"),
+            user_home_dir.join(".agents/skills/ignored-home-agents"),
+            user_home_dir.join(".claude/skills/ignored-home-claude"),
+            blirp_home.join(".agents/skills/ignored-bh-agents"),
+            blirp_home.join(".claude/skills/ignored-bh-claude"),
+        ] {
+            std::fs::create_dir_all(&ignored).unwrap();
+            std::fs::write(ignored.join("SKILL.md"), "# Should be ignored\n").unwrap();
+        }
 
-        let skills = discover_skills_with_home(&project, Some(&fake_home));
+        let skills = discover_skills_in(&project, Some(&blirp_home));
         assert_eq!(skills.len(), 2);
+
         let rc = skills.iter().find(|s| s.name == "rust-check").unwrap();
         assert_eq!(rc.description, "Project description");
-        assert_eq!(rc.source, "project:.agents/skills");
+        assert_eq!(rc.source, "project");
 
-        let lf = skills.iter().find(|s| s.name == "lint-fix").unwrap();
-        assert_eq!(lf.description, "Fix lint warnings");
-        assert_eq!(lf.source, "project:.claude/skills");
+        let gh = skills.iter().find(|s| s.name == "global-helper").unwrap();
+        assert_eq!(gh.description, "Global helper summary");
+        assert_eq!(gh.source, "global");
 
-        // read_skill_body reads project skill
-        let body = read_skill_body(&project, "rust-check").unwrap();
+        // read_skill_body_in reads project override
+        let body = read_skill_body_in(&project, Some(&blirp_home), "rust-check").unwrap();
         assert!(body.contains("Project body."));
+
+        // blirp_home = None scans only project .blirp/skills without panic
+        let proj_only = discover_skills_in(&project, None);
+        assert_eq!(proj_only.len(), 1);
+        assert_eq!(proj_only[0].name, "rust-check");
+        assert_eq!(proj_only[0].source, "project");
     }
 
     #[test]
-    fn discovers_custom_commands_and_skills_deduped() {
+    fn discovers_only_blirp_commands_and_skills_deduped() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let fake_home = dir.path().join("home");
+        let user_home_dir = dir.path().join("user_home");
+        let blirp_home = user_home_dir.join(".blirp");
 
-        let cmd_dir = project.join(".blirp/commands");
-        std::fs::create_dir_all(&cmd_dir).unwrap();
+        // Project command
+        let proj_cmd_dir = project.join(".blirp/commands");
+        std::fs::create_dir_all(&proj_cmd_dir).unwrap();
         std::fs::write(
-            cmd_dir.join("review.md"),
+            proj_cmd_dir.join("review.md"),
             "---\ndescription: Review staged changes\n---\nReview the current git diff carefully.\n",
         )
         .unwrap();
 
-        let skill_dir = project.join(".agents/skills/deploy");
+        // Global commands: one shadowed by project, one unique
+        let global_cmd_dir = blirp_home.join("commands");
+        std::fs::create_dir_all(&global_cmd_dir).unwrap();
+        std::fs::write(global_cmd_dir.join("review.md"), "Global review prompt.\n").unwrap();
+        std::fs::write(
+            global_cmd_dir.join("ship.md"),
+            "---\ndescription: Ship release\n---\nPrepare release notes.\n",
+        )
+        .unwrap();
+
+        // Project blirp skill exposed as slash command
+        let skill_dir = project.join(".blirp/skills/deploy");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(
             skill_dir.join("SKILL.md"),
@@ -452,42 +565,143 @@ mod tests {
         )
         .unwrap();
 
-        // Duplicate command in user home should not shadow project command
-        let user_cmd_dir = fake_home.join(".claude/commands");
-        std::fs::create_dir_all(&user_cmd_dir).unwrap();
-        std::fs::write(user_cmd_dir.join("review.md"), "User review prompt.\n").unwrap();
+        // Ignored .claude/commands in project and user home
+        for ignored_dir in [
+            project.join(".claude/commands"),
+            user_home_dir.join(".claude/commands"),
+        ] {
+            std::fs::create_dir_all(&ignored_dir).unwrap();
+            std::fs::write(ignored_dir.join("ignored.md"), "Ignored prompt.\n").unwrap();
+        }
 
-        let cmds = discover_custom_commands_with_home(&project, Some(&fake_home));
-        assert_eq!(cmds.len(), 2);
+        let cmds = discover_custom_commands_in(&project, Some(&blirp_home));
+        assert_eq!(cmds.len(), 3);
 
         let rev = cmds.iter().find(|c| c.name == "/review").unwrap();
         assert_eq!(rev.description, "Review staged changes");
+        assert_eq!(rev.source, "project");
         assert_eq!(rev.prompt, "Review the current git diff carefully.");
+
+        let ship = cmds.iter().find(|c| c.name == "/ship").unwrap();
+        assert_eq!(ship.description, "Ship release");
+        assert_eq!(ship.source, "global");
+        assert_eq!(ship.prompt, "Prepare release notes.");
 
         let dep = cmds.iter().find(|c| c.name == "/deploy").unwrap();
         assert_eq!(dep.description, "Deploy workflow");
+        assert_eq!(dep.source, "skill:project");
         assert!(dep.prompt.contains("load_skill"));
     }
 
     #[test]
-    fn discovers_hierarchical_agents_md_up_to_git_root() {
+    fn discovers_repo_instructions_first_then_global_blirp_agents_md() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let nested = repo.join("crates/sub");
+        let blirp_home = dir.path().join("blirp_home");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".blirp")).unwrap();
         std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&blirp_home).unwrap();
 
         std::fs::write(repo.join("AGENTS.md"), "Root agent rules").unwrap();
+        std::fs::write(repo.join(".blirp/AGENTS.md"), "Repo blirp rules").unwrap();
         std::fs::write(repo.join("crates/CLAUDE.md"), "Crates rules").unwrap();
         std::fs::write(nested.join("AGENTS.md"), "Sub crate rules").unwrap();
+        std::fs::write(blirp_home.join("AGENTS.md"), "Global blirp rules").unwrap();
 
-        let files = discover_instruction_files(&nested);
-        assert_eq!(files.len(), 3);
+        let files = discover_instruction_files_in(&nested, Some(&blirp_home));
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[0], ("AGENTS.md".into(), "Root agent rules".into()));
+        assert_eq!(
+            files[1],
+            (".blirp/AGENTS.md".into(), "Repo blirp rules".into())
+        );
+        assert_eq!(files[2], ("crates/CLAUDE.md".into(), "Crates rules".into()));
+        assert_eq!(
+            files[3],
+            ("crates/sub/AGENTS.md".into(), "Sub crate rules".into())
+        );
+        assert_eq!(
+            files[4],
+            ("~/.blirp/AGENTS.md".into(), "Global blirp rules".into())
+        );
+
+        // blirp_home = None omits global AGENTS.md cleanly
+        let repo_only = discover_instruction_files_in(&nested, None);
+        assert_eq!(repo_only.len(), 4);
+    }
+
+    #[test]
+    fn instruction_files_respect_max_chars_cap_before_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let blirp_home = dir.path().join("blirp_home");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&blirp_home).unwrap();
+
+        let huge = "a".repeat(MAX_INSTRUCTIONS_CHARS + 500);
+        std::fs::write(repo.join("AGENTS.md"), &huge).unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "Should not fit").unwrap();
+        std::fs::write(blirp_home.join("AGENTS.md"), "Global should not fit").unwrap();
+
+        let files = discover_instruction_files_in(&repo, Some(&blirp_home));
+        assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "AGENTS.md");
-        assert_eq!(files[0].1, "Root agent rules");
-        assert_eq!(files[1].0, "crates/CLAUDE.md");
-        assert_eq!(files[1].1, "Crates rules");
-        assert_eq!(files[2].0, "crates/sub/AGENTS.md");
-        assert_eq!(files[2].1, "Sub crate rules");
+        assert_eq!(files[0].1.chars().count(), MAX_INSTRUCTIONS_CHARS);
+    }
+
+    #[test]
+    fn renders_blirp_context_sections_with_and_without_skill_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let blirp_home = dir.path().join("blirp_home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&blirp_home).unwrap();
+
+        std::fs::write(project.join("AGENTS.md"), "Repo guidance").unwrap();
+        std::fs::write(blirp_home.join("AGENTS.md"), "Global guidance").unwrap();
+
+        let skill_with_desc = project.join(".blirp").join("skills").join("alpha");
+        std::fs::create_dir_all(&skill_with_desc).unwrap();
+        std::fs::write(
+            skill_with_desc.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha helper\n---\nBody\n",
+        )
+        .unwrap();
+
+        let skill_no_desc = blirp_home.join("skills").join("beta");
+        std::fs::create_dir_all(&skill_no_desc).unwrap();
+        std::fs::write(skill_no_desc.join("SKILL.md"), "---\nname: beta\n---\n").unwrap();
+
+        let native_sections = render_blirp_context_sections(&project, Some(&blirp_home), false);
+        assert_eq!(native_sections.len(), 3);
+        assert_eq!(native_sections[0], "# AGENTS.md\n\nRepo guidance");
+        assert_eq!(
+            native_sections[1],
+            "# ~/.blirp/AGENTS.md\n\nGlobal guidance"
+        );
+        assert_eq!(
+            native_sections[2],
+            "## Available Skills (call load_skill to read)\n- `alpha`: Alpha helper\n- `beta`"
+        );
+
+        let runtime_sections = render_blirp_context_sections(&project, Some(&blirp_home), true);
+        assert_eq!(runtime_sections.len(), 3);
+        assert_eq!(runtime_sections[0], "# AGENTS.md\n\nRepo guidance");
+        assert_eq!(
+            runtime_sections[1],
+            "# ~/.blirp/AGENTS.md\n\nGlobal guidance"
+        );
+        let alpha_path = skill_with_desc.join("SKILL.md");
+        let beta_path = skill_no_desc.join("SKILL.md");
+        assert_eq!(
+            runtime_sections[2],
+            format!(
+                "## Available blirp Skills (read the SKILL.md path when relevant)\n- `alpha` (`{}`): Alpha helper\n- `beta` (`{}`)",
+                alpha_path.display(),
+                beta_path.display()
+            )
+        );
     }
 }

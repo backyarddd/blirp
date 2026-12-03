@@ -16,6 +16,7 @@
   import Split from '@lucide/svelte/icons/split';
   import TerminalIcon from '@lucide/svelte/icons/terminal';
   import X from '@lucide/svelte/icons/x';
+  import { tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
   import type { ApprovalDecision, PendingApproval, Session } from '../api/types.gen';
@@ -27,7 +28,13 @@
   import { isLive } from '../status';
   import { formatTime } from '../time';
   import { ansiClasses, ansiInlineStyle, parseAnsi } from './ansi';
-  import { extractMediaPaths } from './media';
+  import {
+    baseName,
+    extractMediaPaths,
+    fetchSessionMedia,
+    mediaKindFromPath,
+    parseInlineImageTokens,
+  } from './media';
   import MediaCard from './MediaCard.svelte';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import {
@@ -88,6 +95,7 @@
   let pinnedToBottom = $state(true);
 
   const expandedThinking = new SvelteSet<string>();
+  const collapsedThinking = new SvelteSet<string>();
   const expandedTools = new SvelteSet<string>();
   const expandedShells = new SvelteSet<string>();
   const expandedGroups = new SvelteSet<string>();
@@ -189,6 +197,58 @@
   function toggleSet(set: SvelteSet<string>, id: string): void {
     if (set.has(id)) set.delete(id);
     else set.add(id);
+  }
+
+  function isThinkingOpen(id: string, done: boolean): boolean {
+    return done ? expandedThinking.has(id) : !collapsedThinking.has(id);
+  }
+
+  function toggleThinking(id: string, done: boolean): void {
+    if (done) toggleSet(expandedThinking, id);
+    else toggleSet(collapsedThinking, id);
+  }
+
+  async function openInlineImage(path: string, alt: string): Promise<void> {
+    const url = await fetchSessionMedia(session.id, path);
+    if (url) {
+      onopenmedia?.({ url, path, alt, kind: 'image' });
+    }
+  }
+
+  function attachmentAlt(attachments: readonly string[], idx: number): string {
+    const att = attachments[idx] ?? '';
+    if (mediaKindFromPath(att) !== 'image') return baseName(att);
+    let imgNum = 0;
+    for (let i = 0; i <= idx; i++) {
+      if (mediaKindFromPath(attachments[i] ?? '') === 'image') imgNum++;
+    }
+    return `#${imgNum} · ${baseName(att)}`;
+  }
+
+  async function focusToolSubagent(callId: string): Promise<void> {
+    for (const entry of entries) {
+      if (entry.kind === 'tool_group') {
+        const match = entry.tools.find((t) => t.callId === callId);
+        if (match) {
+          expandedGroups.add(entry.id);
+          expandedTools.add(match.id);
+          break;
+        }
+      } else if (entry.item.kind === 'tool' && entry.item.callId === callId) {
+        expandedTools.add(entry.item.id);
+        break;
+      }
+    }
+    await tick();
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(callId)
+        : callId.replace(/"/g, '\\"');
+    const el = scrollEl?.querySelector<HTMLElement>(`[data-call-id="${escaped}"]`);
+    if (el) {
+      pinnedToBottom = false;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }
 
   function shellDisplayOutput(item: ToolItem): {
@@ -369,11 +429,18 @@
           <span class="faint small">No child subagents spawned yet.</span>
         {:else}
           {#each stream.subagents as sub (sub.id)}
-            {@const known = app.sessionById.get(sub.id)}
+            {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
             <button
               type="button"
               class="agent-chip"
-              onclick={() => navigate(href.sessions(sub.id))}
+              title={sub.kind === 'tool' ? `Jump to subagent call: ${sub.role}` : `Open subagent session: ${known?.title ?? sub.role}`}
+              onclick={() => {
+                if (sub.kind === 'tool' && sub.toolCallId) {
+                  void focusToolSubagent(sub.toolCallId);
+                } else {
+                  navigate(href.sessions(sub.id));
+                }
+              }}
             >
               <span class="sub-dot st-{known?.status ?? sub.status}"></span>
               <span class="ellipsis">{known?.title ?? sub.role}</span>
@@ -452,7 +519,7 @@
               <div class="group-children">
                 {#each entry.tools as t (t.id)}
                   {@const tOpen = expandedTools.has(t.id)}
-                  <div class="tool-block">
+                  <div class="tool-block" data-call-id={t.callId}>
                     <button
                       type="button"
                       class="tool-row sub"
@@ -484,9 +551,10 @@
           </div>
         {:else if entry.item.kind === 'user'}
           {@const u = entry.item}
+          {@const segments = parseInlineImageTokens(u.text, u.attachments)}
           <div class="user-prompt">
             <div class="user-head">
-              <span class="user-text">{u.text}</span>
+              <span class="user-text">{#each segments as seg, segIdx (segIdx)}{#if seg.kind === 'text'}{seg.text}{:else if seg.path}<button type="button" class="inline-img-pill mono" title="Preview {seg.label} ({baseName(seg.path)})" onclick={() => void openInlineImage(seg.path!, `${seg.label} · ${baseName(seg.path!)}`)}>{seg.label}</button>{:else}<span class="inline-img-pill mono muted">{seg.label}</span>{/if}{/each}</span>
               {#if app.control && !stream.readonly && u.turnSeq >= 0}
                 <div class="rewind-anchor">
                   <button
@@ -539,31 +607,37 @@
             </div>
             {#if u.attachments.length > 0}
               <div class="attach-row">
-                {#each u.attachments as att (att)}
-                  <MediaCard sessionId={session.id} path={att} onopen={(it) => onopenmedia?.(it)} />
+                {#each u.attachments as att, attIdx (att + ':' + attIdx)}
+                  <MediaCard
+                    sessionId={session.id}
+                    path={att}
+                    alt={attachmentAlt(u.attachments, attIdx)}
+                    onopen={(it) => onopenmedia?.(it)}
+                  />
                 {/each}
               </div>
             {/if}
           </div>
         {:else if entry.item.kind === 'thinking'}
-          {@const open = !entry.item.done || expandedThinking.has(entry.item.id)}
-          {@const elapsedMs = entry.item.done ? (entry.item.durationMs ?? 0) : Math.max(0, now - entry.item.ts)}
-          <div class="thinking-block" class:live={!entry.item.done}>
+          {@const th = entry.item}
+          {@const open = isThinkingOpen(th.id, th.done)}
+          {@const elapsedMs = th.done ? (th.durationMs ?? 0) : Math.max(0, now - th.ts)}
+          <div class="thinking-block" class:live={!th.done}>
             <button
               type="button"
               class="thinking-toggle mono"
               aria-expanded={open}
-              onclick={() => toggleSet(expandedThinking, entry.item.id)}
+              onclick={() => toggleThinking(th.id, th.done)}
             >
               {#if open}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
-              {#if entry.item.done}
+              {#if th.done}
                 <span>Thought for {formatDurationMs(elapsedMs)}</span>
               {:else}
                 <span class="thinking-live">Thinking… {formatDurationMs(elapsedMs)}</span>
               {/if}
             </button>
-            {#if open && entry.item.text}
-              <pre class="thinking-body mono">{entry.item.text}</pre>
+            {#if open && th.text}
+              <pre class="thinking-body mono">{th.text}</pre>
             {/if}
           </div>
         {:else if entry.item.kind === 'assistant'}
@@ -694,7 +768,7 @@
           {@const sh = entry.item}
           {@const disp = shellDisplayOutput(sh)}
           {@const spans = parseAnsi(disp.text)}
-          <section class="shell-card" aria-label="Shell command">
+          <section class="shell-card" data-call-id={sh.callId} aria-label="Shell command">
             <header class="shell-head">
               <TerminalIcon size={12} class="faint" aria-hidden="true" />
               <code class="shell-cmd ellipsis" title={extractShellCommand(sh.inputPreview)}>$ {extractShellCommand(sh.inputPreview)}</code>
@@ -732,7 +806,7 @@
         {:else if entry.item.kind === 'tool'}
           {@const t = entry.item}
           {@const open = expandedTools.has(t.id)}
-          <div class="tool-block">
+          <div class="tool-block" data-call-id={t.callId}>
             <button
               type="button"
               class="tool-row"
@@ -1172,6 +1246,33 @@
     line-height: 1.5;
     font-weight: 500;
     color: var(--text);
+  }
+  .inline-img-pill {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: baseline;
+    padding: 0 6px;
+    margin: 0 1px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 18px;
+  }
+  button.inline-img-pill {
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  button.inline-img-pill:hover {
+    border-color: var(--focus);
+    color: var(--focus);
+    background: var(--panel-2);
   }
   .ts {
     font-size: 10.5px;

@@ -29,7 +29,13 @@
   import { canResume, isLive } from '../status';
   import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
   import type { DrawerTab } from './HarnessHeader.svelte';
-  import { formatFileSize, mediaKindFromMime, type MediaKind } from './media';
+  import {
+    formatFileSize,
+    insertInlineToken,
+    mediaKindFromMime,
+    removeAndRenumberImageToken,
+    type MediaKind,
+  } from './media';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import {
@@ -141,11 +147,13 @@
     kind: MediaKind;
     size: number;
     previewUrl: string | null;
+    imageIndex?: number;
   }
 
   let draft = $state('');
   let caretPos = $state(0);
   let attachments: ComposerAttachment[] = $state([]);
+  let nextImageIndex = $state(1);
   let uploading = $state(false);
   let dragOver = $state(false);
   let resuming = $state(false);
@@ -202,6 +210,9 @@
 
   const live = $derived(isLive(stream.status));
   const disabled = $derived(!app.control || stream.readonly || !live);
+  const hasWorkingSubagent = $derived(
+    stream.subagents.some((s) => s.status === 'working' || s.status === 'starting'),
+  );
 
   $effect(() => {
     if (autofocus && live) textareaEl?.focus();
@@ -572,8 +583,10 @@
     const mode = steer ? 'steer' : 'queue';
     if (stream.sendPrompt(text, paths, mode)) {
       draft = '';
+      caretPos = 0;
       revokeAttachments(attachments);
       attachments = [];
+      nextImageIndex = 1;
     }
   }
 
@@ -699,9 +712,34 @@
           const kind = mediaKindFromMime(file.type, displayName);
           const previewUrl =
             kind === 'image' || kind === 'video' ? URL.createObjectURL(file) : null;
+          let imageIndex: number | undefined;
+          if (kind === 'image') {
+            imageIndex = nextImageIndex++;
+            const isFocused =
+              typeof document !== 'undefined' && document.activeElement === textareaEl;
+            const insertAt = isFocused ? caretPos : draft.length;
+            const inserted = insertInlineToken(draft, insertAt, `[Image #${imageIndex}]`);
+            draft = inserted.text;
+            caretPos = inserted.caret;
+            if (isFocused) {
+              const targetCaret = inserted.caret;
+              requestAnimationFrame(() => {
+                if (textareaEl && document.activeElement === textareaEl) {
+                  textareaEl.setSelectionRange(targetCaret, targetCaret);
+                }
+              });
+            }
+          }
           attachments = [
             ...attachments,
-            { name: displayName, path: uploaded.path, kind, size: file.size, previewUrl },
+            {
+              name: displayName,
+              path: uploaded.path,
+              kind,
+              size: file.size,
+              previewUrl,
+              imageIndex,
+            },
           ];
         } catch (e) {
           app.toast(`Could not upload ${displayName}: ${errorMessage(e)}`);
@@ -715,7 +753,23 @@
   function removeAttachment(idx: number): void {
     const target = attachments[idx];
     if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    attachments = attachments.filter((_, i) => i !== idx);
+    const remaining = attachments.filter((_, i) => i !== idx);
+    if (target?.imageIndex !== undefined) {
+      const removedIndex = target.imageIndex;
+      draft = removeAndRenumberImageToken(draft, removedIndex);
+      attachments = remaining.map((a) =>
+        a.imageIndex !== undefined && a.imageIndex > removedIndex
+          ? { ...a, imageIndex: a.imageIndex - 1 }
+          : a,
+      );
+      nextImageIndex = attachments.reduce((cnt, a) => cnt + (a.kind === 'image' ? 1 : 0), 0) + 1;
+      caretPos = Math.min(caretPos, draft.length);
+    } else {
+      attachments = remaining;
+      if (attachments.length === 0) {
+        nextImageIndex = 1;
+      }
+    }
   }
 
   function onPaste(e: ClipboardEvent): void {
@@ -854,7 +908,7 @@
                     <span class="badge mono cmd-src">{cmd.source}</span>
                   {/if}
                 </span>
-                <span class="faint small ellipsis">{cmd.desc}</span>
+                <span class="faint small ellipsis slash-desc">{cmd.desc}</span>
               </button>
             {/each}
           </div>
@@ -876,7 +930,7 @@
                   <span class="badge mono cmd-src">{item.kind}</span>
                 </span>
                 {#if item.detail}
-                  <span class="faint small ellipsis">{item.detail}</span>
+                  <span class="faint small ellipsis slash-desc">{item.detail}</span>
                 {/if}
               </button>
             {/each}
@@ -898,7 +952,7 @@
                     <img src={att.previewUrl} alt={att.name} />
                   </button>
                   <span class="att-meta mono ellipsis" title={att.name}>
-                    {att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
+                    {#if att.imageIndex}#{att.imageIndex} · {/if}{att.name}{#if att.size > 0} · {formatFileSize(att.size)}{/if}
                   </span>
                   <button
                     type="button"
@@ -1014,6 +1068,9 @@
             >
               <Bot size={12} aria-hidden="true" />
               <span>Agents</span>
+              {#if hasWorkingSubagent}
+                <span class="sub-live-dot" aria-hidden="true"></span>
+              {/if}
               {#if stream.subagents.length > 0}
                 <span class="sub-cnt num">{stream.subagents.length}</span>
               {/if}
@@ -1216,11 +1273,18 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    flex: 0 1 auto;
+    max-width: 58%;
+    overflow: hidden;
   }
   .slash-name {
     font-weight: 600;
     color: var(--text);
     white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .cmd-src {
     font-size: 10px;
@@ -1228,6 +1292,18 @@
     height: 16px;
     line-height: 16px;
     flex: none;
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .slash-desc {
+    flex: 1 1 0;
+    min-width: 0;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .mic-btn.listening {
     color: var(--accent);
@@ -1408,6 +1484,14 @@
     border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
     background: var(--accent-soft);
     color: var(--accent);
+  }
+  .sub-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--working);
+    flex: none;
+    animation: pulse 1.3s ease-in-out infinite;
   }
   .sub-cnt {
     display: inline-flex;

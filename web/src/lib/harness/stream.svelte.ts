@@ -109,6 +109,8 @@ export type StreamItem =
       ts: number;
       text: string;
       attachments: string[];
+      pending?: boolean;
+      sentAfterSeq?: number;
     }
   | {
       kind: 'thinking';
@@ -219,6 +221,57 @@ export interface SubagentEntry {
   role: string;
   status: SessionStatus;
   ts: number;
+  kind: 'session' | 'tool';
+  toolCallId?: string;
+}
+
+const SUBAGENT_TOOL_NAME_RE = /^(?:invoke_subagent|spawn_subagent|task|agent)$/i;
+
+export function isSubagentTool(
+  name: string,
+  category: ToolCategory,
+  inputPreview: JsonValue,
+): boolean {
+  if (category === 'agent') return true;
+  const trimmed = name.trim();
+  if (SUBAGENT_TOOL_NAME_RE.test(trimmed) || /subagent/i.test(trimmed)) return true;
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    if ('Role' in obj && 'TypeName' in obj && obj.Role !== null && obj.TypeName !== null) {
+      return true;
+    }
+    if ('subagent_type' in obj && obj.subagent_type !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function truncateSubagentRole(s: string): string {
+  return s.length > 60 ? `${s.slice(0, 59)}…` : s;
+}
+
+export function extractSubagentRole(name: string, inputPreview: JsonValue): string {
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    const roleVal = typeof obj.Role === 'string' ? obj.Role.trim() : '';
+    const typeVal = typeof obj.TypeName === 'string' ? obj.TypeName.trim() : '';
+    if (roleVal && typeVal) {
+      return truncateSubagentRole(`${roleVal} (${typeVal})`);
+    }
+    for (const key of ['Role', 'role', 'description', 'subagent_type', 'TypeName', 'agent'] as const) {
+      const v = obj[key];
+      if (typeof v === 'string') {
+        const cleaned = v.trim();
+        if (cleaned) return truncateSubagentRole(cleaned);
+      }
+    }
+  }
+  return name;
+}
+
+function sameAttachments(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 function isServerMessage(v: unknown): v is HarnessServerMessage {
@@ -328,6 +381,25 @@ export class HarnessStreamStore {
   #subagentById = new Map<string, SubagentEntry>();
   #turnCounter = 0;
   #turnSeqById = new Map<string, number>();
+  #pendingUserSeq = 0;
+
+  #finalizeOpenThinking(items: StreamItem[], ts: number, turnId?: string): void {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (
+        it &&
+        it.kind === 'thinking' &&
+        !it.done &&
+        (turnId === undefined || it.turnId === turnId)
+      ) {
+        items[i] = {
+          ...it,
+          done: true,
+          durationMs: Math.max(0, ts - it.ts),
+        };
+      }
+    }
+  }
 
   #turnSeqFor(turnId: string, authoritativeSeq?: number | null): number {
     if (authoritativeSeq !== null && authoritativeSeq !== undefined) {
@@ -478,6 +550,7 @@ export class HarnessStreamStore {
               role: known?.title ?? 'Subagent',
               status: known?.status ?? 'working',
               ts: known?.started_at ?? Date.now(),
+              kind: 'session',
             });
           }
         }
@@ -485,6 +558,14 @@ export class HarnessStreamStore {
         if (!isLive(parsed.session.status)) {
           this.activeTurnId = null;
           this.turnStartedAt = null;
+          if (this.items.some((it) => it.kind === 'thinking' && !it.done)) {
+            const next = [...this.items];
+            this.#finalizeOpenThinking(
+              next,
+              parsed.session.ended_at ?? parsed.session.last_activity_at ?? Date.now(),
+            );
+            this.items = next;
+          }
         }
         break;
       }
@@ -513,6 +594,11 @@ export class HarnessStreamStore {
         this.status = parsed.status;
         this.activeTurnId = null;
         this.turnStartedAt = null;
+        if (this.items.some((it) => it.kind === 'thinking' && !it.done)) {
+          const next = [...this.items];
+          this.#finalizeOpenThinking(next, Date.now());
+          this.items = next;
+        }
         this.conn = 'exited';
         break;
       }
@@ -520,6 +606,9 @@ export class HarnessStreamStore {
   }
 
   #rebuildFromEvents(events: readonly SequencedHarnessEvent[]): void {
+    const priorPending = this.items.filter(
+      (it): it is Extract<StreamItem, { kind: 'user' }> => it.kind === 'user' && it.pending === true,
+    );
     const items: StreamItem[] = [];
     const audit: AuditEntry[] = [];
     this.#toolIndexByCall.clear();
@@ -531,8 +620,37 @@ export class HarnessStreamStore {
     this.activeTurnId = null;
     this.turnStartedAt = null;
 
+    const serverUsers: {
+      seq: number;
+      text: string;
+      attachments: readonly string[];
+      consumed: boolean;
+    }[] = [];
     for (const entry of events) {
+      if (entry.event.type === 'user_message') {
+        serverUsers.push({
+          seq: entry.seq,
+          text: entry.event.text,
+          attachments: entry.event.attachments,
+          consumed: false,
+        });
+      }
       this.#reduceEvent(entry, items, audit, true);
+    }
+    for (const pending of priorPending) {
+      const minSeq = pending.sentAfterSeq ?? 0;
+      const match = serverUsers.find(
+        (srv) =>
+          !srv.consumed &&
+          srv.seq > minSeq &&
+          srv.text.trim() === pending.text.trim() &&
+          sameAttachments(srv.attachments, pending.attachments),
+      );
+      if (match) {
+        match.consumed = true;
+      } else {
+        items.push(pending);
+      }
     }
     this.items = items;
     this.auditLog = audit;
@@ -573,8 +691,9 @@ export class HarnessStreamStore {
 
     switch (ev.type) {
       case 'user_message': {
+        this.#finalizeOpenThinking(items, ts);
         const turnSeq = this.#turnSeqFor(ev.turn_id, ev.turn_seq);
-        items.push({
+        const authoritative: StreamItem = {
           kind: 'user',
           id: `u-${seq}`,
           turnId: ev.turn_id,
@@ -582,13 +701,33 @@ export class HarnessStreamStore {
           ts,
           text: ev.text,
           attachments: ev.attachments,
-        });
-        if (!replayingSnapshot && this.queuedPrompts.length > 0 && this.queuedPrompts[0] === ev.text) {
-          this.queuedPrompts = this.queuedPrompts.slice(1);
+        };
+        const pendingIdx = items.findIndex(
+          (it) =>
+            it.kind === 'user' &&
+            it.pending === true &&
+            it.text.trim() === ev.text.trim() &&
+            sameAttachments(it.attachments, ev.attachments),
+        );
+        if (pendingIdx !== -1) {
+          items[pendingIdx] = authoritative;
+        } else {
+          items.push(authoritative);
+        }
+        if (!replayingSnapshot && this.queuedPrompts.length > 0) {
+          const head = this.queuedPrompts[0];
+          const attachLabel =
+            ev.text === '' && ev.attachments.length > 0
+              ? `[${ev.attachments.length} attachment(s)]`
+              : null;
+          if (head === ev.text || (attachLabel !== null && head === attachLabel)) {
+            this.queuedPrompts = this.queuedPrompts.slice(1);
+          }
         }
         break;
       }
       case 'turn_started': {
+        this.#finalizeOpenThinking(items, ts);
         this.#turnSeqFor(ev.turn_id);
         this.activeTurnId = ev.turn_id;
         this.turnStartedAt = ts;
@@ -604,6 +743,7 @@ export class HarnessStreamStore {
         if (last && last.kind === 'thinking' && last.turnId === ev.turn_id && !last.done) {
           items[items.length - 1] = { ...last, text: last.text + ev.text };
         } else {
+          this.#finalizeOpenThinking(items, ts);
           items.push({
             kind: 'thinking',
             id: `th-${seq}`,
@@ -628,6 +768,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'text_delta': {
+        this.#finalizeOpenThinking(items, ts, ev.turn_id);
         const turnSeq = this.#turnSeqFor(ev.turn_id);
         const last = items[items.length - 1];
         if (last && last.kind === 'assistant' && last.turnId === ev.turn_id) {
@@ -645,6 +786,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'tool_call_started': {
+        this.#finalizeOpenThinking(items, ts, ev.turn_id);
         const turnSeq = this.#turnSeqFor(ev.turn_id);
         const idx = items.length;
         this.#toolIndexByCall.set(ev.call_id, idx);
@@ -678,6 +820,21 @@ export class HarnessStreamStore {
           category: ev.category,
           callId: ev.call_id,
         });
+        if (
+          isSubagentTool(ev.name, ev.category, ev.input_preview) &&
+          ev.name !== 'spawn_subagent'
+        ) {
+          const subId = `tool:${ev.call_id}`;
+          this.#subagentById.set(subId, {
+            id: subId,
+            role: extractSubagentRole(ev.name, ev.input_preview),
+            status: 'working',
+            ts,
+            kind: 'tool',
+            toolCallId: ev.call_id,
+          });
+          subagentChanged = true;
+        }
         break;
       }
       case 'tool_output_delta': {
@@ -695,6 +852,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'file_diff': {
+        this.#finalizeOpenThinking(items, ts, ev.turn_id);
         const turnSeq = this.#turnSeqFor(ev.turn_id);
         items.push({
           kind: 'file_diff',
@@ -745,6 +903,15 @@ export class HarnessStreamStore {
               detail: ev.summary || cur.detail,
             };
           }
+        }
+        const toolSubId = `tool:${ev.call_id}`;
+        const existingSub = this.#subagentById.get(toolSubId);
+        if (existingSub) {
+          this.#subagentById.set(toolSubId, {
+            ...existingSub,
+            status: ev.ok ? 'completed' : 'failed',
+          });
+          subagentChanged = true;
         }
         break;
       }
@@ -812,6 +979,7 @@ export class HarnessStreamStore {
           role: ev.role,
           status: ev.status,
           ts,
+          kind: 'session',
         });
         if (!this.subagentIds.includes(ev.child_session_id)) {
           this.subagentIds = [...this.subagentIds, ev.child_session_id];
@@ -930,6 +1098,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'turn_finished': {
+        this.#finalizeOpenThinking(items, ts);
         this.activeTurnId = null;
         this.turnStartedAt = null;
         if (ev.stop_reason === 'error') {
@@ -940,6 +1109,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'error': {
+        this.#finalizeOpenThinking(items, ts);
         items.push({
           kind: 'error',
           id: seq > 0 ? `err-${seq}` : `err-0-${ts}-${items.length}`,
@@ -981,8 +1151,27 @@ export class HarnessStreamStore {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return false;
     const sent = this.#send({ type: 'send_prompt', text: trimmed, attachments, mode });
-    if (sent && mode === 'queue' && this.isWorking) {
-      this.queuedPrompts = [...this.queuedPrompts, trimmed];
+    if (sent) {
+      if (!this.isWorking) {
+        this.items = [
+          ...this.items,
+          {
+            kind: 'user',
+            id: `pending-u-${++this.#pendingUserSeq}`,
+            turnId: '',
+            turnSeq: -1,
+            ts: Date.now(),
+            text: trimmed,
+            attachments: [...attachments],
+            pending: true,
+            sentAfterSeq: this.#lastSeq,
+          },
+        ];
+      } else if (mode === 'queue' || this.session.engine_kind === 'runtime') {
+        const label =
+          trimmed || (attachments.length > 0 ? `[${attachments.length} attachment(s)]` : '');
+        this.queuedPrompts = [...this.queuedPrompts, label];
+      }
     }
     return sent;
   }

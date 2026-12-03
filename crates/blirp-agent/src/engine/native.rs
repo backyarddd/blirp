@@ -8,12 +8,8 @@ use crate::hooks::{HookOutcome, run_hooks};
 use crate::ir::{
     CanonicalMessage, CanonicalRole, CompletionRequest, ContentPart, ProviderDelta, UsageReport,
 };
-use crate::policy::{
-    ApprovalGate, PolicyCheck, PolicyDecision, PolicyEngine, is_safe_local_target,
-    resolve_against_cwd,
-};
+use crate::policy::{ApprovalGate, PolicyCheck, PolicyDecision, PolicyEngine};
 use crate::providers::{self, ProviderError};
-use crate::skills::{discover_instruction_files, discover_skills};
 use crate::tools::{SubagentSpawner, ToolContext, ToolOutput, ToolRegistry};
 use blirp_core::config::{Config, HookEvent};
 use blirp_core::model::{
@@ -24,7 +20,6 @@ use blirp_core::paths::Paths;
 use blirp_core::redact::{redact, redact_json};
 use blirp_core::secrets::resolve_provider_secret;
 use blirp_core::store::{RecordFilter, Store, StoredTurn};
-use data_encoding::BASE64;
 use serde_json::{Value as JsonValue, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -75,37 +70,6 @@ pub struct NativeEngine {
     pub http: reqwest::Client,
     pub tools: ToolRegistry,
     pub policy: PolicyEngine,
-}
-
-const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
-
-fn image_media_type(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn load_image_attachment(cwd: &Path, raw: &str) -> Option<ContentPart> {
-    let p = Path::new(raw);
-    if !is_safe_local_target(p) {
-        return None;
-    }
-    let resolved = resolve_against_cwd(cwd, p);
-    let media_type = image_media_type(&resolved)?;
-    let meta = std::fs::metadata(&resolved).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&resolved).ok()?;
-    Some(ContentPart::Image {
-        media_type: media_type.to_string(),
-        base64: BASE64.encode(&bytes),
-    })
 }
 
 /// Render the project's brief and active records into a single memory block
@@ -194,14 +158,22 @@ impl NativeEngine {
             prompt_text.push_str("\n\n");
         }
         prompt_text.push_str(&params.prompt);
+        prompt_text =
+            crate::runtimes::format_prompt_with_attachments(&prompt_text, &params.attachments);
         let mut attached_images = Vec::new();
-        if !params.attachments.is_empty() {
-            prompt_text.push_str("\n\nAttached files:\n");
-            for att in &params.attachments {
-                prompt_text.push_str(&format!("- {att}\n"));
-                if let Some(img) = load_image_attachment(&params.cwd, att) {
-                    attached_images.push(img);
-                }
+        for att in &params.attachments {
+            if let Some((_path, media_type, base64)) =
+                crate::runtimes::load_runtime_image_attachment(
+                    &params.cwd,
+                    self.paths.home(),
+                    &params.session_id,
+                    att,
+                )
+            {
+                attached_images.push(ContentPart::Image {
+                    media_type: media_type.to_string(),
+                    base64,
+                });
             }
         }
         user_parts.push(ContentPart::Text { text: prompt_text });
@@ -228,6 +200,7 @@ impl NativeEngine {
             &params.prompt,
             Some(json!({
                 "turn_id": params.turn_id,
+                "turn_seq": last_turn_seq,
                 "attachments": params.attachments,
             })),
         );
@@ -1130,6 +1103,7 @@ impl NativeEngine {
             turn_id: params.turn_id.clone(),
             call_id: call_id.to_string(),
             cwd: params.cwd.clone(),
+            blirp_home: self.paths.home().to_path_buf(),
             turn_seq,
             store: self.store.clone(),
             tx: tx.clone(),
@@ -1409,24 +1383,11 @@ impl NativeEngine {
             sections.push(mem_block);
         }
 
-        // Load hierarchical project instructions (`AGENTS.md` / `CLAUDE.md`) from git root down to `cwd`.
-        for (label, content) in discover_instruction_files(cwd) {
-            sections.push(format!("# {label}\n\n{content}"));
-        }
-
-        // Progressive-disclosure index of discovered SKILL.md skills.
-        let skills = discover_skills(cwd);
-        if !skills.is_empty() {
-            let mut block = String::from("## Available Skills (call load_skill to read)\n");
-            for skill in skills {
-                if skill.description.is_empty() {
-                    block.push_str(&format!("- `{}`\n", skill.name));
-                } else {
-                    block.push_str(&format!("- `{}`: {}\n", skill.name, skill.description));
-                }
-            }
-            sections.push(block.trim_end().to_string());
-        }
+        sections.extend(crate::skills::render_blirp_context_sections(
+            cwd,
+            Some(self.paths.home()),
+            false,
+        ));
 
         sections.join("\n\n")
     }

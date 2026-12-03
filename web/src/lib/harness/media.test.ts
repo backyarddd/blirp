@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { baseName, extractMediaPaths, formatFileSize, mediaKindFromMime, mediaKindFromPath } from './media';
+import {
+  baseName,
+  extractMediaPaths,
+  formatFileSize,
+  insertInlineToken,
+  mediaKindFromMime,
+  mediaKindFromPath,
+  parseInlineImageTokens,
+  removeAndRenumberImageToken,
+  removeInlineImageToken,
+} from './media';
 
 describe('harness media helpers', () => {
   it('classifies images, videos, audio, and pdfs by extension and mime', () => {
@@ -33,5 +43,94 @@ describe('harness media helpers', () => {
     expect(formatFileSize(512)).toBe('512 B');
     expect(formatFileSize(2048)).toBe('2.0 KB');
     expect(formatFileSize(3 * 1024 * 1024)).toBe('3.0 MB');
+  });
+
+  it('parses inline [Image #N] tokens and resolves them against image attachments', () => {
+    const attachments = ['notes.txt', 'uploads/first.png', 'uploads/second.webp'];
+    expect(parseInlineImageTokens('', attachments)).toEqual([]);
+    expect(parseInlineImageTokens('plain text only', attachments)).toEqual([
+      { kind: 'text', text: 'plain text only' },
+    ]);
+    expect(
+      parseInlineImageTokens('Compare [Image #1] with [Image #2] and [Image #3].', attachments),
+    ).toEqual([
+      { kind: 'text', text: 'Compare ' },
+      { kind: 'image_ref', index: 1, label: '[Image #1]', path: 'uploads/first.png' },
+      { kind: 'text', text: ' with ' },
+      { kind: 'image_ref', index: 2, label: '[Image #2]', path: 'uploads/second.webp' },
+      { kind: 'text', text: ' and ' },
+      { kind: 'image_ref', index: 3, label: '[Image #3]', path: null },
+      { kind: 'text', text: '.' },
+    ]);
+    expect(parseInlineImageTokens('[Image #4]', ['uploads/only.png'])).toEqual([
+      { kind: 'image_ref', index: 4, label: '[Image #4]', path: null },
+    ]);
+    // Out-of-range [Image #2] with 1 image + 1 PDF must never fall back to the PDF or duplicate image 1.
+    expect(
+      parseInlineImageTokens('[Image #1] and [Image #2]', ['uploads/only.png', 'docs/spec.pdf']),
+    ).toEqual([
+      { kind: 'image_ref', index: 1, label: '[Image #1]', path: 'uploads/only.png' },
+      { kind: 'text', text: ' and ' },
+      { kind: 'image_ref', index: 2, label: '[Image #2]', path: null },
+    ]);
+    expect(
+      parseInlineImageTokens('[Image #1] and [Image #2]', ['docs/spec.pdf', 'uploads/only.png']),
+    ).toEqual([
+      { kind: 'image_ref', index: 1, label: '[Image #1]', path: 'uploads/only.png' },
+      { kind: 'text', text: ' and ' },
+      { kind: 'image_ref', index: 2, label: '[Image #2]', path: null },
+    ]);
+  });
+
+  it('inserts inline tokens at clamped caret positions with clean spacing', () => {
+    expect(insertInlineToken('', 0, '[Image #1]')).toEqual({
+      text: '[Image #1] ',
+      caret: 11,
+    });
+    expect(insertInlineToken('Look at', 7, '[Image #1]')).toEqual({
+      text: 'Look at [Image #1] ',
+      caret: 19,
+    });
+    expect(insertInlineToken('Look at this', 7, '[Image #1]')).toEqual({
+      text: 'Look at [Image #1] this',
+      caret: 18,
+    });
+    expect(insertInlineToken('Look at this', 8, '[Image #1]')).toEqual({
+      text: 'Look at [Image #1] this',
+      caret: 19,
+    });
+    expect(insertInlineToken('end', 999, '[Image #2]')).toEqual({
+      text: 'end [Image #2] ',
+      caret: 15,
+    });
+    expect(insertInlineToken('start', -5, '[Image #1]')).toEqual({
+      text: '[Image #1] start',
+      caret: 11,
+    });
+  });
+
+  it('removes a specific [Image #N] token while keeping other tokens and newlines intact', () => {
+    expect(removeInlineImageToken('[Image #1] ', 1)).toBe('');
+    expect(removeInlineImageToken('Look at [Image #1] ', 1)).toBe('Look at');
+    expect(removeInlineImageToken('[Image #1] hello', 1)).toBe('hello');
+    expect(removeInlineImageToken('Compare [Image #1] and [Image #2] ', 1)).toBe(
+      'Compare and [Image #2] ',
+    );
+    expect(removeInlineImageToken('Compare [Image #1] [Image #2]', 1)).toBe('Compare [Image #2]');
+    expect(removeInlineImageToken('Compare [Image #1] [Image #2]', 2)).toBe('Compare [Image #1]');
+    expect(removeInlineImageToken('Line 1\n[Image #1] \nLine 2', 1)).toBe('Line 1\n\nLine 2');
+    expect(removeInlineImageToken('Check [Image #10] and [Image #1]', 1)).toBe('Check [Image #10] and');
+  });
+
+  it('removes a deleted [Image #N] token and renumbers higher image tokens sequentially', () => {
+    expect(
+      removeAndRenumberImageToken('Compare [Image #1] and [Image #2] with [Image #3]', 1),
+    ).toBe('Compare and [Image #1] with [Image #2]');
+    expect(
+      removeAndRenumberImageToken('Compare [Image #1] and [Image #2] with [Image #3]', 2),
+    ).toBe('Compare [Image #1] and with [Image #2]');
+    expect(
+      removeAndRenumberImageToken('Compare [Image #1] and [Image #2] with [Image #3]', 3),
+    ).toBe('Compare [Image #1] and [Image #2] with');
   });
 });

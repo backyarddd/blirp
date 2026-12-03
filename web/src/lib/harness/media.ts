@@ -137,3 +137,93 @@ export function fetchSessionMedia(sessionId: string, filePath: string): Promise<
   }
   return task;
 }
+
+export type UserTextSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'image_ref'; index: number; label: string; path: string | null };
+
+const INLINE_IMAGE_TOKEN_RE = /\[Image #(\d+)\]/g;
+
+/**
+ * Split user message text into plain text and inline `[Image #N]` reference segments,
+ * resolving each 1-based `#N` strictly against image attachments.
+ */
+export function parseInlineImageTokens(
+  text: string,
+  attachments: readonly string[],
+): UserTextSegment[] {
+  if (!text) return [];
+  const imageAttachments = attachments.filter((a) => mediaKindFromPath(a) === 'image');
+  const out: UserTextSegment[] = [];
+  let cursor = 0;
+
+  for (const m of text.matchAll(INLINE_IMAGE_TOKEN_RE)) {
+    const start = m.index ?? 0;
+    if (start > cursor) {
+      out.push({ kind: 'text', text: text.slice(cursor, start) });
+    }
+    const index = Number(m[1]);
+    const path = index >= 1 ? (imageAttachments[index - 1] ?? null) : null;
+    out.push({
+      kind: 'image_ref',
+      index,
+      label: m[0],
+      path,
+    });
+    cursor = start + m[0].length;
+  }
+
+  if (cursor < text.length) {
+    out.push({ kind: 'text', text: text.slice(cursor) });
+  }
+  return out;
+}
+
+/**
+ * Insert an inline token (such as `[Image #1]`) at `caret`, padding with single
+ * spaces as needed and returning the updated text and next caret offset.
+ */
+export function insertInlineToken(
+  draft: string,
+  caret: number,
+  token: string,
+): { text: string; caret: number } {
+  const pos = Math.min(Math.max(0, caret), draft.length);
+  const before = draft.slice(0, pos);
+  const after = draft.slice(pos);
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const trail = after.length === 0 || !/^\s/.test(after) ? ' ' : '';
+  const prefix = `${before}${lead}${token}${trail}`;
+  return { text: `${prefix}${after}`, caret: prefix.length };
+}
+
+/**
+ * Remove `[Image #N]` tokens from a draft without mangling newlines or leaving
+ * duplicate/stray horizontal spaces around the removed token.
+ */
+export function removeInlineImageToken(draft: string, imageIndex: number): string {
+  const escaped = String(imageIndex).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`([ \\t]*)\\[Image #${escaped}\\]([ \\t]*)`, 'g');
+  return draft.replace(
+    re,
+    (match: string, beforeSpace: string, afterSpace: string, offset: number, full: string) => {
+      const prevChar = offset > 0 ? full[offset - 1] : '';
+      const nextChar = offset + match.length < full.length ? full[offset + match.length] : '';
+      if (prevChar === '' || prevChar === '\n' || prevChar === '\r') return '';
+      if (nextChar === '' || nextChar === '\n' || nextChar === '\r') return '';
+      return beforeSpace.length > 0 || afterSpace.length > 0 ? ' ' : '';
+    },
+  );
+}
+
+/**
+ * Remove `[Image #removedIndex]` and decrement every `[Image #k]` with `k > removedIndex`
+ * to `[Image #(k - 1)]`.
+ */
+export function removeAndRenumberImageToken(draft: string, removedIndex: number): string {
+  const without = removeInlineImageToken(draft, removedIndex);
+  return without.replace(INLINE_IMAGE_TOKEN_RE, (match: string, num: string) => {
+    const n = Number(num);
+    return n > removedIndex ? `[Image #${n - 1}]` : match;
+  });
+}

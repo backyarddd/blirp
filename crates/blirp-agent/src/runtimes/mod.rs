@@ -84,6 +84,8 @@ pub struct RuntimeTurnRequest {
     pub permission_mode: PermissionMode,
     pub external_session_id: Option<String>,
     pub extra_env: Vec<(String, String)>,
+    pub attachments: Vec<String>,
+    pub blirp_home: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -506,11 +508,109 @@ pub(crate) async fn write_json_line(
     Ok(())
 }
 
+const MAX_RUNTIME_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+fn runtime_image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn is_image_attachment_path(raw: &str) -> bool {
+    let Some(ext) = Path::new(raw).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "bmp" | "svg"
+    )
+}
+
+/// Safely validate and canonicalize a local image attachment confined to `cwd`
+/// or `<blirp_home>/uploads/<session_id>/` without reading the file contents.
+pub(crate) fn resolve_runtime_image_attachment(
+    cwd: &Path,
+    blirp_home: &Path,
+    session_id: &str,
+    raw: &str,
+) -> Option<(PathBuf, &'static str)> {
+    let p = Path::new(raw);
+    if !crate::policy::is_safe_local_target(p) {
+        return None;
+    }
+    let resolved_raw = crate::policy::resolve_against_cwd(cwd, p);
+    let resolved = dunce::canonicalize(&resolved_raw).ok()?;
+    let cwd_root = dunce::canonicalize(cwd).ok();
+    let upload_root = Paths::at(blirp_home)
+        .session_uploads_dir(session_id)
+        .ok()
+        .and_then(|d| dunce::canonicalize(d).ok());
+    let resolved_key = blirp_core::paths::path_key(&resolved);
+    let allowed = [&cwd_root, &upload_root].into_iter().any(|root| {
+        root.as_ref()
+            .is_some_and(|r| resolved_key.starts_with(blirp_core::paths::path_key(r)))
+    });
+    if !allowed {
+        return None;
+    }
+    let media_type = runtime_image_media_type(&resolved)?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_RUNTIME_IMAGE_ATTACHMENT_BYTES {
+        return None;
+    }
+    Some((resolved, media_type))
+}
+
+/// Safely resolve and base64-encode a local image attachment for runtime requests.
+pub(crate) fn load_runtime_image_attachment(
+    cwd: &Path,
+    blirp_home: &Path,
+    session_id: &str,
+    raw: &str,
+) -> Option<(PathBuf, &'static str, String)> {
+    let (resolved, media_type) =
+        resolve_runtime_image_attachment(cwd, blirp_home, session_id, raw)?;
+    let bytes = std::fs::read(&resolved).ok()?;
+    Some((resolved, media_type, data_encoding::BASE64.encode(&bytes)))
+}
+
+/// Append a normalized attachment listing to a prompt when attachments are present.
+pub(crate) fn format_prompt_with_attachments(prompt: &str, attachments: &[String]) -> String {
+    if attachments.is_empty() {
+        return prompt.to_string();
+    }
+    let mut out = String::from(prompt);
+    out.push_str("\n\nAttached files:\n");
+    let mut img_idx = 0usize;
+    for att in attachments {
+        if is_image_attachment_path(att) {
+            img_idx += 1;
+            out.push_str(&format!("- [Image #{img_idx}]: {att}\n"));
+        } else {
+            out.push_str(&format!("- {att}\n"));
+        }
+    }
+    out
+}
+
 /// Classify a runtime tool name into a canonical `ToolCategory`.
 pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("mcp__") || lower.contains("mcp") {
         return ToolCategory::Mcp;
+    }
+    if lower.contains("subagent")
+        || lower == "agent"
+        || lower == "task"
+        || lower == "invoke_subagent"
+        || lower == "spawn_subagent"
+    {
+        return ToolCategory::Agent;
     }
     if lower.contains("todo") || lower.contains("plan") {
         return ToolCategory::Plan;
@@ -2059,6 +2159,105 @@ mod tests {
         assert_eq!(
             claude_info.detail.as_deref(),
             Some("Binary found on PATH, but `--version` failed")
+        );
+    }
+
+    #[test]
+    fn runtime_image_attachment_confinement_allows_cwd_and_session_uploads_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("workspace");
+        let blirp_home = dir.path().join("blirp_home");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let session_id = "sess_alpha";
+        let other_session_id = "sess_beta";
+        let session_upload_dir = Paths::at(&blirp_home)
+            .session_uploads_dir(session_id)
+            .unwrap();
+        let other_upload_dir = Paths::at(&blirp_home)
+            .session_uploads_dir(other_session_id)
+            .unwrap();
+        std::fs::create_dir_all(&session_upload_dir).unwrap();
+        std::fs::create_dir_all(&other_upload_dir).unwrap();
+
+        let png = b"\x89PNG\r\n\x1a\nhello";
+        let in_cwd = cwd.join("shot.png");
+        let in_uploads = session_upload_dir.join("uploaded.png");
+        let in_other_uploads = other_upload_dir.join("secret.png");
+        let in_outside = outside_dir.join("outside.png");
+        let in_parent = dir.path().join("parent.png");
+        std::fs::write(&in_cwd, png).unwrap();
+        std::fs::write(&in_uploads, png).unwrap();
+        std::fs::write(&in_other_uploads, png).unwrap();
+        std::fs::write(&in_outside, png).unwrap();
+        std::fs::write(&in_parent, png).unwrap();
+
+        // 1. Image inside cwd is allowed (relative and absolute).
+        let (res_rel, mime_rel) =
+            resolve_runtime_image_attachment(&cwd, &blirp_home, session_id, "shot.png").unwrap();
+        assert_eq!(res_rel, dunce::canonicalize(&in_cwd).unwrap());
+        assert_eq!(mime_rel, "image/png");
+        let (_, _, b64) =
+            load_runtime_image_attachment(&cwd, &blirp_home, session_id, "shot.png").unwrap();
+        assert_eq!(b64, data_encoding::BASE64.encode(png));
+
+        // 2. Image inside this session's upload directory is allowed.
+        let (res_up, mime_up) = resolve_runtime_image_attachment(
+            &cwd,
+            &blirp_home,
+            session_id,
+            &in_uploads.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(res_up, dunce::canonicalize(&in_uploads).unwrap());
+        assert_eq!(mime_up, "image/png");
+
+        // 3. Image in another session's upload directory is rejected.
+        assert!(
+            resolve_runtime_image_attachment(
+                &cwd,
+                &blirp_home,
+                session_id,
+                &in_other_uploads.to_string_lossy(),
+            )
+            .is_none()
+        );
+
+        // 4. Relative traversal outside cwd is rejected.
+        assert!(
+            resolve_runtime_image_attachment(&cwd, &blirp_home, session_id, "../parent.png")
+                .is_none()
+        );
+        assert!(
+            resolve_runtime_image_attachment(
+                &cwd,
+                &blirp_home,
+                session_id,
+                "../outside/outside.png",
+            )
+            .is_none()
+        );
+
+        // 5. Arbitrary absolute path outside cwd and session uploads is rejected.
+        assert!(
+            resolve_runtime_image_attachment(
+                &cwd,
+                &blirp_home,
+                session_id,
+                &in_outside.to_string_lossy(),
+            )
+            .is_none()
+        );
+        assert!(
+            load_runtime_image_attachment(
+                &cwd,
+                &blirp_home,
+                session_id,
+                &in_outside.to_string_lossy(),
+            )
+            .is_none()
         );
     }
 }

@@ -28,7 +28,7 @@ use crate::tools::{SubagentRequest, SubagentSpawner, ToolRegistry};
 use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CrossModelReviewResponse,
-    DiffLineKind, EffortLevel, EngineKind, HarnessClientMessage, HarnessEvent,
+    DiffLineKind, EffortLevel, EngineKind, EventKind, HarnessClientMessage, HarnessEvent,
     HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProvidersOverview,
     RevertCheckpointResponse, RewindRequest, RewindResponse, SequencedHarnessEvent, ServerEvent,
     Session, SessionDiff, SessionDiffFile, SessionOrigin, SessionStatus, SwitchMode,
@@ -44,7 +44,8 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const RING_BUFFER_CAPACITY: usize = 4096;
-const BROADCAST_CAPACITY: usize = 512;
+const REPLAY_RING_CAPACITY: usize = 8192;
+const BROADCAST_CAPACITY: usize = 2048;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -99,6 +100,7 @@ struct SessionRuntimeState {
     subagent_ids: Vec<String>,
     active_subagents: usize,
     next_seq: i64,
+    snapshot_events: VecDeque<SequencedHarnessEvent>,
     ring: VecDeque<SequencedHarnessEvent>,
 }
 
@@ -138,6 +140,50 @@ fn reconstruct_events_from_turns(store: &Store, session_id: &str) -> Vec<Sequenc
     let Ok(turns) = store.list_harness_turns(session_id) else {
         return Vec::new();
     };
+    const MAX_EVENT_PAGES: usize = 50;
+    let mut attachments_by_turn_seq: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut legacy_user_attachments: Vec<Vec<String>> = Vec::new();
+    let mut after_seq: i64 = -1;
+    for _ in 0..MAX_EVENT_PAGES {
+        let Ok((events, next_after)) = store.events_page(session_id, after_seq, 500) else {
+            break;
+        };
+        if events.is_empty() {
+            break;
+        }
+        for ev in events {
+            if ev.kind != EventKind::User {
+                continue;
+            }
+            let attachments: Vec<String> = ev
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("attachments"))
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(turn_seq) = ev
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("turn_seq"))
+                .and_then(serde_json::Value::as_i64)
+            {
+                attachments_by_turn_seq.insert(turn_seq, attachments);
+            } else {
+                legacy_user_attachments.push(attachments);
+            }
+        }
+        match next_after {
+            Some(next) if next > after_seq => after_seq = next,
+            _ => break,
+        }
+    }
+    let mut legacy_idx = 0usize;
     let mut out = Vec::new();
     let mut seq: i64 = 1;
     let mut push = |ts: i64, event: HarnessEvent| {
@@ -153,15 +199,25 @@ fn reconstruct_events_from_turns(store: &Store, session_id: &str) -> Vec<Sequenc
         let ts = turn.created_at;
         match msg.role {
             CanonicalRole::User => {
+                let attachments = if let Some(atts) = attachments_by_turn_seq.get(&turn.turn_seq) {
+                    atts.clone()
+                } else {
+                    let fallback = legacy_user_attachments
+                        .get(legacy_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    legacy_idx += 1;
+                    fallback
+                };
                 let text = msg.plain_text();
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() || !attachments.is_empty() {
                     push(
                         ts,
                         HarnessEvent::UserMessage {
                             turn_id,
                             turn_seq: Some(turn.turn_seq),
                             text,
-                            attachments: Vec::new(),
+                            attachments,
                         },
                     );
                 }
@@ -293,7 +349,9 @@ impl LiveHarnessSession {
         };
         let history = reconstruct_events_from_turns(store, &session.id);
         let next_seq = history.last().map_or(1, |e| e.seq.saturating_add(1));
-        let mut ring = VecDeque::with_capacity(RING_BUFFER_CAPACITY);
+        let mut snapshot_events = VecDeque::with_capacity(RING_BUFFER_CAPACITY);
+        snapshot_events.extend(history.iter().cloned());
+        let mut ring = VecDeque::with_capacity(REPLAY_RING_CAPACITY);
         ring.extend(history);
         Self {
             session_id: session.id.clone(),
@@ -314,6 +372,7 @@ impl LiveHarnessSession {
                 subagent_ids: Vec::new(),
                 active_subagents: 0,
                 next_seq,
+                snapshot_events,
                 ring,
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
@@ -329,7 +388,8 @@ impl LiveHarnessSession {
         self.events_tx.subscribe()
     }
 
-    /// Push a [`HarnessEvent`] into the 4096-entry ring buffer and broadcast it.
+    /// Push a [`HarnessEvent`] into the replay ring buffer, coalesce streaming
+    /// deltas into `snapshot_events`, and broadcast it.
     pub fn emit(&self, event: HarnessEvent) -> SequencedHarnessEvent {
         let entry = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -340,10 +400,83 @@ impl LiveHarnessSession {
                 ts: blirp_core::now_ms(),
                 event,
             };
-            if st.ring.len() >= RING_BUFFER_CAPACITY {
+            if st.ring.len() >= REPLAY_RING_CAPACITY {
                 let _ = st.ring.pop_front();
             }
             st.ring.push_back(entry.clone());
+
+            let coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
+                (
+                    Some(SequencedHarnessEvent {
+                        seq: back_seq,
+                        ts: back_ts,
+                        event:
+                            HarnessEvent::TextDelta {
+                                turn_id: t1,
+                                text: existing,
+                            },
+                    }),
+                    HarnessEvent::TextDelta {
+                        turn_id: t2,
+                        text: delta,
+                    },
+                ) if t1 == t2 => {
+                    existing.push_str(delta);
+                    *back_seq = entry.seq;
+                    *back_ts = entry.ts;
+                    true
+                }
+                (
+                    Some(SequencedHarnessEvent {
+                        seq: back_seq,
+                        ts: _,
+                        event:
+                            HarnessEvent::ThinkingDelta {
+                                turn_id: t1,
+                                text: existing,
+                            },
+                    }),
+                    HarnessEvent::ThinkingDelta {
+                        turn_id: t2,
+                        text: delta,
+                    },
+                ) if t1 == t2 => {
+                    existing.push_str(delta);
+                    *back_seq = entry.seq;
+                    true
+                }
+                (
+                    Some(SequencedHarnessEvent {
+                        seq: back_seq,
+                        ts: back_ts,
+                        event:
+                            HarnessEvent::ToolOutputDelta {
+                                turn_id: t1,
+                                call_id: c1,
+                                stream: s1,
+                                chunk: existing,
+                            },
+                    }),
+                    HarnessEvent::ToolOutputDelta {
+                        turn_id: t2,
+                        call_id: c2,
+                        stream: s2,
+                        chunk: delta,
+                    },
+                ) if t1 == t2 && c1 == c2 && s1 == s2 => {
+                    existing.push_str(delta);
+                    *back_seq = entry.seq;
+                    *back_ts = entry.ts;
+                    true
+                }
+                _ => false,
+            };
+            if !coalesced {
+                if st.snapshot_events.len() >= RING_BUFFER_CAPACITY {
+                    let _ = st.snapshot_events.pop_front();
+                }
+                st.snapshot_events.push_back(entry.clone());
+            }
             entry
         };
         let _ = self.events_tx.send(entry.clone());
@@ -361,7 +494,7 @@ impl LiveHarnessSession {
         let pending_approvals = self.gate.pending_approvals();
         let (events, last_seq, queued_prompts, subagent_ids) = {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let events: Vec<SequencedHarnessEvent> = st.ring.iter().cloned().collect();
+            let events: Vec<SequencedHarnessEvent> = st.snapshot_events.iter().cloned().collect();
             let last_seq = st.next_seq.saturating_sub(1);
             let queued_prompts: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
             let subagent_ids = st.subagent_ids.clone();
@@ -1208,6 +1341,8 @@ impl HarnessManager {
             let rebuilt = reconstruct_events_from_turns(&self.store, session_id);
             {
                 let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.snapshot_events.clear();
+                st.snapshot_events.extend(rebuilt.iter().cloned());
                 st.ring.clear();
                 let rebuilt_next = rebuilt.last().map_or(1, |e| e.seq.saturating_add(1));
                 st.ring.extend(rebuilt);
@@ -1448,6 +1583,8 @@ impl HarnessManager {
                             system_prompt: None,
                             external_session_id: None,
                             extra_env: Vec::new(),
+                            attachments: Vec::new(),
+                            blirp_home: self.paths.home().to_path_buf(),
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -1746,11 +1883,14 @@ impl HarnessManager {
                             Some(h) if !h.trim().is_empty() => format!("{h}\n\n{}", queued.text),
                             _ => queued.text,
                         };
-                        let runtime_system = if inject_memory && external_session_id.is_none() {
-                            render_project_memory_block(&mgr.store, &cfg, &live.project_id)
-                        } else {
-                            None
-                        };
+                        let runtime_system = build_runtime_system_prompt(
+                            &mgr.store,
+                            &cfg,
+                            &live.project_id,
+                            &live.cwd,
+                            mgr.paths.home(),
+                            inject_memory,
+                        );
                         let res = engine
                             .run_turn(
                                 &cfg,
@@ -1766,6 +1906,8 @@ impl HarnessManager {
                                     system_prompt: runtime_system,
                                     external_session_id,
                                     extra_env: Vec::new(),
+                                    attachments: queued.attachments,
+                                    blirp_home: mgr.paths.home().to_path_buf(),
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -2078,9 +2220,18 @@ impl HarnessManager {
                                     effort: EffortLevel::Medium,
                                     permission_mode: child_mode,
                                     prompt,
-                                    system_prompt: None,
+                                    system_prompt: build_runtime_system_prompt(
+                                        &mgr.store,
+                                        &cfg,
+                                        &parent.project_id,
+                                        &child_cwd,
+                                        mgr.paths.home(),
+                                        false,
+                                    ),
                                     external_session_id: None,
                                     extra_env: Vec::new(),
+                                    attachments: Vec::new(),
+                                    blirp_home: mgr.paths.home().to_path_buf(),
                                 },
                                 parent.gate.clone(),
                                 tx,
@@ -2115,6 +2266,27 @@ impl HarnessManager {
             });
         }
     }
+}
+
+fn build_runtime_system_prompt(
+    store: &Store,
+    config: &Config,
+    project_id: &str,
+    cwd: &Path,
+    blirp_home: &Path,
+    inject_memory: bool,
+) -> Option<String> {
+    let mut sections = Vec::new();
+    if inject_memory && let Some(mem_block) = render_project_memory_block(store, config, project_id)
+    {
+        sections.push(mem_block);
+    }
+    sections.extend(crate::skills::render_blirp_context_sections(
+        cwd,
+        Some(blirp_home),
+        true,
+    ));
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
 fn render_session_diff_for_review(diff: &SessionDiff) -> String {
@@ -2519,5 +2691,209 @@ mod tests {
             (ApprovalDecision::AllowOnce, Some("Yes, proceed".into()))
         );
         assert!(mgr.attention_items().is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_coalesces_streaming_deltas_without_evicting_user_message() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+
+        let user_ev = live.emit(HarnessEvent::UserMessage {
+            turn_id: "t1".into(),
+            turn_seq: Some(0),
+            text: "Explain this codebase".into(),
+            attachments: vec!["shot.png".into()],
+        });
+        assert_eq!(user_ev.seq, 1);
+
+        for i in 0..5_000 {
+            live.emit(HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: format!("{i} "),
+            });
+        }
+
+        let snap = live.snapshot(&store).unwrap();
+        let HarnessServerMessage::Snapshot {
+            events, last_seq, ..
+        } = snap
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(last_seq, 5_001);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0].event,
+            HarnessEvent::UserMessage {
+                text,
+                attachments,
+                ..
+            } if text == "Explain this codebase" && attachments == &vec!["shot.png".to_string()]
+        ));
+        match &events[1].event {
+            HarnessEvent::TextDelta { turn_id, text } => {
+                assert_eq!(turn_id, "t1");
+                assert!(text.starts_with("0 1 2 "));
+                assert!(text.ends_with("4999 "));
+            }
+            other => panic!("expected coalesced TextDelta, got {other:?}"),
+        }
+        assert_eq!(events[1].seq, 5_001);
+
+        // `replay_since` returns exact incremental raw events without duplication.
+        let replay = live.replay_since(4_998);
+        let HarnessServerMessage::Replay {
+            events: replay_events,
+            last_seq: replay_last,
+        } = replay
+        else {
+            panic!("expected Replay");
+        };
+        assert_eq!(replay_last, 5_001);
+        assert_eq!(replay_events.len(), 3);
+        assert_eq!(replay_events[0].seq, 4_999);
+        assert_eq!(replay_events[1].seq, 5_000);
+        assert_eq!(replay_events[2].seq, 5_001);
+    }
+
+    #[tokio::test]
+    async fn snapshot_coalescing_thinking_delta_preserves_start_ts() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+
+        let first = live.emit(HarnessEvent::ThinkingDelta {
+            turn_id: "t1".into(),
+            text: "Step 1. ".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let second = live.emit(HarnessEvent::ThinkingDelta {
+            turn_id: "t1".into(),
+            text: "Step 2.".into(),
+        });
+        assert!(second.ts > first.ts);
+
+        let snap = live.snapshot(&store).unwrap();
+        let HarnessServerMessage::Snapshot {
+            events, last_seq, ..
+        } = snap
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(last_seq, second.seq);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ts, first.ts);
+        assert_eq!(events[0].seq, second.seq);
+        assert_eq!(
+            events[0].event,
+            HarnessEvent::ThinkingDelta {
+                turn_id: "t1".into(),
+                text: "Step 1. Step 2.".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reconstruct_events_from_turns_aligns_attachments_by_turn_seq_after_rewind() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+
+        let append_user = |turn_seq: i64, text: &str, attachments: &[&str]| {
+            let assigned = store
+                .append_harness_turn(&StoredTurn {
+                    session_id: session.id.clone(),
+                    turn_seq,
+                    segment_id: "seg1".into(),
+                    engine_kind: "native".into(),
+                    provider_id: "anthropic".into(),
+                    model_id: "claude-sonnet-4-6".into(),
+                    role: "user".into(),
+                    canonical_json: serde_json::to_string(&CanonicalMessage::user_text(text))
+                        .unwrap(),
+                    created_at: 1_000 + turn_seq * 10,
+                })
+                .unwrap();
+            let ev_seq = store.next_event_seq(&session.id).unwrap();
+            store
+                .insert_event(blirp_core::model::Event {
+                    session_id: session.id.clone(),
+                    seq: ev_seq,
+                    ts: 1_000 + ev_seq,
+                    kind: EventKind::User,
+                    text: text.to_string(),
+                    meta: Some(serde_json::json!({
+                        "turn_id": format!("t-{ev_seq}"),
+                        "turn_seq": assigned,
+                        "attachments": attachments,
+                    })),
+                })
+                .unwrap();
+        };
+
+        // Initial turns: 0 (user + a.png), 1 (assistant), 2 (user + old.png).
+        append_user(0, "first", &["a.png"]);
+        store
+            .append_harness_turn(&StoredTurn {
+                session_id: session.id.clone(),
+                turn_seq: 1,
+                segment_id: "seg1".into(),
+                engine_kind: "native".into(),
+                provider_id: "anthropic".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                role: "assistant".into(),
+                canonical_json: serde_json::to_string(&CanonicalMessage::assistant_text("reply 1"))
+                    .unwrap(),
+                created_at: 1_010,
+            })
+            .unwrap();
+        append_user(2, "old second", &["old.png"]);
+
+        // Rewind to turn_seq 1 (removes turn 2 from harness_turns; events table keeps history).
+        mgr.rewind_session(
+            &session.id,
+            RewindRequest {
+                target_turn_seq: 1,
+                restore_code: false,
+                restore_chat: true,
+                fork: false,
+            },
+        )
+        .unwrap();
+
+        // Append a new turn at turn_seq 2 with a different attachment.
+        append_user(2, "new second", &["new.png"]);
+
+        let events = reconstruct_events_from_turns(&store, &session.id);
+        let user_msgs: Vec<(Option<i64>, String, Vec<String>)> = events
+            .into_iter()
+            .filter_map(|e| match e.event {
+                HarnessEvent::UserMessage {
+                    turn_seq,
+                    text,
+                    attachments,
+                    ..
+                } => Some((turn_seq, text, attachments)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            user_msgs,
+            vec![
+                (Some(0), "first".to_string(), vec!["a.png".to_string()]),
+                (
+                    Some(2),
+                    "new second".to_string(),
+                    vec!["new.png".to_string()]
+                ),
+            ]
+        );
     }
 }

@@ -1085,14 +1085,19 @@
           {:else}
             <ul class="sub-list">
               {#each stream.subagents as sub (sub.id)}
-                {@const known = app.sessionById.get(sub.id)}
+                {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
+                {@const status = known?.status ?? sub.status}
                 <li class="sub-item">
                   <Bot size={13} class="faint" aria-hidden="true" />
                   <div class="sub-info">
                     <span class="small ellipsis">{known?.title ?? sub.role}</span>
-                    <span class="faint mono small">{known?.status ?? sub.status}</span>
+                    <span class="faint mono small">{status}</span>
                   </div>
-                  <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>Open</button>
+                  {#if sub.kind === 'session'}
+                    <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>Open</button>
+                  {:else}
+                    <span class="badge mono small sub-status st-{status}">{status}</span>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -1644,6 +1649,23 @@
     flex: 1;
     min-width: 0;
     display: grid;
+  }
+  .sub-status {
+    flex: none;
+  }
+  .sub-status.st-working,
+  .sub-status.st-starting {
+    background: var(--working-bg);
+    color: var(--working);
+  }
+  .sub-status.st-completed,
+  .sub-status.st-idle {
+    background: var(--completed-bg);
+    color: var(--completed);
+  }
+  .sub-status.st-failed {
+    background: var(--failed-bg);
+    color: var(--failed);
   }
 
   /* Details */

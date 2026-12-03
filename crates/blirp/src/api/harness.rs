@@ -729,6 +729,7 @@ async fn session_mentions(
         .await;
     }
     let store = s.store.clone();
+    let blirp_home = s.paths.home().to_path_buf();
     let query_lower =
         q.q.as_deref()
             .map(str::trim)
@@ -750,7 +751,7 @@ async fn session_mentions(
             });
         }
 
-        for skill in blirp_agent::skills::discover_skills(&cwd) {
+        for skill in blirp_agent::skills::discover_skills_in(&cwd, Some(&blirp_home)) {
             if query_lower.is_empty()
                 || skill.name.to_ascii_lowercase().contains(&query_lower)
                 || skill
@@ -819,12 +820,16 @@ async fn session_commands(
         .await;
     }
     let store = s.store.clone();
+    let blirp_home = s.paths.home().to_path_buf();
     let commands: Vec<CustomCommandItem> = blocking(move || {
         let session = store
             .get_session(&id)?
             .ok_or_else(|| ApiError::not_found("session"))?;
         let cwd = PathBuf::from(&session.cwd);
-        Ok(blirp_agent::skills::discover_custom_commands(&cwd))
+        Ok(blirp_agent::skills::discover_custom_commands_in(
+            &cwd,
+            Some(&blirp_home),
+        ))
     })
     .await?;
     Ok(Json(commands).into_response())
