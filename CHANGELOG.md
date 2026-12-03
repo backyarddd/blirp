@@ -10,6 +10,17 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-03
+
+### Added
+
+- **Interactive Grid View for live harness sessions**: live Native and headless-runtime tiles in Grid View now render full scrollable execution streams with their own compact chat composer, model/effort/permission controls, queue strip, and full-pane overlay inspector drawer instead of static summary cards, while sharing a single provider overview fetch across tiles and keeping drag-to-reorder, context menus, maximize, and PTY terminal tiles intact.
+
+### Fixed
+
+- **Server-side queued prompt removal and steering**: added `remove_queued_prompt` and `steer_queued_prompt` WebSocket client messages and authoritative `queue_updated` daemon events (emitted atomically under the session state lock) so removing or steering a queued prompt mutates the daemon queue directly without re-sending duplicate `send_prompt` turns. Runtime steering promotes the prompt to the front of the queue and cancels the active turn; Native mid-turn steering preserves image/file attachments and continues the ReAct loop when a turn ends without tool calls so steered prompts are never stranded.
+- **Stable stream scroll pinning on send and resize**: sending a prompt now re-pins and scrolls the execution stream to the latest message; `HarnessStream` observes both the viewport and inner stream container with `ResizeObserver`, disables browser `overflow-anchor` jumps, and preserves bottom pinning across composer, queue strip, attachment thumbnail, markdown, and thinking-block height changes without fighting manual upward scrolling.
+
 ## [0.5.2] - 2026-12-03
 
 ### Added
@@ -577,7 +588,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/backyarddd/blirp/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/backyarddd/blirp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/backyarddd/blirp/compare/v0.4.1...v0.5.0
