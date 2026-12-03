@@ -8,6 +8,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ use blirp_core::model::{
 use blirp_core::paths::Paths;
 use blirp_core::proc_tree::ProcessTree;
 use blirp_core::process;
+use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -703,8 +705,360 @@ fn runtime_model(
     }
 }
 
+const CLI_MODELS_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const OPENCODE_MAX_MODELS: usize = 80;
+
+fn is_offline_or_test() -> bool {
+    cfg!(test) || std::env::var_os("BLIRP_LOOPBACK_ONLY").is_some_and(|v| v == "1")
+}
+
+fn is_cache_fresh(path: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < ttl)
+}
+
+fn read_cached_models(path: &Path) -> Option<Vec<ModelSpec>> {
+    let bytes = std::fs::read(path).ok()?;
+    let models: Vec<ModelSpec> = serde_json::from_slice(&bytes).ok()?;
+    (!models.is_empty()).then_some(models)
+}
+
+fn write_cached_models(path: &Path, models: &[ModelSpec]) {
+    let Ok(bytes) = serde_json::to_vec(models) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::debug!(path = %parent.display(), error = %e, "failed to create cli models cache dir");
+        return;
+    }
+    let suffix = match blirp_core::random_hex::<8>() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e, "failed to generate cli models cache temp suffix");
+            return;
+        }
+    };
+    let tmp = path.with_extension(format!("{suffix}.tmp"));
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::debug!(path = %path.display(), error = %e, "failed to atomically write cli models cache");
+    }
+}
+
+fn adapt_catalog_models(provider_id: &str, catalog: &[ModelSpec]) -> Vec<ModelSpec> {
+    catalog
+        .iter()
+        .map(|m| ModelSpec {
+            provider_id: provider_id.to_string(),
+            model_id: m.model_id.clone(),
+            display_name: m.display_name.clone(),
+            engine_kind: EngineKind::Runtime,
+            context_limit: m.context_limit,
+            max_output_tokens: m.max_output_tokens,
+            pricing: zero_pricing(),
+            supports_tools: m.supports_tools,
+            supports_vision: m.supports_vision,
+            supports_cache: m.supports_cache,
+            effort_levels: m.effort_levels.clone(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CodexModelsCacheFile {
+    Wrapped { models: Vec<CodexCachedModel> },
+    Direct(Vec<CodexCachedModel>),
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexCachedModel {
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    context_window: Option<i64>,
+    #[serde(default)]
+    max_output_tokens: Option<i64>,
+    #[serde(default)]
+    supported_reasoning_levels: Vec<CodexReasoningLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CodexReasoningLevel {
+    Str(String),
+    Obj { effort: String },
+}
+
+fn parse_effort_name(raw: &str) -> Option<EffortLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => Some(EffortLevel::Low),
+        "medium" => Some(EffortLevel::Medium),
+        "high" => Some(EffortLevel::High),
+        "xhigh" | "extra_high" | "extra-high" => Some(EffortLevel::Xhigh),
+        _ => None,
+    }
+}
+
+/// Parse Codex CLI's local `models_cache.json`, filtering out hidden entries
+/// (`visibility == "hide"`) and mapping slug, display name, context window, and
+/// supported reasoning levels into [`ModelSpec`]s.
+pub(crate) fn parse_codex_models_cache(text: &str) -> Vec<ModelSpec> {
+    let Ok(parsed) = serde_json::from_str::<CodexModelsCacheFile>(text) else {
+        return Vec::new();
+    };
+    let raw_models = match parsed {
+        CodexModelsCacheFile::Wrapped { models } => models,
+        CodexModelsCacheFile::Direct(models) => models,
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in raw_models {
+        if entry
+            .visibility
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+        {
+            continue;
+        }
+        let slug = entry.slug.trim();
+        if slug.is_empty() || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let display = entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug);
+        let context_limit = entry.context_window.filter(|&n| n > 0).unwrap_or(400_000);
+        let max_output = entry
+            .max_output_tokens
+            .filter(|&n| n > 0)
+            .unwrap_or(128_000);
+        let mut efforts = Vec::new();
+        for lvl in &entry.supported_reasoning_levels {
+            let name = match lvl {
+                CodexReasoningLevel::Str(s) => s.as_str(),
+                CodexReasoningLevel::Obj { effort } => effort.as_str(),
+            };
+            if let Some(e) = parse_effort_name(name)
+                && !efforts.contains(&e)
+            {
+                efforts.push(e);
+            }
+        }
+        if efforts.is_empty() {
+            efforts = all_efforts();
+        }
+        out.push(runtime_model(
+            "codex",
+            slug,
+            display,
+            context_limit,
+            max_output,
+            efforts,
+        ));
+    }
+    out
+}
+
+fn load_codex_models_from_cache() -> Vec<ModelSpec> {
+    if is_offline_or_test() {
+        return Vec::new();
+    }
+    let base = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| blirp_core::paths::user_home().map(|h| h.join(".codex")));
+    let Some(path) = base.map(|d| d.join("models_cache.json")) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| parse_codex_models_cache(&text))
+        .unwrap_or_default()
+}
+
+/// Parse `agy models` stdout (`<model_id>\t<display_name>` lines), skipping
+/// status headers such as `"Fetching available models..."`.
+pub(crate) fn parse_agy_models_output(text: &str) -> Vec<ModelSpec> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((raw_id, raw_label)) = line.split_once('\t') else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let label = raw_label.trim();
+        let display = if label.is_empty() { id } else { label };
+        out.push(runtime_model(
+            "antigravity",
+            id,
+            display,
+            200_000,
+            32_000,
+            vec![EffortLevel::Medium, EffortLevel::High],
+        ));
+    }
+    out
+}
+
+fn probe_agy_models(paths: &Paths, binary_path: &Path, force_refresh: bool) -> Vec<ModelSpec> {
+    if is_offline_or_test() {
+        return Vec::new();
+    }
+    let cache_path = paths.home().join("cache").join("agy_models.json");
+    if !force_refresh
+        && is_cache_fresh(&cache_path, CLI_MODELS_CACHE_TTL)
+        && let Some(models) = read_cached_models(&cache_path)
+    {
+        return models;
+    }
+    if let Ok(cmd) = wrap_for_platform(binary_path, vec!["models".into()]) {
+        let mut std_cmd = cmd.std_command();
+        for var in STRIP_ENV_VARS {
+            std_cmd.env_remove(var);
+        }
+        if let Ok(out) = process::run(std_cmd, Duration::from_secs(8), 256 * 1024)
+            && out.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let models = parse_agy_models_output(&text);
+            if !models.is_empty() {
+                write_cached_models(&cache_path, &models);
+                return models;
+            }
+        }
+    }
+    read_cached_models(&cache_path).unwrap_or_default()
+}
+
+/// Parse `opencode models` stdout (`<provider/model>` lines), trimming blanks
+/// and capping at 80 models.
+pub(crate) fn parse_opencode_models_output(text: &str) -> Vec<ModelSpec> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.contains('\x1b') || line.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let Some((provider, model)) = line.split_once('/') else {
+            continue;
+        };
+        if provider.is_empty() || model.is_empty() || !seen.insert(line.to_string()) {
+            continue;
+        }
+        out.push(runtime_model(
+            "opencode",
+            line,
+            line,
+            200_000,
+            32_000,
+            vec![EffortLevel::Medium, EffortLevel::High],
+        ));
+        if out.len() >= OPENCODE_MAX_MODELS {
+            break;
+        }
+    }
+    out
+}
+
+fn probe_opencode_models(paths: &Paths, binary_path: &Path, force_refresh: bool) -> Vec<ModelSpec> {
+    if is_offline_or_test() {
+        return Vec::new();
+    }
+    let cache_path = paths.home().join("cache").join("opencode_models.json");
+    if !force_refresh
+        && is_cache_fresh(&cache_path, CLI_MODELS_CACHE_TTL)
+        && let Some(models) = read_cached_models(&cache_path)
+    {
+        return models;
+    }
+    if let Ok(cmd) = wrap_for_platform(binary_path, vec!["models".into()]) {
+        let mut std_cmd = cmd.std_command();
+        for var in STRIP_ENV_VARS {
+            std_cmd.env_remove(var);
+        }
+        if let Ok(out) = process::run(std_cmd, Duration::from_secs(6), 512 * 1024)
+            && out.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let models = parse_opencode_models_output(&text);
+            if !models.is_empty() {
+                write_cached_models(&cache_path, &models);
+                return models;
+            }
+        }
+    }
+    read_cached_models(&cache_path).unwrap_or_default()
+}
+
 fn codex_models() -> Vec<ModelSpec> {
     vec![
+        runtime_model(
+            "codex",
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol",
+            1_050_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-6.2-astra",
+            "GPT-6.2 Astra",
+            1_050_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-6.1-terra",
+            "GPT-6.1 Terra",
+            1_050_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-6.1-sol",
+            "GPT-6.1 Sol",
+            1_050_000,
+            128_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "codex",
+            "gpt-6-astra",
+            "GPT-6 Astra",
+            1_050_000,
+            128_000,
+            all_efforts(),
+        ),
         runtime_model(
             "codex",
             "gpt-5.4",
@@ -717,14 +1071,6 @@ fn codex_models() -> Vec<ModelSpec> {
             "codex",
             "gpt-5.3-codex",
             "GPT-5.3 Codex",
-            400_000,
-            128_000,
-            all_efforts(),
-        ),
-        runtime_model(
-            "codex",
-            "gpt-5-codex",
-            "GPT-5 Codex",
             400_000,
             128_000,
             all_efforts(),
@@ -745,9 +1091,49 @@ fn claude_code_models() -> Vec<ModelSpec> {
     vec![
         runtime_model(
             "claude_code",
+            "claude-opus-5-5",
+            "Claude Opus 5.5",
+            1_000_000,
+            64_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5",
+            1_000_000,
+            64_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-fable-5-2",
+            "Claude Fable 5.2",
+            1_000_000,
+            64_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-opus-5",
+            "Claude Opus 5",
+            1_000_000,
+            64_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
+            "claude-opus-4-7",
+            "Claude Opus 4.7",
+            1_000_000,
+            64_000,
+            all_efforts(),
+        ),
+        runtime_model(
+            "claude_code",
             "claude-opus-4-6",
             "Claude Opus 4.6",
-            200_000,
+            1_000_000,
             32_000,
             all_efforts(),
         ),
@@ -755,7 +1141,7 @@ fn claude_code_models() -> Vec<ModelSpec> {
             "claude_code",
             "claude-sonnet-4-6",
             "Claude Sonnet 4.6",
-            200_000,
+            1_000_000,
             16_000,
             all_efforts(),
         ),
@@ -774,6 +1160,7 @@ fn acp_models(
     provider_id: &str,
     default_label: &str,
     configured_default: Option<&str>,
+    dynamic_models: Vec<ModelSpec>,
 ) -> Vec<ModelSpec> {
     let mut models = Vec::new();
     if let Some(custom) = configured_default.filter(|m| !m.trim().is_empty()) {
@@ -786,8 +1173,20 @@ fn acp_models(
             vec![EffortLevel::Medium, EffortLevel::High],
         ));
     }
-    if provider_id == "gemini_cli" {
+    let has_dynamic = !dynamic_models.is_empty();
+    for m in dynamic_models {
+        if !models
+            .iter()
+            .any(|existing| existing.model_id == m.model_id)
+        {
+            models.push(m);
+        }
+    }
+    if provider_id == "gemini_cli" && !has_dynamic {
         for (id, label, ctx) in [
+            ("gemini-4-carbon", "Gemini 4 Carbon", 1_000_000),
+            ("gemini-4-argon", "Gemini 4 Argon", 1_000_000),
+            ("gemini-3.7-flash", "Gemini 3.7 Flash", 1_000_000),
             ("gemini-2.5-pro", "Gemini 2.5 Pro", 1_000_000),
             ("gemini-2.5-flash", "Gemini 2.5 Flash", 1_000_000),
         ] {
@@ -870,7 +1269,7 @@ fn detect_codex(config: &Config) -> ProviderInfo {
             None,
             Some("Not logged in — run `codex login`".to_string()),
         ),
-        (true, None) if auth_file => (
+        (true, None) if auth_file && version.is_some() => (
             true,
             ProviderAuthSource::Cli,
             Some("ChatGPT CLI auth".to_string()),
@@ -884,8 +1283,19 @@ fn detect_codex(config: &Config) -> ProviderInfo {
                 ProviderAuthSource::None
             },
             version.as_ref().map(|_| "Codex CLI".to_string()),
-            Some("Installed (login status unavailable)".to_string()),
+            if version.is_some() {
+                Some("Installed (login status unavailable)".to_string())
+            } else {
+                Some("Binary found on PATH, but `--version` failed".to_string())
+            },
         ),
+    };
+
+    let cached_models = load_codex_models_from_cache();
+    let models = if !cached_models.is_empty() {
+        cached_models
+    } else {
+        codex_models()
     };
 
     ProviderInfo {
@@ -901,11 +1311,15 @@ fn detect_codex(config: &Config) -> ProviderInfo {
         supports_oauth: false,
         version,
         detail,
-        models: codex_models(),
+        models,
     }
 }
 
-fn detect_claude_code(paths: &Paths, config: &Config) -> ProviderInfo {
+fn detect_claude_code(
+    paths: &Paths,
+    config: &Config,
+    anthropic_catalog: &[ModelSpec],
+) -> ProviderInfo {
     let cfg = config.providers.get("claude_code");
     let enabled = cfg.is_none_or(|p| p.enabled);
     let binary = cfg.and_then(|p| p.command.as_deref()).unwrap_or("claude");
@@ -943,13 +1357,13 @@ fn detect_claude_code(paths: &Paths, config: &Config) -> ProviderInfo {
             None,
             Some("Not logged in — run `claude login` or set a setup token".to_string()),
         ),
-        (true, None) if has_stored_token => (
+        (true, None) if has_stored_token && version.is_some() => (
             true,
             ProviderAuthSource::Oauth,
             Some("CLAUDE_CODE_OAUTH_TOKEN".to_string()),
             None,
         ),
-        (true, None) if creds_file => (
+        (true, None) if creds_file && version.is_some() => (
             true,
             ProviderAuthSource::Cli,
             Some("Claude CLI login".to_string()),
@@ -963,8 +1377,18 @@ fn detect_claude_code(paths: &Paths, config: &Config) -> ProviderInfo {
                 ProviderAuthSource::None
             },
             version.as_ref().map(|_| "Claude CLI".to_string()),
-            Some("Installed (auth status unavailable)".to_string()),
+            if version.is_some() {
+                Some("Installed (auth status unavailable)".to_string())
+            } else {
+                Some("Binary found on PATH, but `--version` failed".to_string())
+            },
         ),
+    };
+
+    let models = if !anthropic_catalog.is_empty() {
+        adapt_catalog_models("claude_code", anthropic_catalog)
+    } else {
+        claude_code_models()
     };
 
     ProviderInfo {
@@ -980,16 +1404,20 @@ fn detect_claude_code(paths: &Paths, config: &Config) -> ProviderInfo {
         supports_oauth: false,
         version,
         detail,
-        models: claude_code_models(),
+        models,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_acp_provider(
     id: &str,
     display_name: &str,
     default_binary: &str,
     default_model_label: &str,
+    paths: &Paths,
     config: &Config,
+    google_catalog: &[ModelSpec],
+    force_refresh: bool,
 ) -> ProviderInfo {
     let cfg = config.providers.get(id);
     let enabled = cfg.is_none_or(|p| p.enabled);
@@ -998,7 +1426,26 @@ fn detect_acp_provider(
         .unwrap_or(default_binary);
     let path = resolve_runtime_binary(binary);
     let version = path.as_deref().and_then(probe_version);
-    let installed = path.is_some();
+    let ready = path.is_some() && version.is_some();
+
+    let dynamic_models = match (id, ready, path.as_deref()) {
+        ("antigravity", true, Some(bin_path)) => probe_agy_models(paths, bin_path, force_refresh),
+        ("opencode", true, Some(bin_path)) => probe_opencode_models(paths, bin_path, force_refresh),
+        ("gemini_cli", _, _) if !google_catalog.is_empty() => {
+            adapt_catalog_models("gemini_cli", google_catalog)
+        }
+        _ => Vec::new(),
+    };
+
+    let detail = if ready {
+        None
+    } else if path.is_some() {
+        Some(format!(
+            "`{binary}` wrapper found, but CLI is not installed or failed `--version`"
+        ))
+    } else {
+        Some(format!("`{binary}` not found in PATH"))
+    };
 
     ProviderInfo {
         id: id.to_string(),
@@ -1006,31 +1453,40 @@ fn detect_acp_provider(
         kind: ProviderKind::AcpRuntime,
         engine_kind: EngineKind::Runtime,
         enabled,
-        configured: installed,
-        auth_source: if installed {
+        configured: ready,
+        auth_source: if ready {
             ProviderAuthSource::Cli
         } else {
             ProviderAuthSource::None
         },
-        auth_hint: installed.then(|| format!("ACP via `{binary}`")),
+        auth_hint: ready.then(|| format!("ACP via `{binary}`")),
         base_url: None,
         supports_oauth: false,
         version,
-        detail: if installed {
-            None
-        } else {
-            Some(format!("`{binary}` not found in PATH"))
-        },
+        detail,
         models: acp_models(
             id,
             default_model_label,
             cfg.and_then(|p| p.default_model.as_deref()),
+            dynamic_models,
         ),
     }
 }
 
 /// Detect installed headless subscription runtimes and ACP providers in parallel.
 pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderInfo> {
+    detect_runtime_providers_with_catalog(paths, config, &[], &[], false)
+}
+
+/// Detect installed headless subscription runtimes and ACP providers in parallel,
+/// integrating live `models.dev` Anthropic/Google catalogs and CLI model probes.
+pub fn detect_runtime_providers_with_catalog(
+    paths: &Paths,
+    config: &Config,
+    anthropic_catalog: &[ModelSpec],
+    google_catalog: &[ModelSpec],
+    force_refresh: bool,
+) -> Vec<ProviderInfo> {
     let custom_acp: Vec<(String, String)> = config
         .providers
         .iter()
@@ -1043,14 +1499,17 @@ pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderI
 
     std::thread::scope(|s| {
         let h_codex = s.spawn(|| detect_codex(config));
-        let h_claude = s.spawn(|| detect_claude_code(paths, config));
+        let h_claude = s.spawn(|| detect_claude_code(paths, config, anthropic_catalog));
         let h_antigravity = s.spawn(|| {
             detect_acp_provider(
                 "antigravity",
                 "Antigravity CLI (ACP)",
                 "agy",
                 "Antigravity Default",
+                paths,
                 config,
+                &[],
+                force_refresh,
             )
         });
         let h_opencode = s.spawn(|| {
@@ -1059,7 +1518,10 @@ pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderI
                 "OpenCode (ACP)",
                 "opencode",
                 "OpenCode Default",
+                paths,
                 config,
+                &[],
+                force_refresh,
             )
         });
         let h_copilot = s.spawn(|| {
@@ -1068,7 +1530,10 @@ pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderI
                 "GitHub Copilot (ACP)",
                 "copilot",
                 "Copilot Default",
+                paths,
                 config,
+                &[],
+                force_refresh,
             )
         });
         let h_gemini = s.spawn(|| {
@@ -1077,7 +1542,10 @@ pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderI
                 "Gemini CLI (ACP)",
                 "gemini",
                 "Gemini Default",
+                paths,
                 config,
+                google_catalog,
+                force_refresh,
             )
         });
         let custom_handles: Vec<_> = custom_acp
@@ -1085,7 +1553,16 @@ pub fn detect_runtime_providers(paths: &Paths, config: &Config) -> Vec<ProviderI
             .map(|(id, binary)| {
                 s.spawn(move || {
                     let display = format!("{id} (ACP)");
-                    detect_acp_provider(id, &display, binary, "Default", config)
+                    detect_acp_provider(
+                        id,
+                        &display,
+                        binary,
+                        "Default",
+                        paths,
+                        config,
+                        &[],
+                        force_refresh,
+                    )
                 })
             })
             .collect();
@@ -1422,5 +1899,166 @@ mod tests {
             assert!(dirs_with_home.contains(&PathBuf::from("/opt/homebrew/bin")));
             assert!(dirs_with_home.contains(&PathBuf::from("/usr/local/bin")));
         }
+    }
+
+    #[test]
+    fn parse_codex_models_cache_filters_hidden_and_maps_fields() {
+        let json = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2 Sol",
+                    "visibility": "list",
+                    "context_window": 1050000,
+                    "supported_reasoning_levels": [
+                        { "effort": "low", "description": "fast" },
+                        { "effort": "high", "description": "deep" },
+                        { "effort": "xhigh", "description": "max" }
+                    ]
+                },
+                {
+                    "slug": "internal-hidden-model",
+                    "display_name": "Hidden",
+                    "visibility": "hide",
+                    "context_window": 128000,
+                    "supported_reasoning_levels": ["medium"]
+                },
+                {
+                    "slug": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "context_window": 400000,
+                    "supported_reasoning_levels": ["low", "medium"]
+                }
+            ]
+        }"#;
+
+        let models = parse_codex_models_cache(json);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].provider_id, "codex");
+        assert_eq!(models[0].engine_kind, EngineKind::Runtime);
+        assert_eq!(models[0].model_id, "gpt-6.2-sol");
+        assert_eq!(models[0].display_name, "GPT-6.2 Sol");
+        assert_eq!(models[0].context_limit, 1_050_000);
+        assert_eq!(
+            models[0].effort_levels,
+            vec![EffortLevel::Low, EffortLevel::High, EffortLevel::Xhigh]
+        );
+
+        assert_eq!(models[1].model_id, "gpt-5.4");
+        assert_eq!(models[1].context_limit, 400_000);
+        assert_eq!(
+            models[1].effort_levels,
+            vec![EffortLevel::Low, EffortLevel::Medium]
+        );
+    }
+
+    #[test]
+    fn parse_agy_models_output_skips_header_and_parses_tabs() {
+        let output = "Fetching available models...\n\nclaude-opus-5-5\tClaude Opus 5.5\ngemini-4-carbon\tGemini 4 Carbon\nnot-a-model-line\nclaude-opus-5-5\tDuplicate Ignored\n";
+        let models = parse_agy_models_output(output);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].provider_id, "antigravity");
+        assert_eq!(models[0].model_id, "claude-opus-5-5");
+        assert_eq!(models[0].display_name, "Claude Opus 5.5");
+        assert_eq!(models[1].model_id, "gemini-4-carbon");
+        assert_eq!(models[1].display_name, "Gemini 4 Carbon");
+    }
+
+    #[test]
+    fn parse_opencode_models_output_trims_blanks_and_caps_at_80() {
+        let mut lines = vec![
+            String::new(),
+            "   ".to_string(),
+            "Loading models...".to_string(),
+            "  anthropic/claude-opus-5-5  ".to_string(),
+            "anthropic/claude-opus-5-5".to_string(),
+            "invalid-no-slash".to_string(),
+            "/missing-provider".to_string(),
+            "missing-model/".to_string(),
+        ];
+        for i in 0..95 {
+            lines.push(format!("openai/model-{i}"));
+        }
+        let text = lines.join("\n");
+        let models = parse_opencode_models_output(&text);
+        assert_eq!(models.len(), 80);
+        assert_eq!(models[0].provider_id, "opencode");
+        assert_eq!(models[0].model_id, "anthropic/claude-opus-5-5");
+        assert_eq!(models[0].display_name, "anthropic/claude-opus-5-5");
+        assert_eq!(models[1].model_id, "openai/model-0");
+        assert_eq!(models[79].model_id, "openai/model-78");
+    }
+
+    #[test]
+    fn parse_codex_models_cache_handles_malformed_json() {
+        assert!(parse_codex_models_cache("{not valid json").is_empty());
+        assert!(parse_codex_models_cache("").is_empty());
+        assert!(parse_codex_models_cache(r#"{"models": "not-an-array"}"#).is_empty());
+        assert!(parse_codex_models_cache(r#"{"models": [{"slug": "  "}]}"#).is_empty());
+    }
+
+    #[test]
+    fn stub_cli_failing_version_is_not_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path());
+
+        #[cfg(windows)]
+        let stub = {
+            let p = dir.path().join("failing-stub.cmd");
+            std::fs::write(&p, "@exit /b 1\r\n").unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.path().join("failing-stub");
+            std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let mut config = Config::default();
+        let stub_cmd = stub.display().to_string();
+        for id in ["stub_acp", "codex", "claude_code"] {
+            config.providers.insert(
+                id.to_string(),
+                ProviderConfig {
+                    enabled: true,
+                    command: Some(stub_cmd.clone()),
+                    ..ProviderConfig::default()
+                },
+            );
+        }
+
+        let acp_info = detect_acp_provider(
+            "stub_acp",
+            "Stub ACP",
+            "stub_acp",
+            "Default",
+            &paths,
+            &config,
+            &[],
+            false,
+        );
+        assert!(!acp_info.configured);
+        assert!(acp_info.version.is_none());
+
+        let codex_info = detect_codex(&config);
+        assert!(!codex_info.configured);
+        assert!(codex_info.version.is_none());
+        assert_eq!(
+            codex_info.detail.as_deref(),
+            Some("Binary found on PATH, but `--version` failed")
+        );
+
+        let claude_info = detect_claude_code(&paths, &config, &[]);
+        assert!(!claude_info.configured);
+        assert!(claude_info.version.is_none());
+        assert_eq!(
+            claude_info.detail.as_deref(),
+            Some("Binary found on PATH, but `--version` failed")
+        );
     }
 }

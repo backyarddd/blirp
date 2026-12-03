@@ -10,10 +10,91 @@ use blirp_core::model::{
 use blirp_core::paths::Paths;
 use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use serde::Deserialize;
+use std::path::Path;
 use std::time::Duration;
 
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+const MODELS_DEV_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const OPENROUTER_MODELS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const MODELS_DEV_MAX_PER_PROVIDER: usize = 24;
+const SKIP_MODEL_SUBSTRINGS: &[&str] = &[
+    "audio",
+    "tts",
+    "live",
+    "image",
+    "imagen",
+    "embedding",
+    "whisper",
+    "dall-e",
+    "moderation",
+    "realtime",
+    "transcribe",
+];
+
+fn is_offline_or_test() -> bool {
+    cfg!(test) || std::env::var_os("BLIRP_LOOPBACK_ONLY").is_some_and(|v| v == "1")
+}
+
+fn is_cache_fresh(path: &Path, ttl: Duration) -> bool {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < ttl)
+}
+
+fn write_cache_bytes(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        tracing::debug!(path = %parent.display(), error = %e, "failed to create catalog cache dir");
+        return;
+    }
+    let suffix = match blirp_core::random_hex::<8>() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e, "failed to generate catalog cache temp suffix");
+            return;
+        }
+    };
+    let tmp = path.with_extension(format!("{suffix}.tmp"));
+    let write_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::debug!(path = %path.display(), error = %e, "failed to atomically write catalog cache");
+    }
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("response body exceeds {max_bytes} byte limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response body read failed: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 fn all_efforts() -> Vec<EffortLevel> {
     vec![
@@ -32,6 +113,96 @@ fn std_efforts() -> Vec<EffortLevel> {
 pub fn builtin_models_for_provider(provider_id: &str) -> Vec<ModelSpec> {
     match provider_id {
         "anthropic" => vec![
+            ModelSpec {
+                provider_id: "anthropic".into(),
+                model_id: "claude-opus-5-5".into(),
+                display_name: "Claude Opus 5.5".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 5.0,
+                    output_per_million: 25.0,
+                    cache_read_per_million: 0.50,
+                    cache_write_per_million: 6.25,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "anthropic".into(),
+                model_id: "claude-sonnet-5-5".into(),
+                display_name: "Claude Sonnet 5.5".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 3.0,
+                    output_per_million: 15.0,
+                    cache_read_per_million: 0.30,
+                    cache_write_per_million: 3.75,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "anthropic".into(),
+                model_id: "claude-fable-5-2".into(),
+                display_name: "Claude Fable 5.2".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 3.0,
+                    output_per_million: 15.0,
+                    cache_read_per_million: 0.30,
+                    cache_write_per_million: 3.75,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "anthropic".into(),
+                model_id: "claude-opus-5".into(),
+                display_name: "Claude Opus 5".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 5.0,
+                    output_per_million: 25.0,
+                    cache_read_per_million: 0.50,
+                    cache_write_per_million: 6.25,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "anthropic".into(),
+                model_id: "claude-opus-4-7".into(),
+                display_name: "Claude Opus 4.7".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 5.0,
+                    output_per_million: 25.0,
+                    cache_read_per_million: 0.50,
+                    cache_write_per_million: 6.25,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
             ModelSpec {
                 provider_id: "anthropic".into(),
                 model_id: "claude-opus-4-6".into(),
@@ -88,6 +259,60 @@ pub fn builtin_models_for_provider(provider_id: &str) -> Vec<ModelSpec> {
             },
         ],
         "openai" => vec![
+            ModelSpec {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.2-sol".into(),
+                display_name: "GPT-6.2 Sol".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_050_000,
+                max_output_tokens: 128_000,
+                pricing: ModelPricing {
+                    input_per_million: 2.50,
+                    output_per_million: 15.0,
+                    cache_read_per_million: 0.625,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.1-sol".into(),
+                display_name: "GPT-6.1 Sol".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_050_000,
+                max_output_tokens: 128_000,
+                pricing: ModelPricing {
+                    input_per_million: 2.50,
+                    output_per_million: 15.0,
+                    cache_read_per_million: 0.625,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "openai".into(),
+                model_id: "gpt-5.6".into(),
+                display_name: "GPT-5.6".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_050_000,
+                max_output_tokens: 128_000,
+                pricing: ModelPricing {
+                    input_per_million: 2.50,
+                    output_per_million: 15.0,
+                    cache_read_per_million: 0.625,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
             ModelSpec {
                 provider_id: "openai".into(),
                 model_id: "gpt-5.4".into(),
@@ -180,6 +405,60 @@ pub fn builtin_models_for_provider(provider_id: &str) -> Vec<ModelSpec> {
             },
         ],
         "deepseek" => vec![
+            ModelSpec {
+                provider_id: "deepseek".into(),
+                model_id: "deepseek-v4-pro".into(),
+                display_name: "DeepSeek V4 Pro".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 64_000,
+                pricing: ModelPricing {
+                    input_per_million: 0.30,
+                    output_per_million: 0.50,
+                    cache_read_per_million: 0.03,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: false,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "deepseek".into(),
+                model_id: "deepseek-v4-flash".into(),
+                display_name: "DeepSeek V4 Flash".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 32_768,
+                pricing: ModelPricing {
+                    input_per_million: 0.14,
+                    output_per_million: 0.28,
+                    cache_read_per_million: 0.014,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: false,
+                supports_cache: true,
+                effort_levels: std_efforts(),
+            },
+            ModelSpec {
+                provider_id: "deepseek".into(),
+                model_id: "deepseek-flash".into(),
+                display_name: "DeepSeek V4.1 Flash".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 32_768,
+                pricing: ModelPricing {
+                    input_per_million: 0.14,
+                    output_per_million: 0.28,
+                    cache_read_per_million: 0.014,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: false,
+                supports_cache: true,
+                effort_levels: std_efforts(),
+            },
             ModelSpec {
                 provider_id: "deepseek".into(),
                 model_id: "deepseek-reasoner".into(),
@@ -330,6 +609,60 @@ pub fn builtin_models_for_provider(provider_id: &str) -> Vec<ModelSpec> {
         "gemini" => vec![
             ModelSpec {
                 provider_id: "gemini".into(),
+                model_id: "gemini-4-carbon".into(),
+                display_name: "Gemini 4 Carbon".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 65_536,
+                pricing: ModelPricing {
+                    input_per_million: 1.25,
+                    output_per_million: 10.0,
+                    cache_read_per_million: 0.3125,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "gemini".into(),
+                model_id: "gemini-4-argon".into(),
+                display_name: "Gemini 4 Argon".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 65_536,
+                pricing: ModelPricing {
+                    input_per_million: 1.25,
+                    output_per_million: 10.0,
+                    cache_read_per_million: 0.3125,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "gemini".into(),
+                model_id: "gemini-3.7-flash".into(),
+                display_name: "Gemini 3.7 Flash".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 65_536,
+                pricing: ModelPricing {
+                    input_per_million: 0.30,
+                    output_per_million: 2.50,
+                    cache_read_per_million: 0.075,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: std_efforts(),
+            },
+            ModelSpec {
+                provider_id: "gemini".into(),
                 model_id: "gemini-2.5-pro".into(),
                 display_name: "Gemini 2.5 Pro".into(),
                 engine_kind: EngineKind::Native,
@@ -448,6 +781,17 @@ struct OpenRouterTopProvider {
     max_completion_tokens: Option<i64>,
 }
 
+fn parse_openrouter_price(raw: Option<&str>) -> f64 {
+    let Some(per_tok) = raw.and_then(|s| s.parse::<f64>().ok()) else {
+        return 0.0;
+    };
+    if per_tok.is_finite() {
+        sanitize_price(Some(per_tok * 1_000_000.0))
+    } else {
+        0.0
+    }
+}
+
 /// Fetch live model metadata from OpenRouter's `/api/v1/models` endpoint.
 pub async fn fetch_openrouter_models(
     client: &reqwest::Client,
@@ -468,9 +812,10 @@ pub async fn fetch_openrouter_models(
     if !resp.status().is_success() {
         return Err(format!("openrouter models returned HTTP {}", resp.status()));
     }
-    let body: OpenRouterModelsResponse = resp
-        .json()
+    let bytes = read_bounded_body(resp, 8 * 1024 * 1024)
         .await
+        .map_err(|e| format!("openrouter models read failed: {e}"))?;
+    let body: OpenRouterModelsResponse = serde_json::from_slice(&bytes)
         .map_err(|e| format!("openrouter models parse failed: {e}"))?;
 
     let models = body
@@ -478,18 +823,11 @@ pub async fn fetch_openrouter_models(
         .into_iter()
         .take(200)
         .map(|entry| {
-            let prompt_per_tok = entry
-                .pricing
-                .as_ref()
-                .and_then(|p| p.prompt.as_deref())
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let comp_per_tok = entry
-                .pricing
-                .as_ref()
-                .and_then(|p| p.completion.as_deref())
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
+            let input_per_million =
+                parse_openrouter_price(entry.pricing.as_ref().and_then(|p| p.prompt.as_deref()));
+            let output_per_million = parse_openrouter_price(
+                entry.pricing.as_ref().and_then(|p| p.completion.as_deref()),
+            );
             ModelSpec {
                 provider_id: "openrouter".into(),
                 display_name: entry.name.unwrap_or_else(|| entry.id.clone()),
@@ -501,8 +839,8 @@ pub async fn fetch_openrouter_models(
                     .and_then(|t| t.max_completion_tokens)
                     .unwrap_or(16_384),
                 pricing: ModelPricing {
-                    input_per_million: (prompt_per_tok * 1_000_000.0).max(0.0),
-                    output_per_million: (comp_per_tok * 1_000_000.0).max(0.0),
+                    input_per_million,
+                    output_per_million,
                     cache_read_per_million: 0.0,
                     cache_write_per_million: 0.0,
                 },
@@ -572,6 +910,291 @@ pub async fn probe_ollama_models(
         .collect())
 }
 
+#[derive(Debug, Default)]
+struct ModelsDevCatalog {
+    anthropic: Vec<ModelSpec>,
+    openai: Vec<ModelSpec>,
+    deepseek: Vec<ModelSpec>,
+    gemini: Vec<ModelSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsDevModel {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    tool_call: Option<bool>,
+    #[serde(default)]
+    reasoning: Option<bool>,
+    #[serde(default)]
+    attachment: Option<bool>,
+    #[serde(default)]
+    modalities: Option<ModelsDevModalities>,
+    #[serde(default)]
+    cost: Option<ModelsDevCost>,
+    #[serde(default)]
+    limit: Option<ModelsDevLimit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsDevModalities {
+    #[serde(default)]
+    input: Vec<String>,
+    #[serde(default)]
+    output: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsDevCost {
+    #[serde(default)]
+    input: Option<f64>,
+    #[serde(default)]
+    output: Option<f64>,
+    #[serde(default)]
+    cache_read: Option<f64>,
+    #[serde(default)]
+    cache_write: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsDevLimit {
+    #[serde(default)]
+    context: Option<i64>,
+    #[serde(default)]
+    output: Option<i64>,
+}
+
+fn sanitize_price(v: Option<f64>) -> f64 {
+    v.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0)
+}
+
+/// Parse one provider's model entries from a `models.dev/api.json` document.
+/// Filters to chat/tool-capable models, sorts newest `release_date` first,
+/// caps at 24 entries, and maps pricing and context/output limits.
+pub(crate) fn parse_models_dev_provider(
+    root: &serde_json::Value,
+    source_key: &str,
+    target_provider_id: &str,
+) -> Vec<ModelSpec> {
+    let Some(models_map) = root
+        .get(source_key)
+        .and_then(|p| p.get("models"))
+        .and_then(|m| m.as_object())
+    else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(String, ModelSpec)> = Vec::new();
+    for (key, val) in models_map {
+        let Ok(entry) = serde_json::from_value::<ModelsDevModel>(val.clone()) else {
+            continue;
+        };
+        if entry.tool_call == Some(false) {
+            continue;
+        }
+        if let Some(ref mods) = entry.modalities
+            && !mods.output.is_empty()
+            && !mods.output.iter().any(|o| o.eq_ignore_ascii_case("text"))
+        {
+            continue;
+        }
+        let model_id = entry
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+            .to_string();
+        if model_id.is_empty() {
+            continue;
+        }
+        let id_lower = model_id.to_ascii_lowercase();
+        if SKIP_MODEL_SUBSTRINGS.iter().any(|s| id_lower.contains(s)) {
+            continue;
+        }
+        let display_name = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&model_id)
+            .to_string();
+        let cost = entry.cost.as_ref();
+        let input_per_million = sanitize_price(cost.and_then(|c| c.input));
+        let output_per_million = sanitize_price(cost.and_then(|c| c.output));
+        let cache_read_per_million = sanitize_price(cost.and_then(|c| c.cache_read));
+        let cache_write_per_million = sanitize_price(cost.and_then(|c| c.cache_write));
+        let context_limit = entry
+            .limit
+            .as_ref()
+            .and_then(|l| l.context)
+            .filter(|&n| n > 0)
+            .unwrap_or(128_000);
+        let max_output_tokens = entry
+            .limit
+            .as_ref()
+            .and_then(|l| l.output)
+            .filter(|&n| n > 0)
+            .unwrap_or(16_384);
+        let supports_vision = entry
+            .modalities
+            .as_ref()
+            .is_some_and(|m| m.input.iter().any(|i| i.eq_ignore_ascii_case("image")))
+            || entry.attachment.unwrap_or(false);
+        let supports_cache = cache_read_per_million > 0.0 || cache_write_per_million > 0.0;
+        let effort_levels = if entry.reasoning == Some(true) {
+            all_efforts()
+        } else {
+            std_efforts()
+        };
+        let release_date = entry
+            .release_date
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        entries.push((
+            release_date,
+            ModelSpec {
+                provider_id: target_provider_id.to_string(),
+                model_id,
+                display_name,
+                engine_kind: EngineKind::Native,
+                context_limit,
+                max_output_tokens,
+                pricing: ModelPricing {
+                    input_per_million,
+                    output_per_million,
+                    cache_read_per_million,
+                    cache_write_per_million,
+                },
+                supports_tools: true,
+                supports_vision,
+                supports_cache,
+                effort_levels,
+            },
+        ));
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.model_id.cmp(&b.1.model_id)));
+    entries.truncate(MODELS_DEV_MAX_PER_PROVIDER);
+    entries.into_iter().map(|(_, spec)| spec).collect()
+}
+
+fn parse_models_dev_catalog(root: &serde_json::Value) -> ModelsDevCatalog {
+    ModelsDevCatalog {
+        anthropic: parse_models_dev_provider(root, "anthropic", "anthropic"),
+        openai: parse_models_dev_provider(root, "openai", "openai"),
+        deepseek: parse_models_dev_provider(root, "deepseek", "deepseek"),
+        gemini: parse_models_dev_provider(root, "google", "gemini"),
+    }
+}
+
+fn read_models_dev_cache(path: &Path) -> Option<ModelsDevCatalog> {
+    let bytes = std::fs::read(path).ok()?;
+    let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(parse_models_dev_catalog(&root))
+}
+
+async fn load_models_dev_catalog(
+    paths: &Paths,
+    config: &Config,
+    client: &reqwest::Client,
+    force_refresh: bool,
+) -> ModelsDevCatalog {
+    if is_offline_or_test() {
+        return ModelsDevCatalog::default();
+    }
+    let cache_path = paths.home().join("cache").join("models_dev.json");
+    if !force_refresh
+        && is_cache_fresh(&cache_path, MODELS_DEV_TTL)
+        && let Some(cat) = read_models_dev_cache(&cache_path)
+    {
+        return cat;
+    }
+
+    if config.harness.refresh_catalog || force_refresh {
+        match client
+            .get(MODELS_DEV_URL)
+            .timeout(Duration::from_secs(10))
+            .header("User-Agent", "blirp")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match read_bounded_body(resp, 16 * 1024 * 1024).await {
+                    Ok(bytes) => {
+                        if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            && root.is_object()
+                        {
+                            write_cache_bytes(&cache_path, &bytes);
+                            return parse_models_dev_catalog(&root);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "models.dev body read failed");
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::debug!(status = %resp.status(), "models.dev returned non-success");
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "models.dev fetch failed");
+            }
+        }
+    }
+
+    read_models_dev_cache(&cache_path).unwrap_or_default()
+}
+
+fn read_cached_models(path: &Path) -> Option<Vec<ModelSpec>> {
+    let bytes = std::fs::read(path).ok()?;
+    let models: Vec<ModelSpec> = serde_json::from_slice(&bytes).ok()?;
+    (!models.is_empty()).then_some(models)
+}
+
+async fn load_openrouter_models(
+    paths: &Paths,
+    config: &Config,
+    client: &reqwest::Client,
+    api_key: Option<&str>,
+    force_refresh: bool,
+) -> Vec<ModelSpec> {
+    if is_offline_or_test() || api_key.is_none() {
+        return builtin_models_for_provider("openrouter");
+    }
+    let cache_path = paths.home().join("cache").join("openrouter_models.json");
+    if !force_refresh
+        && is_cache_fresh(&cache_path, OPENROUTER_MODELS_TTL)
+        && let Some(models) = read_cached_models(&cache_path)
+    {
+        return models;
+    }
+
+    if config.harness.refresh_catalog || force_refresh {
+        match fetch_openrouter_models(client, api_key).await {
+            Ok(models) if !models.is_empty() => {
+                if let Ok(bytes) = serde_json::to_vec(&models) {
+                    write_cache_bytes(&cache_path, &bytes);
+                }
+                return models;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "openrouter models refresh failed");
+            }
+        }
+    }
+
+    read_cached_models(&cache_path).unwrap_or_else(|| builtin_models_for_provider("openrouter"))
+}
+
 /// Build the unified [`ProvidersOverview`] combining built-in native API
 /// providers, custom OpenAI-compatible providers, Ollama discovery, and
 /// headless subscription/ACP runtimes detected by `crate::runtimes`.
@@ -581,7 +1204,20 @@ pub async fn build_providers_overview(
     client: &reqwest::Client,
     mcp_statuses: Vec<McpServerStatus>,
 ) -> ProvidersOverview {
+    build_providers_overview_with_refresh(paths, config, client, mcp_statuses, false).await
+}
+
+/// Like [`build_providers_overview`], optionally bypassing on-disk model
+/// catalog caches when `force_refresh` is true.
+pub async fn build_providers_overview_with_refresh(
+    paths: &Paths,
+    config: &Config,
+    client: &reqwest::Client,
+    mcp_statuses: Vec<McpServerStatus>,
+    force_refresh: bool,
+) -> ProvidersOverview {
     let mut providers: Vec<ProviderInfo> = Vec::new();
+    let live_catalog = load_models_dev_catalog(paths, config, client, force_refresh).await;
 
     let builtin_native: [(&str, &str, bool); 5] = [
         ("anthropic", "Anthropic", false),
@@ -604,7 +1240,17 @@ pub async fn build_providers_overview(
             .or(secret_base)
             .or_else(|| default_base_url(id).map(str::to_string));
 
-        let models = builtin_models_for_provider(id);
+        let models = match id {
+            "anthropic" if !live_catalog.anthropic.is_empty() => live_catalog.anthropic.clone(),
+            "openai" if !live_catalog.openai.is_empty() => live_catalog.openai.clone(),
+            "deepseek" if !live_catalog.deepseek.is_empty() => live_catalog.deepseek.clone(),
+            "gemini" if !live_catalog.gemini.is_empty() => live_catalog.gemini.clone(),
+            "openrouter" => {
+                load_openrouter_models(paths, config, client, secret.as_deref(), force_refresh)
+                    .await
+            }
+            _ => builtin_models_for_provider(id),
+        };
         providers.push(ProviderInfo {
             id: id.into(),
             display_name: display_name.into(),
@@ -720,7 +1366,22 @@ pub async fn build_providers_overview(
     }
 
     // Merge detected headless subscription & ACP runtimes from sibling module.
-    providers.extend(crate::runtimes::detect_runtime_providers(paths, config));
+    let paths_owned = paths.clone();
+    let config_owned = config.clone();
+    let anthropic_live = live_catalog.anthropic;
+    let google_live = live_catalog.gemini;
+    let runtime_providers = tokio::task::spawn_blocking(move || {
+        crate::runtimes::detect_runtime_providers_with_catalog(
+            &paths_owned,
+            &config_owned,
+            &anthropic_live,
+            &google_live,
+            force_refresh,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    providers.extend(runtime_providers);
 
     ProvidersOverview {
         default_provider: config.harness.default_provider.clone(),
@@ -760,5 +1421,177 @@ mod tests {
         );
         // 0.28 + 0.42 + 0.028 = 0.728
         assert!((ds_cost - 0.728).abs() < 1e-9, "got {ds_cost}");
+    }
+
+    #[test]
+    fn parse_models_dev_provider_filters_sorts_and_maps_pricing() {
+        let doc = serde_json::json!({
+            "google": {
+                "models": {
+                    "gemini-2.5-pro": {
+                        "id": "gemini-2.5-pro",
+                        "name": "Gemini 2.5 Pro",
+                        "release_date": "2025-06-17",
+                        "tool_call": true,
+                        "reasoning": true,
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.3125 },
+                        "limit": { "context": 1000000, "output": 65536 }
+                    },
+                    "gemini-4-carbon": {
+                        "id": "gemini-4-carbon",
+                        "name": "Gemini 4 Carbon",
+                        "release_date": "2026-10-01",
+                        "tool_call": true,
+                        "reasoning": true,
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "cost": { "input": 2.0, "output": 12.0, "cache_read": 0.5, "cache_write": 2.5 },
+                        "limit": { "context": 1000000, "output": 65536 }
+                    },
+                    "gemini-2.5-flash-preview-tts": {
+                        "id": "gemini-2.5-flash-preview-tts",
+                        "name": "Gemini 2.5 Flash TTS",
+                        "release_date": "2026-11-01",
+                        "tool_call": true,
+                        "modalities": { "input": ["text"], "output": ["audio"] }
+                    },
+                    "gemini-2.5-flash-image": {
+                        "id": "gemini-2.5-flash-image",
+                        "name": "Gemini 2.5 Flash Image",
+                        "release_date": "2026-11-01",
+                        "tool_call": true,
+                        "modalities": { "input": ["text"], "output": ["image"] }
+                    },
+                    "text-embedding-004": {
+                        "id": "text-embedding-004",
+                        "name": "Text Embedding 004",
+                        "release_date": "2026-11-01",
+                        "tool_call": false
+                    },
+                    "gemini-no-tools": {
+                        "id": "gemini-no-tools",
+                        "name": "Gemini No Tools",
+                        "release_date": "2026-11-01",
+                        "tool_call": false
+                    },
+                    "gemini-2.5-flash-live": {
+                        "id": "gemini-2.5-flash-live",
+                        "name": "Gemini 2.5 Flash Live",
+                        "release_date": "2026-11-01",
+                        "tool_call": true
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_models_dev_provider(&doc, "google", "gemini");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].provider_id, "gemini");
+        assert_eq!(parsed[0].model_id, "gemini-4-carbon");
+        assert_eq!(parsed[0].display_name, "Gemini 4 Carbon");
+        assert_eq!(parsed[0].context_limit, 1_000_000);
+        assert_eq!(parsed[0].max_output_tokens, 65_536);
+        assert!((parsed[0].pricing.input_per_million - 2.0).abs() < 1e-9);
+        assert!((parsed[0].pricing.output_per_million - 12.0).abs() < 1e-9);
+        assert!((parsed[0].pricing.cache_read_per_million - 0.5).abs() < 1e-9);
+        assert!((parsed[0].pricing.cache_write_per_million - 2.5).abs() < 1e-9);
+        assert!(parsed[0].supports_vision);
+        assert!(parsed[0].supports_cache);
+        assert_eq!(parsed[1].model_id, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn parse_models_dev_handles_malformed_json_and_clamps_negative_pricing() {
+        // Non-object root or malformed models field yields empty results without panicking.
+        let array_root = serde_json::json!(["not-an-object"]);
+        let cat = parse_models_dev_catalog(&array_root);
+        assert!(cat.anthropic.is_empty());
+        assert!(cat.openai.is_empty());
+        assert!(cat.deepseek.is_empty());
+        assert!(cat.gemini.is_empty());
+
+        let bad_models_field = serde_json::json!({
+            "openai": { "models": "not-a-map" }
+        });
+        assert!(parse_models_dev_provider(&bad_models_field, "openai", "openai").is_empty());
+
+        // Malformed JSON file on disk returns None from cache reader.
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("models_dev.json");
+        std::fs::write(&bad_file, b"{truncated json").unwrap();
+        assert!(read_models_dev_cache(&bad_file).is_none());
+
+        // Negative pricing is clamped to 0.0 and malformed sibling entries are skipped.
+        let doc = serde_json::json!({
+            "openai": {
+                "models": {
+                    "broken-entry": {
+                        "id": "broken-entry",
+                        "cost": "not-an-object"
+                    },
+                    "negative-cost-model": {
+                        "id": "negative-cost-model",
+                        "name": "Negative Cost",
+                        "tool_call": true,
+                        "cost": {
+                            "input": -5.0,
+                            "output": -12.5,
+                            "cache_read": -0.25,
+                            "cache_write": -1.0
+                        },
+                        "limit": { "context": -100, "output": 0 }
+                    }
+                }
+            }
+        });
+        let parsed = parse_models_dev_provider(&doc, "openai", "openai");
+        assert_eq!(parsed.len(), 1);
+        let m = &parsed[0];
+        assert_eq!(m.model_id, "negative-cost-model");
+        assert_eq!(m.pricing.input_per_million, 0.0);
+        assert_eq!(m.pricing.output_per_million, 0.0);
+        assert_eq!(m.pricing.cache_read_per_million, 0.0);
+        assert_eq!(m.pricing.cache_write_per_million, 0.0);
+        assert!(!m.supports_cache);
+        assert_eq!(m.context_limit, 128_000);
+        assert_eq!(m.max_output_tokens, 16_384);
+    }
+
+    #[test]
+    fn sanitize_and_openrouter_pricing_reject_negative_nan_and_infinity() {
+        for bad in [
+            None,
+            Some(-1.0),
+            Some(-0.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let v = sanitize_price(bad);
+            assert!(
+                v.is_finite() && v == 0.0,
+                "expected 0.0 for {bad:?}, got {v}"
+            );
+        }
+        assert!((sanitize_price(Some(2.5)) - 2.5).abs() < 1e-9);
+
+        for bad_str in [
+            None,
+            Some(""),
+            Some("not-a-number"),
+            Some("NaN"),
+            Some("inf"),
+            Some("-inf"),
+            Some("infinity"),
+            Some("-0.000005"),
+            Some("1e305"),
+        ] {
+            let v = parse_openrouter_price(bad_str);
+            assert!(
+                v.is_finite() && v == 0.0,
+                "expected 0.0 for {bad_str:?}, got {v}"
+            );
+        }
+        assert!((parse_openrouter_price(Some("0.000003")) - 3.0).abs() < 1e-9);
     }
 }

@@ -146,6 +146,17 @@ async fn providers_overview_and_secret_lifecycle() {
         );
     }
 
+    let refresh_resp = td
+        .http
+        .get(td.url("/api/providers?refresh=1"))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp.status(), reqwest::StatusCode::OK);
+    let refreshed: ProvidersOverview = refresh_resp.json().await.unwrap();
+    assert!(!refreshed.providers.is_empty());
+
     // Store a DeepSeek API key locally.
     let secret_key = "sk-deepseek-test-1234567890abcd";
     let put_resp = td

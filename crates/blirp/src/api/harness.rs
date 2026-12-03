@@ -130,8 +130,24 @@ fn secret_err(e: SecretError) -> ApiError {
     }
 }
 
-async fn providers(State(s): State<SharedState>) -> Json<ProvidersOverview> {
-    Json(s.harness.providers_overview().await)
+#[derive(Deserialize)]
+struct ProvidersQuery {
+    refresh: Option<String>,
+}
+
+async fn providers(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<ProvidersQuery>,
+) -> Json<ProvidersOverview> {
+    let force_refresh = q.refresh.as_deref().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
+    Json(
+        s.harness
+            .providers_overview_with_refresh(force_refresh)
+            .await,
+    )
 }
 
 async fn put_provider_secret(

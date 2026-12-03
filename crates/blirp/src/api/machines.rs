@@ -55,15 +55,36 @@ async fn agents(
     crate::sync::forward(&s, &id, &principal, Method::GET, "/api/agents", None).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProvidersQuery {
+    refresh: Option<String>,
+}
+
 async fn providers(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<ProvidersQuery>,
     principal: Principal,
 ) -> ApiResult<Response> {
+    let force_refresh = q.refresh.as_deref().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
     if id == s.machine.id {
-        return Ok(Json(s.harness.providers_overview().await).into_response());
+        return Ok(Json(
+            s.harness
+                .providers_overview_with_refresh(force_refresh)
+                .await,
+        )
+        .into_response());
     }
-    crate::sync::forward(&s, &id, &principal, Method::GET, "/api/providers", None).await
+    let path = if force_refresh {
+        "/api/providers?refresh=1"
+    } else {
+        "/api/providers"
+    };
+    crate::sync::forward(&s, &id, &principal, Method::GET, path, None).await
 }
 
 #[derive(Deserialize)]

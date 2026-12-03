@@ -8,8 +8,8 @@ pub mod native;
 pub mod runtime;
 
 use crate::catalog::{
-    DEFAULT_OPENROUTER_BASE_URL, build_providers_overview, builtin_models_for_provider,
-    is_native_provider, lookup_model,
+    DEFAULT_OPENROUTER_BASE_URL, build_providers_overview_with_refresh,
+    builtin_models_for_provider, is_native_provider, lookup_model,
 };
 use crate::compact::{self, CompactError};
 use crate::diff::compute_diff_default;
@@ -548,11 +548,24 @@ impl HarnessManager {
         self.mcp.sync_from_config(&cfg.mcp).await;
     }
 
-    /// Build the unified providers + models + MCP overview for `GET /api/providers`.
-    pub async fn providers_overview(&self) -> ProvidersOverview {
+    /// Build the unified providers + models + MCP overview for `GET /api/providers`,
+    /// optionally bypassing on-disk model catalog caches when `force_refresh` is true.
+    pub async fn providers_overview_with_refresh(&self, force_refresh: bool) -> ProvidersOverview {
         let cfg = self.current_config();
         let mcp_statuses = self.mcp.statuses().await;
-        build_providers_overview(&self.paths, &cfg, &self.http, mcp_statuses).await
+        build_providers_overview_with_refresh(
+            &self.paths,
+            &cfg,
+            &self.http,
+            mcp_statuses,
+            force_refresh,
+        )
+        .await
+    }
+
+    /// Build the unified providers + models + MCP overview for `GET /api/providers`.
+    pub async fn providers_overview(&self) -> ProvidersOverview {
+        self.providers_overview_with_refresh(false).await
     }
 
     /// Number of currently live harness sessions managed in memory.
