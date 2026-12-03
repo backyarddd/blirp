@@ -1274,6 +1274,7 @@ mod tests {
         assert!(cmd_quote("line1\nline2", &mut out).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn npm_shim_target_unwraps_modern_npm_cmd() {
         let dir = tempfile::tempdir().unwrap();

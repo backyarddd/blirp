@@ -18,16 +18,16 @@ targets = [
 # below are "unmaintained" notices only, deep in dependencies blirp cannot
 # swap out (no release upstream drops them). Recheck when iroh or tauri move.
 ignore = [
-  # paste: proc macro, build time only; via iroh > netwatch > netdev > netlink-packet-core.
-  { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time proc macro via iroh (netlink-packet-core); no maintained release of the chain" },
   # proc-macro-error: build time only; via tauri > gtk-rs 0.18 glib-macros (Linux).
   { id = "RUSTSEC-2024-0370", reason = "unmaintained build-time proc macro via tauri's GTK 3 bindings; tauri has no release without them" },
-  # unic-*: Unicode tables used by urlpattern in tauri-utils (desktop app only).
-  { id = "RUSTSEC-2025-0075", reason = "unic-char-range, via tauri-utils > urlpattern 0.3; no tauri release without it" },
-  { id = "RUSTSEC-2025-0080", reason = "unic-common, via tauri-utils > urlpattern 0.3; no tauri release without it" },
-  { id = "RUSTSEC-2025-0081", reason = "unic-char-property, via tauri-utils > urlpattern 0.3; no tauri release without it" },
-  { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version, via tauri-utils > urlpattern 0.3; no tauri release without it" },
-  { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident, via tauri-utils > urlpattern 0.3; no tauri release without it" },
+  # chrono: unmaintained notice only; also transitive via iroh > netwatch / wmi.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; pulled transitively via iroh > netwatch/wmi with no drop-in upgrade" },
+  # curve25519-dalek 4.1.3 via spake2 0.4: AVX-512 backend bug affects nightly builds only; blirp builds on pinned stable Rust.
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via spake2 0.4 only activates AVX-512 backend on nightly; blirp compiles on stable 1.94.0" },
+  # zvariant / zbus_names / zvariant_derive: merged into zbus 6; tauri plugins & notify-rust still depend on zbus 5.
+  { id = "RUSTSEC-2026-0370", reason = "unmaintained zvariant 5 via zbus 5 (tauri plugins / notify-rust); no zbus 6 release upstream yet" },
+  { id = "RUSTSEC-2026-0371", reason = "unmaintained zbus_names 4 via zbus 5 (tauri plugins / notify-rust); no zbus 6 release upstream yet" },
+  { id = "RUSTSEC-2026-0372", reason = "unmaintained zvariant_derive 5 via zbus 5 (tauri plugins / notify-rust); no zbus 6 release upstream yet" },
 ]
 
 [licenses]

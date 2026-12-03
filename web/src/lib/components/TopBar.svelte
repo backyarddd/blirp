@@ -266,4 +266,22 @@
       padding: 0 6px;
     }
   }
+  @media (max-width: 480px) {
+    .topbar {
+      gap: 2px;
+      padding: 0 6px;
+    }
+    .pill {
+      padding: 0 6px;
+      font-size: 12px;
+    }
+    .conn {
+      padding: 0 2px;
+    }
+    .topbar :global(.icon-btn),
+    .palette-trigger {
+      width: 26px;
+      height: 26px;
+    }
+  }
 </style>
