@@ -114,7 +114,13 @@ jobs:
       - name: Exclude build paths from Windows Defender
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME, $env:TEMP
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:CARGO_HOME, (Join-Path $env:USERPROFILE '.cargo'), $env:TEMP) | Where-Object { $_ } | Select-Object -Unique
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $_"
+          }
 
       - name: Install Linux build dependencies (Tauri)
         if: runner.os == 'Linux'
