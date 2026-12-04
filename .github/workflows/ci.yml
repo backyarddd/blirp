@@ -175,7 +175,7 @@ jobs:
           dir="$RUNNER_TEMP/nextest"
           mkdir -p "$dir"
           curl -fsSL --retry 3 -o "$dir/$asset" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$asset"
-          if command -v sha256sum >/dev/null; then got=$(sha256sum "$dir/$asset"); else got=$(shasum -a 256 "$dir/$asset"); fi
+          if command -v sha256sum >/dev/null; then got=$(sha256sum < "$dir/$asset"); else got=$(shasum -a 256 < "$dir/$asset"); fi
           [ "${got%% *}" = "$sum" ] || { echo "::error::$asset does not match its pinned sha256"; exit 1; }
           case $asset in
             *.zip) unzip -oq "$dir/$asset" -d "$dir" ;;
@@ -211,7 +211,7 @@ jobs:
           dir=target/minisign
           mkdir -p "$dir"
           curl -fsSL --retry 3 -o "$dir/$asset" "https://github.com/jedisct1/minisign/releases/download/0.12/$asset"
-          if command -v sha256sum >/dev/null; then got=$(sha256sum "$dir/$asset"); else got=$(shasum -a 256 "$dir/$asset"); fi
+          if command -v sha256sum >/dev/null; then got=$(sha256sum < "$dir/$asset"); else got=$(shasum -a 256 < "$dir/$asset"); fi
           [ "${got%% *}" = "$sum" ] || { echo "::error::$asset does not match its pinned sha256"; exit 1; }
           case $asset in
             *.zip) unzip -oq "$dir/$asset" -d "$dir" ;;
