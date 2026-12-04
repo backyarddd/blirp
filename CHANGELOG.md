@@ -10,7 +10,7 @@ so every tag needs one.
 
 ## [Unreleased]
 
-## [0.5.4] - 2026-12-04
+## [0.5.5] - 2026-12-04
 
 ### Added
 
@@ -24,6 +24,7 @@ so every tag needs one.
 
 - **Split View & Grid View stability**: ended PTY sessions in Split View now keep their exit banner across pane switches and entering/leaving split mode; opening a non-pane session while split no longer flashes single view or remounts surviving panes; Grid View harness tiles now stay bounded and scroll internally instead of inflating rows, exclude subagent/archived sessions, and clear drag-over highlights cleanly.
 - **Compact & Split Harness UX**: fixed compact permission-pill text overflow, compact textarea auto-grow bounds, duplicate file uploads and stuck drop overlays when dropping files on the composer, split-pane `y`/`a`/`n` approval shortcut collisions, autofocus stealing on clicks, split drawer width overlays, and split-pane deletion/notification handling.
+- **Security**: upgraded `dompurify` to `3.5.1` (`GHSA-hrxw-jjj6-2g2j`).
 
 ## [0.5.3] - 2026-12-03
 
@@ -603,8 +604,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.4...HEAD
-[0.5.4]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.4
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.5
 [0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/backyarddd/blirp/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/backyarddd/blirp/compare/v0.5.0...v0.5.1
