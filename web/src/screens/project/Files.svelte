@@ -8,6 +8,7 @@
   import Copy from '@lucide/svelte/icons/copy';
   import { api, errorMessage } from '../../lib/api/client';
   import type { FileEntry, ProjectSummary } from '../../lib/api/types.gen';
+  import { highlightCode, langFromPath } from '../../lib/highlight';
   import { copyText } from '../../lib/manage';
   import { Resource } from '../../lib/resource.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
@@ -66,6 +67,7 @@
   });
 
   const lines = $derived(content.data ? content.data.content.split('\n') : []);
+  const highlightedHtml = $derived(content.data ? highlightCode(content.data.content, langFromPath(selected)).html : '');
 </script>
 
 {#snippet tree(path: string, depth: number)}
@@ -151,7 +153,8 @@
         <!-- Binary and >1 MiB files arrive as errors (415 binary_file, 413 file_too_large). -->
         <div class="code">
           <pre class="nums" aria-hidden="true">{lines.map((_, i) => i + 1).join('\n')}</pre>
-          <pre class="text">{content.data?.content}</pre>
+          <!-- highlightCode escapes all user text and emits only hljs <span> tags -->
+          <pre class="text hljs">{@html highlightedHtml}</pre>
         </div>
       </Loadable>
     {/if}

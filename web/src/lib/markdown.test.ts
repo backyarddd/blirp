@@ -20,6 +20,26 @@ describe('renderMarkdown', () => {
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener noreferrer"');
   });
+  it('renders highlighted fenced code blocks with a language header', () => {
+    const html = renderMarkdown('```ts\nconst answer = 42;\n```');
+    expect(html).toContain('class="code-block"');
+    expect(html).toContain('class="code-head"');
+    expect(html).toContain('<span class="code-lang mono">ts</span>');
+    expect(html).toContain('class="hljs language-typescript"');
+    expect(html).toContain('hljs-keyword');
+    expect(html).toContain('hljs-number');
+  });
+  it('falls back to text label for unlabeled fences and escapes XSS inside code', () => {
+    const html = renderMarkdown('```\n<script>alert(1)</script>\n```');
+    expect(html).toContain('<span class="code-lang mono">text</span>');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
+  it('strips raw button elements and never emits buttons before mount', () => {
+    const html = renderMarkdown('<button onclick="alert(1)">Click</button>\n\n```js\nconst a = 1;\n```');
+    expect(html).not.toMatch(/<button\b/i);
+    expect(html).not.toMatch(/onclick/i);
+  });
 });
 
 describe('splitSnippet', () => {

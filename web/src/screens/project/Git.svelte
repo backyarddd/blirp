@@ -5,6 +5,7 @@
   import Copy from '@lucide/svelte/icons/copy';
   import { api } from '../../lib/api/client';
   import type { GitStatusEntry, ProjectSummary } from '../../lib/api/types.gen';
+  import { highlightLine, langFromPath } from '../../lib/highlight';
   import { copyText } from '../../lib/manage';
   import { Resource } from '../../lib/resource.svelte';
   import Loadable from '../../lib/components/Loadable.svelte';
@@ -28,6 +29,8 @@
   $effect(() => {
     void diff.load();
   });
+
+  const lang = $derived(langFromPath(selected));
 
   function lineClass(line: string): string {
     if (line.startsWith('+++') || line.startsWith('---')) return 'meta';
@@ -127,7 +130,8 @@
           </header>
           <Loadable loading={diff.loading} error={diff.error} empty={!diff.data} onretry={() => diff.load()}>
             {#if diff.data?.diff.trim()}
-              <pre class="diff">{#each diff.data.diff.split('\n') as line, i (i)}<span class="ln {lineClass(line)}">{line}{'\n'}</span>{/each}</pre>
+              <!-- highlightLine escapes all user text and emits only hljs <span> tags -->
+              <pre class="diff hljs">{#each diff.data.diff.split('\n') as line, i (i)}{@const cls = lineClass(line)}<span class="ln {cls}">{#if cls === 'add' || cls === 'del'}<span class="sig">{line[0]}</span>{@html highlightLine(line.slice(1), lang)}{:else if cls === '' && line.startsWith(' ')}<span class="sig"> </span>{@html highlightLine(line.slice(1), lang)}{:else}{line}{/if}{'\n'}</span>{/each}</pre>
             {:else}
               <p class="muted pad">No textual changes (binary file, mode change, or untracked).</p>
             {/if}
@@ -227,10 +231,14 @@
   }
   .ln.add {
     background: var(--completed-bg);
-    color: var(--completed);
   }
   .ln.del {
     background: var(--failed-bg);
+  }
+  .ln.add .sig {
+    color: var(--completed);
+  }
+  .ln.del .sig {
     color: var(--failed);
   }
   .ln.hunk {

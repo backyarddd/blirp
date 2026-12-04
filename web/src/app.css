@@ -36,6 +36,17 @@
   --danger: #ee0000;
   --danger-contrast: #ffffff;
 
+  --syn-keyword: #cf222e;
+  --syn-string: #0a5c36;
+  --syn-number: #0550ae;
+  --syn-comment: #6e7781;
+  --syn-title: #8250df;
+  --syn-type: #953800;
+  --syn-attr: #0550ae;
+  --syn-meta: #57606a;
+  --syn-addition: #15803d;
+  --syn-deletion: #cf222e;
+
   --backdrop: rgb(0 0 0 / 0.42);
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04);
   --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.14);
@@ -87,6 +98,17 @@
   --detached-bg: rgb(255 255 255 / 0.05);
   --danger: #ff6161;
   --danger-contrast: #07080a;
+
+  --syn-keyword: #ff7b72;
+  --syn-string: #a5d6ff;
+  --syn-number: #79c0ff;
+  --syn-comment: #8b949e;
+  --syn-title: #d2a8ff;
+  --syn-type: #ffa657;
+  --syn-attr: #79c0ff;
+  --syn-meta: #8b949e;
+  --syn-addition: #59d499;
+  --syn-deletion: #ff6161;
 
   --backdrop: rgb(0 0 0 / 0.65);
   --shadow: 0 1px 0 rgb(255 255 255 / 0.03);
@@ -583,6 +605,58 @@ h2.h {
   padding: 10px 12px;
   overflow: auto;
 }
+.md .code-block {
+  margin: 0.6em 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.md .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-3);
+  background: var(--panel-3);
+  border-bottom: 1px solid var(--border);
+}
+.md .code-lang {
+  user-select: none;
+}
+.md .code-copy {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+.md .code-copy:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.md .code-copy.copied {
+  color: var(--completed);
+}
+.md .code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 10px 12px;
+  overflow: auto;
+}
 .md code {
   background: var(--panel-2);
   border: 1px solid var(--hairline-soft);
@@ -593,6 +667,53 @@ h2.h {
   background: none;
   border: 0;
   padding: 0;
+}
+
+/* Syntax highlighting (highlight.js) */
+.hljs-keyword,
+.hljs-name {
+  color: var(--syn-keyword);
+}
+.hljs-built_in,
+.hljs-type {
+  color: var(--syn-type);
+}
+.hljs-literal,
+.hljs-number,
+.hljs-symbol {
+  color: var(--syn-number);
+}
+.hljs-string,
+.hljs-regexp {
+  color: var(--syn-string);
+}
+.hljs-title,
+.hljs-section {
+  color: var(--syn-title);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property {
+  color: var(--syn-attr);
+}
+.hljs-variable,
+.hljs-params {
+  color: var(--text);
+}
+.hljs-comment,
+.hljs-doctag {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+.hljs-meta,
+.hljs-tag {
+  color: var(--syn-meta);
+}
+.hljs-addition {
+  color: var(--syn-addition);
+}
+.hljs-deletion {
+  color: var(--syn-deletion);
 }
 .md a {
   color: var(--link);

@@ -1,5 +1,6 @@
-import { marked } from 'marked';
+import { marked, type Tokens } from 'marked';
 import DOMPurify from 'dompurify';
+import { escapeHtml, highlightCode } from './highlight';
 
 let hooked = false;
 
@@ -15,10 +16,18 @@ function ensureHooks(): void {
   });
 }
 
+const renderer = new marked.Renderer();
+renderer.code = ({ text, lang }: Tokens.Code): string => {
+  const rawLang = (lang ?? '').trim().split(/\s+/)[0] ?? '';
+  const { html, language } = highlightCode(text, rawLang);
+  const label = escapeHtml(rawLang || language || 'text');
+  return `<div class="code-block"><div class="code-head"><span class="code-lang mono">${label}</span></div><pre><code class="hljs${language ? ` language-${escapeHtml(language)}` : ''}">${html}</code></pre></div>`;
+};
+
 /** Markdown -> sanitized HTML. Safe to pass to {@html}. */
 export function renderMarkdown(src: string): string {
   ensureHooks();
-  const html = marked.parse(src, { async: false, gfm: true, breaks: false });
+  const html = marked.parse(src, { async: false, gfm: true, breaks: false, renderer });
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select'],
