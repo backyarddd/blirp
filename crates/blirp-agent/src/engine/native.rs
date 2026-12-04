@@ -13,8 +13,8 @@ use crate::providers::{self, ProviderError};
 use crate::tools::{SubagentSpawner, ToolContext, ToolOutput, ToolRegistry};
 use blirp_core::config::{Config, HookEvent};
 use blirp_core::model::{
-    ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, PendingApproval, PermissionMode,
-    RecordStatus, Session, StopReason, SwitchMode,
+    ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, OutputStream, PendingApproval,
+    PermissionMode, RecordStatus, Session, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::{redact, redact_json};
@@ -1309,6 +1309,18 @@ impl NativeEngine {
         duration_ms: i64,
         tx: &mpsc::UnboundedSender<HarnessEvent>,
     ) {
+        if call.name == "spawn_subagent" && !out.content.trim().is_empty() {
+            let _ = tx.send(HarnessEvent::ToolOutputDelta {
+                turn_id: params.turn_id.clone(),
+                call_id: call.id.clone(),
+                stream: if out.is_error {
+                    OutputStream::Stderr
+                } else {
+                    OutputStream::Stdout
+                },
+                chunk: out.content.clone(),
+            });
+        }
         let _ = tx.send(HarnessEvent::ToolCallFinished {
             turn_id: params.turn_id.clone(),
             call_id: call.id.clone(),

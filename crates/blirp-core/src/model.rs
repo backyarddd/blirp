@@ -2416,6 +2416,71 @@ pub struct CustomCommandItem {
     pub prompt: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SessionMcpServer {
+    pub name: String,
+    pub source: String,
+    pub transport: crate::config::McpTransport,
+    pub target: String,
+    pub enabled: bool,
+    pub trusted: bool,
+    pub connected: bool,
+    pub tool_count: u32,
+    pub tools: Vec<McpToolInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SessionMcpOverview {
+    pub project_trusted: bool,
+    pub project_config_path: Option<String>,
+    pub servers: Vec<SessionMcpServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProviderUsageSummary {
+    pub provider_id: String,
+    pub engine_kind: EngineKind,
+    pub today_usd: f64,
+    pub week_usd: f64,
+    pub total_usd: f64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub sessions_today: i64,
+    pub sessions_total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: Option<i64>,
+    pub window_mins: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ProviderQuota {
+    pub provider_id: String,
+    pub display_name: String,
+    pub status: String,
+    pub plan_type: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    pub balance_usd: Option<f64>,
+    pub limit_usd: Option<f64>,
+    pub usage_daily_usd: Option<f64>,
+    pub usage_weekly_usd: Option<f64>,
+    pub detail: Option<String>,
+    pub observed_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct UsageSummary {
     pub today_usd: f64,
@@ -2423,6 +2488,10 @@ pub struct UsageSummary {
     pub total_usd: f64,
     pub sessions_today: i64,
     pub openrouter_remaining_usd: Option<f64>,
+    #[serde(default)]
+    pub providers: Vec<ProviderUsageSummary>,
+    #[serde(default)]
+    pub quotas: Vec<ProviderQuota>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2476,14 +2545,15 @@ mod tests {
             EngineKind, EffortLevel, PermissionMode, ProviderKind, ProviderAuthSource,
             ToolCategory, OutputStream, RiskLevel, ApprovalDecision, SwitchMode, StopReason,
             DiffLineKind, BoardStatus, PromptQueueMode, ModelPricing, ModelSpec, ProviderInfo,
-            McpServerStatus, ProvidersOverview, SetProviderSecret, OAuthStartResponse,
+            McpServerStatus, McpToolInfo, SessionMcpServer, SessionMcpOverview,
+            ProvidersOverview, SetProviderSecret, OAuthStartResponse,
             DiffLine, DiffHunk, BoardItem, PendingApproval, HarnessCheckpoint,
             SessionDiffFile, SessionDiff, RevertCheckpointRequest, RevertCheckpointResponse,
             HarnessEvent, SequencedHarnessEvent, HarnessServerMessage, HarnessClientMessage,
             HookEvent, HarnessHookConfig, SessionPreset, RewindRequest, RewindResponse,
             GitStageRequest, GitCommitRequest, GitCommitResponse, GitPrStatus, GitCreatePrRequest,
             CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,
-            UsageSummary, AttentionItem,
+            ProviderUsageSummary, QuotaWindow, ProviderQuota, UsageSummary, AttentionItem,
             Config, DaemonConfig, MachineConfig, AgentsConfig, CustomAgent, SessionsConfig,
             HarnessConfig, ProviderConfig, McpTransport, McpServerConfig, McpConfig,
             FilesScanState, ExcludedGroup, FilesPreview, crate::files::rules::Reason,

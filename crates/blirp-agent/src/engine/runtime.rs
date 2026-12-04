@@ -5,6 +5,7 @@
 
 use crate::ir::CanonicalMessage;
 use crate::policy::ApprovalGate;
+use crate::quota::QuotaTracker;
 use crate::runtimes::{ApprovalResponder, RuntimeError, RuntimeTurnRequest, run_runtime_turn};
 use blirp_core::config::Config;
 use blirp_core::model::{
@@ -46,11 +47,12 @@ pub struct RuntimeEngineResult {
 /// Bridge from `HarnessManager` into `crate::runtimes::run_runtime_turn`.
 pub struct RuntimeEngine {
     store: Arc<Store>,
+    quota: QuotaTracker,
 }
 
 impl RuntimeEngine {
-    pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<Store>, quota: QuotaTracker) -> Self {
+        Self { store, quota }
     }
 
     pub async fn run_turn(
@@ -145,22 +147,143 @@ impl RuntimeEngine {
             extra_env: params.extra_env,
             attachments: params.attachments,
             blirp_home: params.blirp_home,
+            quota: Some(self.quota.clone()),
         };
 
-        let result = run_runtime_turn(
+        let (
+            prior_provider_id,
+            base_in,
+            base_out,
+            base_cr,
+            base_cw,
+            base_cost,
+            init_ctx_used,
+            init_ctx_limit,
+        ) = self
+            .store
+            .get_session(&params.session_id)
+            .ok()
+            .flatten()
+            .map_or((None, 0, 0, 0, 0, 0.0, 0, 0), |s| {
+                (
+                    s.provider_id,
+                    s.tokens_in,
+                    s.tokens_out,
+                    s.cache_read_tokens,
+                    s.cache_write_tokens,
+                    s.cost_usd,
+                    s.context_used,
+                    s.context_limit,
+                )
+            });
+
+        let (rt_tx, mut rt_rx) = mpsc::unbounded_channel();
+        let fwd_store = self.store.clone();
+        let fwd_sid = params.session_id.clone();
+        let fwd_tx = tx.clone();
+        let (codex_cumulative_tokens, acp_cumulative_cost) = runtime_usage_modes(
             &params.provider_id,
-            config,
-            req,
-            tx.clone(),
-            responder,
-            cancel,
-        )
-        .await;
+            params.external_session_id.as_deref(),
+            prior_provider_id.as_deref(),
+        );
+        let fwd_task = tokio::spawn(async move {
+            let mut turn_in: i64 = 0;
+            let mut turn_out: i64 = 0;
+            let mut turn_cr: i64 = 0;
+            let mut turn_cw: i64 = 0;
+            let mut turn_cost: f64 = 0.0;
+            let mut prev_ctx_used: i64 = init_ctx_used;
+            let mut prev_ctx_limit: i64 = init_ctx_limit;
+
+            while let Some(ev) = rt_rx.recv().await {
+                match ev {
+                    HarnessEvent::UsageUpdated {
+                        turn_id,
+                        tokens_in,
+                        tokens_out,
+                        cache_read,
+                        cache_write,
+                        context_used,
+                        context_limit,
+                        cost_usd,
+                    } => {
+                        turn_in = turn_in.max(tokens_in);
+                        turn_out = turn_out.max(tokens_out);
+                        turn_cr = turn_cr.max(cache_read);
+                        turn_cw = turn_cw.max(cache_write);
+                        if cost_usd > 0.0 {
+                            turn_cost = turn_cost.max(cost_usd);
+                        }
+                        let eff_ctx_used = if context_used > 0 {
+                            context_used
+                        } else {
+                            prev_ctx_used
+                        };
+                        let eff_ctx_limit = if context_limit > 0 {
+                            context_limit
+                        } else {
+                            prev_ctx_limit
+                        };
+                        prev_ctx_used = eff_ctx_used;
+                        prev_ctx_limit = eff_ctx_limit;
+
+                        let (cum_in, cum_out, cum_cr, cum_cw, cum_cost) = accumulate_runtime_usage(
+                            (base_in, base_out, base_cr, base_cw, base_cost),
+                            (turn_in, turn_out, turn_cr, turn_cw, turn_cost),
+                            codex_cumulative_tokens,
+                            acp_cumulative_cost,
+                        );
+
+                        let now = blirp_core::now_ms();
+                        let _ = fwd_store.modify_session(&fwd_sid, |s| {
+                            s.tokens_in = cum_in;
+                            s.tokens_out = cum_out;
+                            s.cache_read_tokens = cum_cr;
+                            s.cache_write_tokens = cum_cw;
+                            s.cost_usd = cum_cost;
+                            s.context_used = eff_ctx_used;
+                            if eff_ctx_limit > 0 {
+                                s.context_limit = eff_ctx_limit;
+                            }
+                            s.last_activity_at = now;
+                            if eff_ctx_limit > 0
+                                && eff_ctx_used.saturating_mul(10)
+                                    >= eff_ctx_limit.saturating_mul(9)
+                            {
+                                s.context_near_full_at.get_or_insert(now);
+                            }
+                        });
+
+                        let _ = fwd_tx.send(HarnessEvent::UsageUpdated {
+                            turn_id,
+                            tokens_in: cum_in,
+                            tokens_out: cum_out,
+                            cache_read: cum_cr,
+                            cache_write: cum_cw,
+                            context_used: eff_ctx_used,
+                            context_limit: eff_ctx_limit,
+                            cost_usd: cum_cost,
+                        });
+                    }
+                    other => {
+                        let _ = fwd_tx.send(other);
+                    }
+                }
+            }
+        });
+
+        let result =
+            run_runtime_turn(&params.provider_id, config, req, rt_tx, responder, cancel).await;
+
+        let _ = fwd_task.await;
 
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
 
         match result {
             Ok(rt) => {
+                for quota in rt.quota_updates {
+                    self.quota.record(quota);
+                }
                 if let Some(ref ext_id) = rt.external_session_id {
                     let _ = self.store.modify_session(&params.session_id, |s| {
                         s.agent_session_id = Some(ext_id.clone());
@@ -185,13 +308,13 @@ impl RuntimeEngine {
                 }
                 let _ = tx.send(HarnessEvent::TurnFinished {
                     turn_id: params.turn_id,
-                    stop_reason: StopReason::EndTurn,
+                    stop_reason: rt.stop_reason,
                     duration_ms,
                 });
                 RuntimeEngineResult {
                     external_session_id: rt.external_session_id,
                     final_text: rt.final_text,
-                    stop_reason: StopReason::EndTurn,
+                    stop_reason: rt.stop_reason,
                 }
             }
             Err(RuntimeError::Cancelled) => {
@@ -275,5 +398,109 @@ impl RuntimeEngine {
             text: redact(text).into_owned(),
             meta,
         });
+    }
+}
+
+/// Determine whether a runtime turn's token counts (Codex) or cost (ACP) are
+/// already cumulative across the resumed external session.
+fn runtime_usage_modes(
+    provider_id: &str,
+    external_session_id: Option<&str>,
+    prior_provider_id: Option<&str>,
+) -> (bool, bool) {
+    let resuming_same_provider = external_session_id.is_some_and(|s| !s.trim().is_empty())
+        && prior_provider_id == Some(provider_id);
+    let codex_cumulative_tokens = provider_id == "codex" && resuming_same_provider;
+    let is_acp = provider_id != "codex" && provider_id != "claude_code";
+    let acp_cumulative_cost = is_acp && resuming_same_provider;
+    (codex_cumulative_tokens, acp_cumulative_cost)
+}
+
+fn accumulate_runtime_usage(
+    base: (i64, i64, i64, i64, f64),
+    turn: (i64, i64, i64, i64, f64),
+    codex_cumulative_tokens: bool,
+    acp_cumulative_cost: bool,
+) -> (i64, i64, i64, i64, f64) {
+    let (base_in, base_out, base_cr, base_cw, base_cost) = base;
+    let (turn_in, turn_out, turn_cr, turn_cw, turn_cost) = turn;
+    let (cum_in, cum_out, cum_cr, cum_cw) = if codex_cumulative_tokens {
+        (
+            base_in.max(turn_in),
+            base_out.max(turn_out),
+            base_cr.max(turn_cr),
+            base_cw.max(turn_cw),
+        )
+    } else {
+        (
+            base_in.saturating_add(turn_in),
+            base_out.saturating_add(turn_out),
+            base_cr.saturating_add(turn_cr),
+            base_cw.saturating_add(turn_cw),
+        )
+    };
+    let cum_cost = if acp_cumulative_cost {
+        base_cost.max(turn_cost)
+    } else {
+        base_cost + turn_cost
+    };
+    (cum_in, cum_out, cum_cr, cum_cw, cum_cost)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_and_acp_usage_accumulation_handles_fresh_resumed_and_provider_switch() {
+        // Fresh Codex thread after switching from Claude must ADD rather than max.
+        let (codex_cum, acp_cum) = runtime_usage_modes("codex", None, Some("claude_code"));
+        assert!(!codex_cum);
+        assert!(!acp_cum);
+        let (ti, to, cr, cw, cost) = accumulate_runtime_usage(
+            (50_000, 2_000, 10_000, 1_000, 0.25),
+            (12_000, 500, 4_000, 0, 0.0),
+            codex_cum,
+            acp_cum,
+        );
+        assert_eq!((ti, to, cr, cw), (62_000, 2_500, 14_000, 1_000));
+        assert!((cost - 0.25).abs() < 1e-9);
+
+        // Resumed Codex thread with matching prior provider uses max for thread-cumulative totals.
+        let (codex_cum, acp_cum) = runtime_usage_modes("codex", Some("thr_1"), Some("codex"));
+        assert!(codex_cum);
+        assert!(!acp_cum);
+        let (ti, to, cr, cw, _) = accumulate_runtime_usage(
+            (12_000, 500, 4_000, 0, 0.0),
+            (28_000, 1_100, 14_000, 0, 0.0),
+            codex_cum,
+            acp_cum,
+        );
+        assert_eq!((ti, to, cr, cw), (28_000, 1_100, 14_000, 0));
+
+        // Resumed ACP session avoids double-counting session-cumulative `cost.amount`.
+        let (codex_cum, acp_cum) = runtime_usage_modes("opencode", Some("acp_1"), Some("opencode"));
+        assert!(!codex_cum);
+        assert!(acp_cum);
+        let (ti, to, _, _, cost) = accumulate_runtime_usage(
+            (3_000, 400, 0, 0, 0.04),
+            (2_000, 300, 0, 0, 0.07),
+            codex_cum,
+            acp_cum,
+        );
+        assert_eq!((ti, to), (5_000, 700));
+        assert!((cost - 0.07).abs() < 1e-9);
+
+        // Fresh ACP session adds cost on top of prior session cost.
+        let (codex_cum, acp_cum) = runtime_usage_modes("opencode", None, Some("claude_code"));
+        assert!(!codex_cum);
+        assert!(!acp_cum);
+        let (_, _, _, _, cost) = accumulate_runtime_usage(
+            (3_000, 400, 0, 0, 0.04),
+            (2_000, 300, 0, 0, 0.03),
+            codex_cum,
+            acp_cum,
+        );
+        assert!((cost - 0.07).abs() < 1e-9);
     }
 }

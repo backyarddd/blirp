@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod ir;
 pub mod policy;
 pub mod providers;
+pub mod quota;
 pub mod runtimes;
 pub mod skills;
 pub mod tools;

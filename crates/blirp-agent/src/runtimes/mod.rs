@@ -21,8 +21,8 @@ use blirp_core::claude_token;
 use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, EngineKind, HarnessEvent, ModelPricing, ModelSpec,
-    PendingApproval, PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, RiskLevel,
-    ToolCategory,
+    PendingApproval, PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, ProviderQuota,
+    RiskLevel, StopReason, ToolCategory,
 };
 use blirp_core::paths::Paths;
 use blirp_core::proc_tree::ProcessTree;
@@ -86,12 +86,15 @@ pub struct RuntimeTurnRequest {
     pub extra_env: Vec<(String, String)>,
     pub attachments: Vec<String>,
     pub blirp_home: PathBuf,
+    pub quota: Option<crate::quota::QuotaTracker>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RuntimeTurnResult {
     pub external_session_id: Option<String>,
     pub final_text: String,
+    pub stop_reason: StopReason,
+    pub quota_updates: Vec<ProviderQuota>,
 }
 
 pub type ApprovalResponder = Box<

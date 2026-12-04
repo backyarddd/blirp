@@ -127,7 +127,17 @@ fn agents_in_flight(p: &Value) -> bool {
                     Some("subagent" | "workflow")
                 ) && !matches!(
                     t.get("status").and_then(Value::as_str),
-                    Some("completed" | "failed" | "killed" | "stopped" | "cancelled")
+                    Some(
+                        "completed"
+                            | "failed"
+                            | "killed"
+                            | "stopped"
+                            | "cancelled"
+                            | "canceled"
+                            | "done"
+                            | "errored"
+                            | "timed_out"
+                    )
                 )
             })
         })

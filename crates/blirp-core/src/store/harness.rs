@@ -7,7 +7,7 @@
 //! summaries replicate through `events`.
 
 use super::{Result, Store, all, one};
-use crate::model::{BoardItem, HarnessCheckpoint};
+use crate::model::{BoardItem, HarnessCheckpoint, ProviderUsageSummary};
 use rusqlite::params;
 
 /// One persisted canonical turn row for exact provider replay.
@@ -403,6 +403,56 @@ impl Store {
             Ok(row)
         })
     }
+
+    /// Per-provider usage rollup across non-deleted projects, grouped by
+    /// `COALESCE(NULLIF(provider_id, ''), agent)` and `engine_kind`.
+    pub fn provider_usage_summary(&self, now_ms: i64) -> Result<Vec<ProviderUsageSummary>> {
+        let today_cutoff = now_ms.saturating_sub(86_400_000);
+        let week_cutoff = now_ms.saturating_sub(7 * 86_400_000);
+        self.read(|c| {
+            all(
+                c,
+                "SELECT
+                     COALESCE(NULLIF(provider_id, ''), agent) AS resolved_provider,
+                     engine_kind,
+                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
+                     COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
+                     COALESCE(SUM(cost_usd), 0.0),
+                     COALESCE(SUM(tokens_in), 0),
+                     COALESCE(SUM(tokens_out), 0),
+                     COALESCE(SUM(cache_read_tokens), 0),
+                     COALESCE(SUM(cache_write_tokens), 0),
+                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0),
+                     COUNT(*)
+                   FROM sessions
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM projects p
+                       WHERE p.id = sessions.project_id
+                         AND p.deleted = 1
+                         AND p.merged_into IS NULL
+                  )
+                  GROUP BY resolved_provider, engine_kind
+                  ORDER BY COALESCE(SUM(cost_usd), 0.0) DESC,
+                           (COALESCE(SUM(tokens_in), 0) + COALESCE(SUM(tokens_out), 0)) DESC",
+                params![today_cutoff, week_cutoff],
+                |r| {
+                    Ok(ProviderUsageSummary {
+                        provider_id: r.get(0)?,
+                        engine_kind: r.get(1)?,
+                        today_usd: r.get(2)?,
+                        week_usd: r.get(3)?,
+                        total_usd: r.get(4)?,
+                        tokens_in: r.get(5)?,
+                        tokens_out: r.get(6)?,
+                        cache_read_tokens: r.get(7)?,
+                        cache_write_tokens: r.get(8)?,
+                        sessions_today: r.get(9)?,
+                        sessions_total: r.get(10)?,
+                    })
+                },
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -619,5 +669,103 @@ mod tests {
         assert!((week - 7.75).abs() < 1e-9, "week={week}");
         assert!((total - 17.75).abs() < 1e-9, "total={total}");
         assert_eq!(sessions_today, 2);
+    }
+
+    #[test]
+    fn provider_usage_summary_groups_by_provider_and_engine_and_sorts() {
+        let (_dir, store) = temp_store();
+        let now = 100 * 86_400_000_i64;
+        let day = 86_400_000_i64;
+
+        let active_proj = Project {
+            id: "p-active".into(),
+            name: "Active".into(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            chats: false,
+            merged_into: None,
+        };
+        let mut deleted_proj = Project {
+            id: "p-deleted".into(),
+            name: "Deleted".into(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            chats: false,
+            merged_into: None,
+        };
+        store.apply(Change::Project(active_proj)).unwrap();
+        store.apply(Change::Project(deleted_proj.clone())).unwrap();
+
+        // Native anthropic session today
+        let mut s1 = sample_session("s1", "p-active", now - 1_000, 2.5);
+        s1.tokens_in = 1000;
+        s1.tokens_out = 400;
+        s1.cache_read_tokens = 250;
+        s1.cache_write_tokens = 50;
+        store.insert_session(&s1).unwrap();
+
+        // Native anthropic session 3 days ago
+        let mut s2 = sample_session("s2", "p-active", now - 3 * day, 1.0);
+        s2.tokens_in = 500;
+        s2.tokens_out = 200;
+        store.insert_session(&s2).unwrap();
+
+        // Runtime codex session with $0 cost but lots of tokens (fallback to agent when provider_id empty)
+        let mut s3 = sample_session("s3", "p-active", now - 2_000, 0.0);
+        s3.engine_kind = EngineKind::Runtime;
+        s3.provider_id = Some(String::new());
+        s3.agent = "codex".into();
+        s3.tokens_in = 50_000;
+        s3.tokens_out = 10_000;
+        s3.cache_read_tokens = 20_000;
+        store.insert_session(&s3).unwrap();
+
+        // Runtime claude_code session with $0 cost and fewer tokens
+        let mut s4 = sample_session("s4", "p-active", now - 10 * day, 0.0);
+        s4.engine_kind = EngineKind::Runtime;
+        s4.provider_id = Some("claude_code".into());
+        s4.tokens_in = 1_000;
+        s4.tokens_out = 500;
+        store.insert_session(&s4).unwrap();
+
+        // Deleted project session should be excluded
+        let s_del = sample_session("s-del", "p-deleted", now - 1_000, 50.0);
+        store.insert_session(&s_del).unwrap();
+        deleted_proj.deleted = true;
+        deleted_proj.updated_at = now + 1;
+        store.apply(Change::Project(deleted_proj)).unwrap();
+
+        let providers = store.provider_usage_summary(now).unwrap();
+        assert_eq!(providers.len(), 3);
+
+        // 1st: anthropic/native ($3.50)
+        assert_eq!(providers[0].provider_id, "anthropic");
+        assert_eq!(providers[0].engine_kind, EngineKind::Native);
+        assert!((providers[0].today_usd - 2.5).abs() < 1e-9);
+        assert!((providers[0].week_usd - 3.5).abs() < 1e-9);
+        assert!((providers[0].total_usd - 3.5).abs() < 1e-9);
+        assert_eq!(providers[0].tokens_in, 1500);
+        assert_eq!(providers[0].tokens_out, 600);
+        assert_eq!(providers[0].cache_read_tokens, 250);
+        assert_eq!(providers[0].cache_write_tokens, 50);
+        assert_eq!(providers[0].sessions_today, 1);
+        assert_eq!(providers[0].sessions_total, 2);
+
+        // 2nd: codex/runtime ($0, 60k tokens)
+        assert_eq!(providers[1].provider_id, "codex");
+        assert_eq!(providers[1].engine_kind, EngineKind::Runtime);
+        assert_eq!(providers[1].tokens_in, 50_000);
+        assert_eq!(providers[1].tokens_out, 10_000);
+        assert_eq!(providers[1].cache_read_tokens, 20_000);
+        assert_eq!(providers[1].sessions_today, 1);
+        assert_eq!(providers[1].sessions_total, 1);
+
+        // 3rd: claude_code/runtime ($0, 1.5k tokens)
+        assert_eq!(providers[2].provider_id, "claude_code");
+        assert_eq!(providers[2].engine_kind, EngineKind::Runtime);
+        assert_eq!(providers[2].sessions_today, 0);
+        assert_eq!(providers[2].sessions_total, 1);
     }
 }

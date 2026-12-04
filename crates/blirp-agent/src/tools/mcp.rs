@@ -6,7 +6,7 @@
 use crate::ir::ToolSpec;
 use crate::tools::ToolOutput;
 use blirp_core::config::{Config, McpConfig, McpServerConfig, McpTransport};
-use blirp_core::model::McpServerStatus;
+use blirp_core::model::{McpServerStatus, McpToolInfo, SessionMcpOverview, SessionMcpServer};
 use blirp_core::paths::path_key;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
@@ -33,7 +33,9 @@ struct ConnectedServer {
 #[derive(Default)]
 struct McpState {
     servers: HashMap<(Option<String>, String), ConnectedServer>,
-    statuses: Vec<McpServerStatus>,
+    global_statuses: Vec<McpServerStatus>,
+    project_statuses: BTreeMap<(String, String), McpServerStatus>,
+    errors: HashMap<(Option<String>, String), String>,
 }
 
 /// Manages outbound MCP client connections configured in `[mcp]`.
@@ -47,13 +49,37 @@ impl McpManager {
         Self::default()
     }
 
-    /// Connect (or reconnect) all enabled MCP servers from `cfg`. Failures on
-    /// individual servers are recorded in `statuses` without aborting startup.
+    /// Connect (or reconnect) all enabled global MCP servers from `cfg`.
+    /// Only global `(None, _)` entries are disconnected and replaced; any
+    /// connected project-scoped `(Some(_), _)` servers remain untouched.
     pub async fn sync_from_config(&self, cfg: &McpConfig) {
-        self.shutdown().await;
+        let old_global = {
+            let mut guard = self.inner.write().await;
+            guard.errors.retain(|(scope, _), _| scope.is_some());
+            guard.global_statuses.clear();
+            let keys: Vec<_> = guard
+                .servers
+                .keys()
+                .filter(|(scope, _)| scope.is_none())
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(srv) = guard.servers.remove(&key) {
+                    removed.push((key.1, srv));
+                }
+            }
+            removed
+        };
+        for (name, srv) in old_global {
+            if let Err(e) = srv.client.cancel().await {
+                tracing::debug!(server = %name, error = %e, "MCP global client disconnect error");
+            }
+        }
 
         let mut servers = HashMap::new();
         let mut statuses = Vec::with_capacity(cfg.servers.len());
+        let mut errors = HashMap::new();
 
         for srv in &cfg.servers {
             let clean_name = sanitize_server_name(&srv.name);
@@ -86,6 +112,7 @@ impl McpManager {
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(server = %srv.name, error = %err, "MCP server connect failed");
+                    errors.insert((None, clean_name), err.clone());
                     statuses.push(McpServerStatus {
                         name: srv.name.clone(),
                         enabled: true,
@@ -97,24 +124,45 @@ impl McpManager {
                 }
                 Err(_) => {
                     tracing::warn!(server = %srv.name, "MCP server connect timed out");
+                    let err_msg = format!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs());
+                    errors.insert((None, clean_name), err_msg.clone());
                     statuses.push(McpServerStatus {
                         name: srv.name.clone(),
                         enabled: true,
                         transport: srv.transport,
                         connected: false,
                         tool_count: 0,
-                        error: Some(format!(
-                            "connect timed out after {}s",
-                            CONNECT_TIMEOUT.as_secs()
-                        )),
+                        error: Some(err_msg),
                     });
                 }
             }
         }
 
-        let mut guard = self.inner.write().await;
-        guard.servers = servers;
-        guard.statuses = statuses;
+        let raced_global = {
+            let mut guard = self.inner.write().await;
+            let keys: Vec<_> = guard
+                .servers
+                .keys()
+                .filter(|(scope, _)| scope.is_none())
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(srv) = guard.servers.remove(&key) {
+                    removed.push((key.1, srv));
+                }
+            }
+            guard.errors.retain(|(scope, _), _| scope.is_some());
+            guard.servers.extend(servers);
+            guard.errors.extend(errors);
+            guard.global_statuses = statuses;
+            removed
+        };
+        for (name, srv) in raced_global {
+            if let Err(e) = srv.client.cancel().await {
+                tracing::debug!(server = %name, error = %e, "MCP raced global client cancel error");
+            }
+        }
     }
 
     /// Discover and connect project-scoped MCP servers from `<cwd>/.blirp/mcp.json`
@@ -126,13 +174,22 @@ impl McpManager {
             return;
         }
 
+        let enabled_global_names: HashSet<String> = config
+            .mcp
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| sanitize_server_name(&s.name))
+            .collect();
+
         let scope = project_scope_key(cwd);
         let mut to_connect = Vec::new();
         {
             let guard = self.inner.read().await;
             for srv in candidates {
                 let clean_name = sanitize_server_name(&srv.name);
-                if guard.servers.contains_key(&(None, clean_name.clone()))
+                if enabled_global_names.contains(&clean_name)
+                    || guard.servers.contains_key(&(None, clean_name.clone()))
                     || guard
                         .servers
                         .contains_key(&(Some(scope.clone()), clean_name.clone()))
@@ -153,7 +210,9 @@ impl McpManager {
             let raced_conn = {
                 let mut guard = self.inner.write().await;
                 let scoped_key = (Some(scope.clone()), clean_name.clone());
-                if guard.servers.contains_key(&(None, clean_name.clone()))
+                let status_key = (scope.clone(), clean_name.clone());
+                if enabled_global_names.contains(&clean_name)
+                    || guard.servers.contains_key(&(None, clean_name.clone()))
                     || guard.servers.contains_key(&scoped_key)
                 {
                     match outcome {
@@ -164,43 +223,51 @@ impl McpManager {
                     match outcome {
                         Ok(Ok(conn)) => {
                             let tool_count = u32::try_from(conn.tools.len()).unwrap_or(u32::MAX);
-                            guard.statuses.retain(|s| s.name != srv.name);
-                            guard.statuses.push(McpServerStatus {
-                                name: srv.name.clone(),
-                                enabled: true,
-                                transport: srv.transport,
-                                connected: true,
-                                tool_count,
-                                error: None,
-                            });
+                            guard.errors.remove(&scoped_key);
+                            guard.project_statuses.insert(
+                                status_key,
+                                McpServerStatus {
+                                    name: srv.name.clone(),
+                                    enabled: true,
+                                    transport: srv.transport,
+                                    connected: true,
+                                    tool_count,
+                                    error: None,
+                                },
+                            );
                             guard.servers.insert(scoped_key, conn);
                         }
                         Ok(Err(err)) => {
                             tracing::warn!(server = %srv.name, error = %err, "project MCP server connect failed");
-                            guard.statuses.retain(|s| s.name != srv.name);
-                            guard.statuses.push(McpServerStatus {
-                                name: srv.name.clone(),
-                                enabled: true,
-                                transport: srv.transport,
-                                connected: false,
-                                tool_count: 0,
-                                error: Some(err),
-                            });
+                            guard.errors.insert(scoped_key, err.clone());
+                            guard.project_statuses.insert(
+                                status_key,
+                                McpServerStatus {
+                                    name: srv.name.clone(),
+                                    enabled: true,
+                                    transport: srv.transport,
+                                    connected: false,
+                                    tool_count: 0,
+                                    error: Some(err),
+                                },
+                            );
                         }
                         Err(_) => {
                             tracing::warn!(server = %srv.name, "project MCP server connect timed out");
-                            guard.statuses.retain(|s| s.name != srv.name);
-                            guard.statuses.push(McpServerStatus {
-                                name: srv.name.clone(),
-                                enabled: true,
-                                transport: srv.transport,
-                                connected: false,
-                                tool_count: 0,
-                                error: Some(format!(
-                                    "connect timed out after {}s",
-                                    CONNECT_TIMEOUT.as_secs()
-                                )),
-                            });
+                            let err_msg =
+                                format!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs());
+                            guard.errors.insert(scoped_key, err_msg.clone());
+                            guard.project_statuses.insert(
+                                status_key,
+                                McpServerStatus {
+                                    name: srv.name.clone(),
+                                    enabled: true,
+                                    transport: srv.transport,
+                                    connected: false,
+                                    tool_count: 0,
+                                    error: Some(err_msg),
+                                },
+                            );
                         }
                     }
                     None
@@ -221,7 +288,122 @@ impl McpManager {
 
     /// Current connection & tool-count status of all configured MCP servers.
     pub async fn statuses(&self) -> Vec<McpServerStatus> {
-        self.inner.read().await.statuses.clone()
+        let guard = self.inner.read().await;
+        let mut out = guard.global_statuses.clone();
+        out.extend(guard.project_statuses.values().cloned());
+        out
+    }
+
+    /// Build a session-scoped MCP overview including global `[mcp]` servers and
+    /// discovered project `.blirp/mcp.json` / `.mcp.json` servers with trust state,
+    /// clean tool names, redacted targets (never exposing `env`), and scoped errors.
+    pub async fn session_overview(&self, cwd: &Path, config: &Config) -> SessionMcpOverview {
+        let project_trusted = is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects);
+        let scope = project_scope_key(cwd);
+        let (project_config_path, project_entries) = inspect_project_mcp_files(cwd);
+
+        let guard = self.inner.read().await;
+        let mut servers = Vec::new();
+        let mut seen_global: HashSet<String> = HashSet::new();
+
+        let build_entry = |srv: &McpServerConfig,
+                           source: String,
+                           trusted: bool,
+                           scope_opt: Option<String>|
+         -> SessionMcpServer {
+            let clean_name = sanitize_server_name(&srv.name);
+            let key = (scope_opt, clean_name.clone());
+            let prefix = format!("mcp__{clean_name}__");
+            let (connected, tool_count, tools) = match guard.servers.get(&key) {
+                Some(conn) => {
+                    let tools: Vec<McpToolInfo> = conn
+                        .tools
+                        .iter()
+                        .map(|t| McpToolInfo {
+                            name: t.name.strip_prefix(&prefix).unwrap_or(&t.name).to_string(),
+                            description: t.description.clone(),
+                        })
+                        .collect();
+                    let count = u32::try_from(tools.len()).unwrap_or(u32::MAX);
+                    (true, count, tools)
+                }
+                None => (false, 0, Vec::new()),
+            };
+            let error = guard.errors.get(&key).cloned();
+            SessionMcpServer {
+                name: srv.name.clone(),
+                source,
+                transport: srv.transport,
+                target: format_target(srv),
+                enabled: srv.enabled,
+                trusted,
+                connected,
+                tool_count,
+                tools,
+                error,
+            }
+        };
+
+        for srv in &config.mcp.servers {
+            let clean_name = sanitize_server_name(&srv.name);
+            if srv.enabled {
+                seen_global.insert(clean_name);
+            }
+            servers.push(build_entry(srv, "global".to_string(), true, None));
+        }
+
+        for (source, srv) in project_entries {
+            let clean_name = sanitize_server_name(&srv.name);
+            if seen_global.contains(&clean_name) {
+                continue;
+            }
+            servers.push(build_entry(
+                &srv,
+                source,
+                project_trusted,
+                Some(scope.clone()),
+            ));
+        }
+
+        SessionMcpOverview {
+            project_trusted,
+            project_config_path,
+            servers,
+        }
+    }
+
+    /// Reconnect global MCP servers from `config` and project-scoped MCP servers for `cwd`,
+    /// leaving connected servers belonging to other projects intact.
+    pub async fn reconnect_for_cwd(&self, cwd: &Path, config: &Config) {
+        let scope = project_scope_key(cwd);
+        let old = {
+            let mut guard = self.inner.write().await;
+            guard
+                .errors
+                .retain(|(s, _), _| s.is_some() && s.as_deref() != Some(scope.as_str()));
+            guard.global_statuses.clear();
+            guard.project_statuses.retain(|(s, _), _| s != &scope);
+            let keys: Vec<_> = guard
+                .servers
+                .keys()
+                .filter(|(s, _)| s.is_none() || s.as_deref() == Some(scope.as_str()))
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(srv) = guard.servers.remove(&key) {
+                    removed.push((key.1, srv));
+                }
+            }
+            removed
+        };
+        for (name, srv) in old {
+            if let Err(e) = srv.client.cancel().await {
+                tracing::debug!(server = %name, error = %e, "MCP client reconnect cancel error");
+            }
+        }
+        self.sync_from_config(&config.mcp).await;
+        self.sync_project_mcp_json(cwd, config).await;
     }
 
     /// Global MCP tools across connected config.toml servers, namespaced
@@ -328,7 +510,9 @@ impl McpManager {
     pub async fn shutdown(&self) {
         let old = {
             let mut guard = self.inner.write().await;
-            guard.statuses.clear();
+            guard.global_statuses.clear();
+            guard.project_statuses.clear();
+            guard.errors.clear();
             std::mem::take(&mut guard.servers)
         };
         for ((_, name), srv) in old {
@@ -339,15 +523,39 @@ impl McpManager {
     }
 }
 
-fn load_project_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig> {
-    if !is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects) {
-        return Vec::new();
+fn format_target(srv: &McpServerConfig) -> String {
+    match srv.transport {
+        McpTransport::Stdio => {
+            let cmd = srv.command.as_deref().map(str::trim).unwrap_or_default();
+            if srv.args.is_empty() {
+                cmd.to_string()
+            } else if cmd.is_empty() {
+                srv.args.join(" ")
+            } else {
+                format!("{cmd} {}", srv.args.join(" "))
+            }
+        }
+        McpTransport::StreamableHttp => srv
+            .url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
     }
+}
 
+fn inspect_project_mcp_files(cwd: &Path) -> (Option<String>, Vec<(String, McpServerConfig)>) {
+    let mut first_existing: Option<String> = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
-    for mcp_path in [cwd.join(".blirp").join("mcp.json"), cwd.join(".mcp.json")] {
+    for (label, mcp_path) in [
+        (".blirp/mcp.json", cwd.join(".blirp").join("mcp.json")),
+        (".mcp.json", cwd.join(".mcp.json")),
+    ] {
+        if mcp_path.is_file() && first_existing.is_none() {
+            first_existing = Some(label.to_string());
+        }
         let Ok(raw) = std::fs::read_to_string(&mcp_path) else {
             continue;
         };
@@ -363,9 +571,7 @@ fn load_project_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig>
             }
         };
         for (name, entry) in parsed.mcp_servers {
-            if entry.disabled.unwrap_or(false) || entry.enabled == Some(false) {
-                continue;
-            }
+            let enabled = !entry.disabled.unwrap_or(false) && entry.enabled != Some(false);
             let transport = if entry.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
                 McpTransport::StreamableHttp
             } else if entry
@@ -381,19 +587,34 @@ fn load_project_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig>
             if !seen.insert(clean_name) {
                 continue;
             }
-            out.push(McpServerConfig {
-                name,
-                enabled: true,
-                transport,
-                command: entry.command,
-                args: entry.args,
-                url: entry.url,
-                env: entry.env,
-            });
+            out.push((
+                label.to_string(),
+                McpServerConfig {
+                    name,
+                    enabled,
+                    transport,
+                    command: entry.command,
+                    args: entry.args,
+                    url: entry.url,
+                    env: entry.env,
+                },
+            ));
         }
     }
 
-    out
+    (first_existing, out)
+}
+
+fn load_project_mcp_servers(cwd: &Path, config: &Config) -> Vec<McpServerConfig> {
+    if !is_trusted_mcp_project(cwd, &config.harness.trusted_mcp_projects) {
+        return Vec::new();
+    }
+    inspect_project_mcp_files(cwd)
+        .1
+        .into_iter()
+        .map(|(_, srv)| srv)
+        .filter(|srv| srv.enabled)
+        .collect()
 }
 
 /// Return enabled global `[mcp]` servers plus trusted project MCP servers
@@ -701,6 +922,271 @@ mod tests {
         assert_eq!(
             effective[2].url.as_deref(),
             Some("https://example.invalid/mcp")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_overview_reports_global_and_project_trust_states() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".blirp")).unwrap();
+        std::fs::write(
+            dir.path().join(".blirp/mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "proj-stdio": {
+                        "command": "blirp_nonexistent_mcp_proj_bin",
+                        "args": ["--mode", "stdio"],
+                        "env": { "SECRET_TOKEN": "super-secret-value" }
+                    },
+                    "disabled-proj": {
+                        "command": "noop",
+                        "disabled": true
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("GLOBAL_KEY".into(), "secret-global-val".into());
+        let mut cfg = Config::default();
+        cfg.mcp.servers.push(McpServerConfig {
+            name: "global-http".into(),
+            enabled: true,
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: Vec::new(),
+            url: Some("https://mcp.example.invalid/http".into()),
+            env,
+        });
+
+        let mgr = McpManager::new();
+
+        // Untrusted project: lists global + project servers, project_trusted = false, no env leakage.
+        let overview = mgr.session_overview(dir.path(), &cfg).await;
+        assert!(!overview.project_trusted);
+        assert_eq!(
+            overview.project_config_path.as_deref(),
+            Some(".blirp/mcp.json")
+        );
+        assert_eq!(overview.servers.len(), 3);
+
+        let global_srv = overview
+            .servers
+            .iter()
+            .find(|s| s.name == "global-http")
+            .unwrap();
+        assert_eq!(global_srv.source, "global");
+        assert!(global_srv.trusted);
+        assert_eq!(global_srv.target, "https://mcp.example.invalid/http");
+        assert!(!global_srv.target.contains("secret-global-val"));
+
+        let proj_srv = overview
+            .servers
+            .iter()
+            .find(|s| s.name == "proj-stdio")
+            .unwrap();
+        assert_eq!(proj_srv.source, ".blirp/mcp.json");
+        assert!(!proj_srv.trusted);
+        assert!(proj_srv.enabled);
+        assert_eq!(
+            proj_srv.target,
+            "blirp_nonexistent_mcp_proj_bin --mode stdio"
+        );
+        assert!(!proj_srv.target.contains("super-secret-value"));
+        assert!(proj_srv.error.is_none());
+
+        let disabled_srv = overview
+            .servers
+            .iter()
+            .find(|s| s.name == "disabled-proj")
+            .unwrap();
+        assert!(!disabled_srv.enabled);
+
+        // Trust the project and sync: project server connect fails and records scoped error.
+        cfg.harness
+            .trusted_mcp_projects
+            .push(dir.path().to_string_lossy().into_owned());
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+
+        let trusted_overview = mgr.session_overview(dir.path(), &cfg).await;
+        assert!(trusted_overview.project_trusted);
+        let proj_after = trusted_overview
+            .servers
+            .iter()
+            .find(|s| s.name == "proj-stdio")
+            .unwrap();
+        assert!(proj_after.trusted);
+        assert!(!proj_after.connected);
+        assert!(proj_after.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn reconnect_for_cwd_preserves_other_project_entries_and_syncs_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        std::fs::write(
+            proj_a.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "srv-a": { "command": "blirp_nonexistent_a_bin" }
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_b.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "srv-b": { "command": "blirp_nonexistent_b_bin" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.harness
+            .trusted_mcp_projects
+            .push(proj_a.to_string_lossy().into_owned());
+        cfg.harness
+            .trusted_mcp_projects
+            .push(proj_b.to_string_lossy().into_owned());
+
+        let mgr = McpManager::new();
+        mgr.sync_project_mcp_json(&proj_a, &cfg).await;
+        mgr.sync_project_mcp_json(&proj_b, &cfg).await;
+
+        let b_before = mgr.session_overview(&proj_b, &cfg).await;
+        let b_srv_before = b_before.servers.iter().find(|s| s.name == "srv-b").unwrap();
+        assert!(b_srv_before.error.is_some());
+
+        // Replace proj_a's config and reconnect only proj_a.
+        std::fs::write(
+            proj_a.join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "srv-a2": { "command": "blirp_nonexistent_a2_bin" }
+                }
+            }"#,
+        )
+        .unwrap();
+        mgr.reconnect_for_cwd(&proj_a, &cfg).await;
+
+        // proj_b's recorded state must still be intact.
+        let b_after = mgr.session_overview(&proj_b, &cfg).await;
+        let b_srv_after = b_after.servers.iter().find(|s| s.name == "srv-b").unwrap();
+        assert_eq!(b_srv_after.error, b_srv_before.error);
+
+        let statuses = mgr.statuses().await;
+        assert!(statuses.iter().any(|s| s.name == "srv-b"));
+        assert!(statuses.iter().any(|s| s.name == "srv-a2"));
+        assert!(!statuses.iter().any(|s| s.name == "srv-a"));
+
+        // Verify enabled-failed global shadows project while disabled global does not hide project.
+        let proj_c = dir.path().join("proj-c");
+        std::fs::create_dir_all(proj_c.join(".blirp")).unwrap();
+        std::fs::write(
+            proj_c.join(".blirp/mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "shadowed": { "command": "blirp_nonexistent_proj_shadowed" },
+                    "overridden": { "command": "blirp_nonexistent_proj_override" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        cfg.harness
+            .trusted_mcp_projects
+            .push(proj_c.to_string_lossy().into_owned());
+        cfg.mcp.servers.push(McpServerConfig {
+            name: "shadowed".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("blirp_nonexistent_global_shadowed".into()),
+            args: Vec::new(),
+            url: None,
+            env: BTreeMap::new(),
+        });
+        cfg.mcp.servers.push(McpServerConfig {
+            name: "overridden".into(),
+            enabled: false,
+            transport: McpTransport::Stdio,
+            command: Some("blirp_nonexistent_global_disabled".into()),
+            args: Vec::new(),
+            url: None,
+            env: BTreeMap::new(),
+        });
+
+        mgr.reconnect_for_cwd(&proj_c, &cfg).await;
+
+        let overview_c = mgr.session_overview(&proj_c, &cfg).await;
+        let shadowed_entries: Vec<_> = overview_c
+            .servers
+            .iter()
+            .filter(|s| s.name == "shadowed")
+            .collect();
+        assert_eq!(shadowed_entries.len(), 1);
+        assert_eq!(shadowed_entries[0].source, "global");
+        assert!(shadowed_entries[0].error.is_some());
+
+        // Project `shadowed` must not have been connected or recorded at project scope.
+        let scope_c = project_scope_key(&proj_c);
+        {
+            let guard = mgr.inner.read().await;
+            assert!(
+                !guard
+                    .errors
+                    .contains_key(&(Some(scope_c.clone()), "shadowed".to_string()))
+            );
+            assert!(
+                guard
+                    .errors
+                    .contains_key(&(Some(scope_c), "overridden".to_string()))
+            );
+        }
+
+        // Disabled global `overridden` must NOT hide the project `overridden` server.
+        let overridden_entries: Vec<_> = overview_c
+            .servers
+            .iter()
+            .filter(|s| s.name == "overridden")
+            .collect();
+        assert_eq!(overridden_entries.len(), 2);
+        let proj_overridden = overridden_entries
+            .iter()
+            .find(|s| s.source == ".blirp/mcp.json")
+            .expect("project server visible when global is disabled");
+        assert!(proj_overridden.enabled);
+        assert!(proj_overridden.error.is_some());
+
+        // Effective list matches: global `shadowed` + project `overridden`.
+        let effective = collect_effective_mcp_servers(&proj_c, &cfg);
+        let eff_shadowed = effective.iter().find(|s| s.name == "shadowed").unwrap();
+        assert_eq!(
+            eff_shadowed.command.as_deref(),
+            Some("blirp_nonexistent_global_shadowed")
+        );
+        let eff_overridden = effective.iter().find(|s| s.name == "overridden").unwrap();
+        assert_eq!(
+            eff_overridden.command.as_deref(),
+            Some("blirp_nonexistent_proj_override")
+        );
+
+        // proj_b is STILL intact even after reconnecting proj_c with global servers.
+        let b_final = mgr.session_overview(&proj_b, &cfg).await;
+        assert!(
+            b_final
+                .servers
+                .iter()
+                .find(|s| s.name == "srv-b")
+                .unwrap()
+                .error
+                .is_some()
         );
     }
 }

@@ -157,7 +157,8 @@ async fn patch_settings(
             cfg.sync.hub = current.sync.hub;
             cfg.validate()
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
-            mcp_changed = current.mcp != cfg.mcp;
+            mcp_changed = current.mcp != cfg.mcp
+                || current.harness.trusted_mcp_projects != cfg.harness.trusted_mcp_projects;
             cfg.save(&state.paths.config_file())
                 .map_err(|e| ApiError::internal("writing config.toml", e))?;
             state.set_config(cfg);

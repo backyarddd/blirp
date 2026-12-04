@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, HarnessEvent, OutputStream, PendingApproval, PermissionMode, ToolCategory,
+    ApprovalDecision, HarnessEvent, OutputStream, PendingApproval, PermissionMode, ProviderQuota,
+    StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -31,6 +32,7 @@ pub struct CodexStreamState {
     pub streamed_text: bool,
     pub tool_starts: HashMap<String, Instant>,
     pub thinking_started: Option<Instant>,
+    pub quota_updates: Vec<ProviderQuota>,
 }
 
 /// Result of parsing a single Codex JSON-RPC notification.
@@ -359,6 +361,44 @@ pub fn parse_codex_notification(
                         input_preview,
                     });
                 }
+                "collabAgentToolCall" | "collab_agent_tool_call" => {
+                    let name = item
+                        .get("tool")
+                        .or_else(|| item.get("name"))
+                        .or_else(|| item.get("role"))
+                        .or_else(|| item.get("agentType"))
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("subagent")
+                        .to_string();
+                    let input_preview = item
+                        .get("arguments")
+                        .or_else(|| item.get("input"))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let mut obj = serde_json::Map::new();
+                            for key in ["role", "agentType", "prompt", "tool", "status"] {
+                                if let Some(v) = item.get(key)
+                                    && !v.is_null()
+                                {
+                                    obj.insert(key.to_string(), v.clone());
+                                }
+                            }
+                            if obj.is_empty() {
+                                item.clone()
+                            } else {
+                                JsonValue::Object(obj)
+                            }
+                        });
+                    state.tool_starts.insert(call_id.clone(), Instant::now());
+                    events.push(HarnessEvent::ToolCallStarted {
+                        turn_id: turn_id.to_string(),
+                        call_id,
+                        name,
+                        category: ToolCategory::Agent,
+                        input_preview,
+                    });
+                }
                 "reasoning" => {
                     state.thinking_started = Some(Instant::now());
                 }
@@ -434,9 +474,18 @@ pub fn parse_codex_notification(
                         duration_ms,
                     });
                 }
-                "commandExecution" | "command_execution" | "fileChange" | "file_change"
-                | "mcpToolCall" | "mcp_tool_call" | "toolCall" | "tool_call" | "webSearch"
-                | "web_search" => {
+                "commandExecution"
+                | "command_execution"
+                | "fileChange"
+                | "file_change"
+                | "mcpToolCall"
+                | "mcp_tool_call"
+                | "toolCall"
+                | "tool_call"
+                | "webSearch"
+                | "web_search"
+                | "collabAgentToolCall"
+                | "collab_agent_tool_call" => {
                     let duration_ms = item
                         .get("durationMs")
                         .and_then(JsonValue::as_i64)
@@ -457,9 +506,33 @@ pub fn parse_codex_notification(
                         && !matches!(status_str, "failed" | "declined" | "cancelled" | "error")
                         && exit_code.is_none_or(|code| code == 0);
 
+                    let collab_output =
+                        if matches!(item_type, "collabAgentToolCall" | "collab_agent_tool_call") {
+                            item.get("output")
+                                .or_else(|| item.get("result"))
+                                .or_else(|| item.get("aggregatedOutput"))
+                                .and_then(JsonValue::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        } else {
+                            None
+                        };
+                    if let Some(out_text) = collab_output {
+                        events.push(HarnessEvent::ToolOutputDelta {
+                            turn_id: turn_id.to_string(),
+                            call_id: call_id.clone(),
+                            stream: if ok {
+                                OutputStream::Stdout
+                            } else {
+                                OutputStream::Stderr
+                            },
+                            chunk: out_text.to_string(),
+                        });
+                    }
+
                     let summary = item
                         .get("aggregatedOutput")
                         .or_else(|| item.get("output"))
+                        .or_else(|| item.get("result"))
                         .and_then(JsonValue::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| truncate_summary(s, 240))
@@ -488,6 +561,11 @@ pub fn parse_codex_notification(
         "thread/tokenUsage/updated" | "tokenUsage" | "turn/tokenUsage" => {
             if let Some(usage_event) = parse_codex_usage(turn_id, params) {
                 events.push(usage_event);
+            }
+        }
+        "account/rateLimits/updated" => {
+            if let Some(quota) = crate::quota::parse_codex_rate_limits_payload(params) {
+                state.quota_updates.push(quota);
             }
         }
         "turn/completed" => {
@@ -552,16 +630,27 @@ pub fn parse_codex_notification(
 
 fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> {
     let root = params.get("tokenUsage").unwrap_or(params);
-    let bucket = root
+    let total_bucket = root
+        .get("total")
+        .or_else(|| root.get("last"))
+        .or_else(|| root.get("usage"))
+        .unwrap_or(root);
+    let last_bucket = root
         .get("last")
         .or_else(|| root.get("total"))
         .or_else(|| root.get("usage"))
         .unwrap_or(root);
 
-    let tokens_in = read_i64(bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
-    let tokens_out = read_i64(bucket, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let tokens_in = read_i64(total_bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
+    let base_out = read_i64(total_bucket, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let reasoning_out = read_i64(
+        total_bucket,
+        &["reasoningOutputTokens", "reasoning_output_tokens"],
+    )
+    .unwrap_or(0);
+    let tokens_out = base_out + reasoning_out;
     let cache_read = read_i64(
-        bucket,
+        total_bucket,
         &[
             "cachedInputTokens",
             "cached_input_tokens",
@@ -569,18 +658,39 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
         ],
     )
     .unwrap_or(0);
-    let cache_write =
-        read_i64(bucket, &["cacheCreationInputTokens", "cache_write_tokens"]).unwrap_or(0);
-    let total_tokens = read_i64(bucket, &["totalTokens", "total_tokens"])
-        .unwrap_or(tokens_in + tokens_out + cache_read);
+    let cache_write = read_i64(
+        total_bucket,
+        &["cacheCreationInputTokens", "cache_write_tokens"],
+    )
+    .unwrap_or(0);
+
+    let last_in = read_i64(last_bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
+    let last_out = read_i64(last_bucket, &["outputTokens", "output_tokens"]).unwrap_or(0)
+        + read_i64(
+            last_bucket,
+            &["reasoningOutputTokens", "reasoning_output_tokens"],
+        )
+        .unwrap_or(0);
+    let last_cr = read_i64(
+        last_bucket,
+        &[
+            "cachedInputTokens",
+            "cached_input_tokens",
+            "cacheReadTokens",
+        ],
+    )
+    .unwrap_or(0);
+    let context_used = read_i64(last_bucket, &["totalTokens", "total_tokens"])
+        .unwrap_or(last_in + last_cr + last_out);
     let context_limit = read_i64(
         root,
         &["modelContextWindow", "model_context_window", "contextLimit"],
     )
-    .or_else(|| read_i64(bucket, &["modelContextWindow", "contextLimit"]))
+    .or_else(|| read_i64(last_bucket, &["modelContextWindow", "contextLimit"]))
+    .or_else(|| read_i64(total_bucket, &["modelContextWindow", "contextLimit"]))
     .unwrap_or(0);
 
-    if tokens_in == 0 && tokens_out == 0 && total_tokens == 0 && context_limit == 0 {
+    if tokens_in == 0 && tokens_out == 0 && context_used == 0 && context_limit == 0 {
         return None;
     }
 
@@ -590,7 +700,7 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
         tokens_out,
         cache_read,
         cache_write,
-        context_used: total_tokens,
+        context_used,
         context_limit,
         cost_usd: 0.0,
     })
@@ -764,6 +874,7 @@ async fn wait_for_rpc_response(
     approve: &Arc<ApprovalResponder>,
     cancel: &CancellationToken,
     state: &mut CodexStreamState,
+    quota: Option<&crate::quota::QuotaTracker>,
 ) -> Result<(JsonValue, Option<Result<(), String>>), RuntimeError> {
     let mut early_completion = None;
 
@@ -796,7 +907,13 @@ async fn wait_for_rpc_response(
 
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&JsonValue::Null);
+            let prev_quota_len = state.quota_updates.len();
             let parsed = parse_codex_notification(turn_id, m, params, state);
+            if let Some(qt) = quota {
+                for q in &state.quota_updates[prev_quota_len..] {
+                    qt.record(q.clone());
+                }
+            }
             for ev in parsed.events {
                 let _ = tx.send(ev);
             }
@@ -916,6 +1033,7 @@ pub async fn run_turn(
         &approve,
         &cancel,
         &mut state,
+        req.quota.as_ref(),
     )
     .await?;
 
@@ -971,6 +1089,7 @@ pub async fn run_turn(
         &approve,
         &cancel,
         &mut state,
+        req.quota.as_ref(),
     )
     .await?;
 
@@ -1017,6 +1136,7 @@ pub async fn run_turn(
         &approve,
         &cancel,
         &mut state,
+        req.quota.as_ref(),
     )
     .await?;
 
@@ -1050,7 +1170,13 @@ pub async fn run_turn(
 
         if let Some(m) = method {
             let params = msg.get("params").unwrap_or(&JsonValue::Null);
+            let prev_quota_len = state.quota_updates.len();
             let parsed = parse_codex_notification(&req.turn_id, m, params, &mut state);
+            if let Some(ref qt) = req.quota {
+                for q in &state.quota_updates[prev_quota_len..] {
+                    qt.record(q.clone());
+                }
+            }
             for ev in parsed.events {
                 let _ = tx.send(ev);
             }
@@ -1070,6 +1196,8 @@ pub async fn run_turn(
         Some(Ok(())) => Ok(RuntimeTurnResult {
             external_session_id: Some(thread_id),
             final_text: state.final_text,
+            stop_reason: StopReason::EndTurn,
+            quota_updates: state.quota_updates,
         }),
         Some(Err(err)) => Err(RuntimeError::Protocol(err)),
         None => Err(RuntimeError::Exited(
@@ -1443,5 +1571,123 @@ mod tests {
             e,
             HarnessEvent::ThinkingDone { turn_id, .. } if turn_id == "t4"
         )));
+    }
+
+    #[test]
+    fn parse_codex_usage_prefers_total_for_cumulative_and_last_for_context() {
+        let mut state = CodexStreamState::default();
+        let parsed = parse_codex_notification(
+            "t5",
+            "thread/tokenUsage/updated",
+            &json!({
+                "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "total": {
+                        "inputTokens": 45000,
+                        "outputTokens": 1200,
+                        "reasoningOutputTokens": 300,
+                        "cachedInputTokens": 30000,
+                        "totalTokens": 46500
+                    },
+                    "last": {
+                        "inputTokens": 15000,
+                        "outputTokens": 400,
+                        "cachedInputTokens": 10000,
+                        "totalTokens": 15400
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            parsed.events,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t5".into(),
+                tokens_in: 45000,
+                tokens_out: 1500,
+                cache_read: 30000,
+                cache_write: 0,
+                context_used: 15400,
+                context_limit: 400000,
+                cost_usd: 0.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_codex_rate_limits_and_collab_agent_tool_call() {
+        let mut state = CodexStreamState::default();
+
+        let rl = parse_codex_notification(
+            "t6",
+            "account/rateLimits/updated",
+            &json!({
+                "rateLimits": {
+                    "planType": "pro",
+                    "primary": { "usedPercent": 35.0, "windowDurationMins": 300, "resetsAt": 1750000000 },
+                    "secondary": { "usedPercent": 50.0, "windowDurationMins": 10080 }
+                }
+            }),
+            &mut state,
+        );
+        assert!(rl.events.is_empty());
+        assert_eq!(state.quota_updates.len(), 1);
+        assert_eq!(state.quota_updates[0].provider_id, "codex");
+        assert_eq!(state.quota_updates[0].plan_type.as_deref(), Some("pro"));
+        assert_eq!(state.quota_updates[0].windows.len(), 2);
+
+        let started = parse_codex_notification(
+            "t6",
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "collab_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "spawn_agent",
+                    "role": "reviewer",
+                    "prompt": "Audit auth changes"
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(started.events.len(), 1);
+        assert!(matches!(
+            &started.events[0],
+            HarnessEvent::ToolCallStarted {
+                call_id,
+                name,
+                category: ToolCategory::Agent,
+                input_preview,
+                ..
+            } if call_id == "collab_1"
+                && name == "spawn_agent"
+                && input_preview["role"] == "reviewer"
+                && input_preview["prompt"] == "Audit auth changes"
+        ));
+
+        let completed = parse_codex_notification(
+            "t6",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "collab_1",
+                    "type": "collabAgentToolCall",
+                    "status": "completed",
+                    "output": "Looks clean, no regressions."
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(completed.events.len(), 2);
+        assert!(matches!(
+            &completed.events[0],
+            HarnessEvent::ToolOutputDelta { call_id, chunk, .. }
+                if call_id == "collab_1" && chunk == "Looks clean, no regressions."
+        ));
+        assert!(matches!(
+            &completed.events[1],
+            HarnessEvent::ToolCallFinished { call_id, ok: true, summary, .. }
+                if call_id == "collab_1" && summary == "Looks clean, no regressions."
+        ));
     }
 }

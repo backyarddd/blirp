@@ -1259,6 +1259,12 @@ auth_hint: string | null, base_url: string | null, supports_oauth: boolean, vers
 
 export type McpServerStatus = { name: string, enabled: boolean, transport: McpTransport, connected: boolean, tool_count: number, error: string | null, };
 
+export type McpToolInfo = { name: string, description: string, };
+
+export type SessionMcpServer = { name: string, source: string, transport: McpTransport, target: string, enabled: boolean, trusted: boolean, connected: boolean, tool_count: number, tools: Array<McpToolInfo>, error: string | null, };
+
+export type SessionMcpOverview = { project_trusted: boolean, project_config_path: string | null, servers: Array<SessionMcpServer>, };
+
 /**
  * `GET /api/providers`: configured providers, detected subscription runtimes,
  * unified model catalog, and MCP servers.
@@ -1341,7 +1347,13 @@ export type MentionItem = { kind: string, label: string, value: string, detail: 
 
 export type CustomCommandItem = { name: string, description: string, source: string, prompt: string, };
 
-export type UsageSummary = { today_usd: number, week_usd: number, total_usd: number, sessions_today: number, openrouter_remaining_usd: number | null, };
+export type ProviderUsageSummary = { provider_id: string, engine_kind: EngineKind, today_usd: number, week_usd: number, total_usd: number, tokens_in: number, tokens_out: number, cache_read_tokens: number, cache_write_tokens: number, sessions_today: number, sessions_total: number, };
+
+export type QuotaWindow = { label: string, used_percent: number, resets_at: number | null, window_mins: number | null, };
+
+export type ProviderQuota = { provider_id: string, display_name: string, status: string, plan_type: string | null, windows: Array<QuotaWindow>, balance_usd: number | null, limit_usd: number | null, usage_daily_usd: number | null, usage_weekly_usd: number | null, detail: string | null, observed_at: number, };
+
+export type UsageSummary = { today_usd: number, week_usd: number, total_usd: number, sessions_today: number, openrouter_remaining_usd: number | null, providers: Array<ProviderUsageSummary>, quotas: Array<ProviderQuota>, };
 
 export type AttentionItem = { session_id: string, project_id: string, machine_id: string, title: string, status: SessionStatus, pending_approvals: Array<PendingApproval>, updated_at: number, };
 

@@ -22,6 +22,7 @@ use crate::ir::{CanonicalMessage, CanonicalRole, ContentPart};
 use crate::policy::{ApprovalGate, min_permission_mode, resolve_against_cwd};
 use crate::providers::oauth::OAuthFlowStore;
 use crate::providers::{self, ProviderError};
+use crate::quota::QuotaTracker;
 use crate::runtimes::classify_tool_category;
 use crate::tools::fs::{ensure_safe_restore_target, revert_checkpoint};
 use crate::tools::mcp::McpManager;
@@ -30,9 +31,10 @@ use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CrossModelReviewResponse,
     DiffLineKind, EffortLevel, EngineKind, EventKind, HarnessClientMessage, HarnessEvent,
-    HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProvidersOverview,
-    RevertCheckpointResponse, RewindRequest, RewindResponse, SequencedHarnessEvent, ServerEvent,
-    Session, SessionDiff, SessionDiffFile, SessionOrigin, SessionStatus, SwitchMode,
+    HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProviderQuota,
+    ProvidersOverview, RevertCheckpointResponse, RewindRequest, RewindResponse,
+    SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile, SessionMcpOverview,
+    SessionOrigin, SessionStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::secrets::resolve_provider_secret;
@@ -40,7 +42,7 @@ use blirp_core::store::{SessionFilter, Store, StoreError};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -755,6 +757,8 @@ impl LiveHarnessSession {
     }
 }
 
+type CodexQuotaCache = Arc<tokio::sync::Mutex<Option<(Instant, Option<ProviderQuota>)>>>;
+
 /// Top-level coordinator owning all live native/runtime harness sessions,
 /// HTTP client, MCP client pool, and OAuth PKCE state.
 #[derive(Clone)]
@@ -765,6 +769,8 @@ pub struct HarnessManager {
     http: reqwest::Client,
     mcp: McpManager,
     oauth: Arc<OAuthFlowStore>,
+    quota: QuotaTracker,
+    codex_quota_cache: CodexQuotaCache,
     sessions: Arc<RwLock<HashMap<String, Arc<LiveHarnessSession>>>>,
     server_events: Option<broadcast::Sender<ServerEvent>>,
 }
@@ -784,6 +790,8 @@ impl HarnessManager {
             http,
             mcp: McpManager::new(),
             oauth: Arc::new(OAuthFlowStore::new()),
+            quota: QuotaTracker::new(),
+            codex_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             server_events,
         })
@@ -816,6 +824,19 @@ impl HarnessManager {
     pub async fn sync_mcp(&self) {
         let cfg = self.current_config();
         self.mcp.sync_from_config(&cfg.mcp).await;
+    }
+
+    /// Build a session-scoped MCP overview for `cwd` (global + `.blirp/mcp.json`/`.mcp.json`).
+    pub async fn session_mcp_overview(&self, cwd: &Path) -> SessionMcpOverview {
+        let cfg = self.current_config();
+        self.mcp.session_overview(cwd, &cfg).await
+    }
+
+    /// Reconnect global and project-scoped MCP servers for `cwd`, returning the refreshed overview.
+    pub async fn reconnect_session_mcp(&self, cwd: &Path) -> SessionMcpOverview {
+        let cfg = self.current_config();
+        self.mcp.reconnect_for_cwd(cwd, &cfg).await;
+        self.mcp.session_overview(cwd, &cfg).await
     }
 
     /// Build the unified providers + models + MCP overview for `GET /api/providers`,
@@ -1712,7 +1733,7 @@ impl HarnessManager {
                 res.final_text
             }
             EngineKind::Runtime => {
-                let engine = RuntimeEngine::new(self.store.clone());
+                let engine = RuntimeEngine::new(self.store.clone(), self.quota.clone());
                 let res = engine
                     .run_turn(
                         &cfg,
@@ -1755,10 +1776,12 @@ impl HarnessManager {
         })
     }
 
-    /// Query OpenRouter remaining credit balance (USD) via `/auth/key` with a 3s timeout.
-    pub async fn openrouter_balance(&self) -> Option<f64> {
+    /// Query OpenRouter `/auth/key` for remaining balance and full quota metadata (3s timeout).
+    async fn openrouter_key_details(&self) -> (Option<f64>, Option<ProviderQuota>) {
         let (secret, _, _) = resolve_provider_secret(&self.paths, "openrouter");
-        let key = secret.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let Some(key) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
         let cfg = self.current_config();
         let base = cfg
             .providers
@@ -1768,31 +1791,116 @@ impl HarnessManager {
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_OPENROUTER_BASE_URL);
         let url = format!("{}/auth/key", base.trim_end_matches('/'));
-        let resp = self
+        let Ok(resp) = self
             .http
             .get(&url)
             .bearer_auth(key)
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .ok()?;
+        else {
+            return (None, None);
+        };
         if !resp.status().is_success() {
-            return None;
+            return (None, None);
         }
-        let body: serde_json::Value = resp.json().await.ok()?;
-        let data = body.get("data")?;
-        if let Some(rem) = data
-            .get("limit_remaining")
-            .and_then(serde_json::Value::as_f64)
-        {
-            return Some(rem);
-        }
-        let limit = data.get("limit").and_then(serde_json::Value::as_f64)?;
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return (None, None);
+        };
+        let Some(data) = body.get("data") else {
+            return (None, None);
+        };
+
+        let limit_usd = data.get("limit").and_then(serde_json::Value::as_f64);
         let usage = data
             .get("usage")
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0);
-        Some((limit - usage).max(0.0))
+        let remaining = data
+            .get("limit_remaining")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| limit_usd.map(|l| (l - usage).max(0.0)));
+        let usage_daily_usd = data.get("usage_daily").and_then(serde_json::Value::as_f64);
+        let usage_weekly_usd = data.get("usage_weekly").and_then(serde_json::Value::as_f64);
+        let plan_type = data
+            .get("is_free_tier")
+            .and_then(serde_json::Value::as_bool)
+            .map(|free| {
+                if free {
+                    "Free".to_string()
+                } else {
+                    "Paid".to_string()
+                }
+            });
+        let status = if remaining.is_some_and(|r| r <= 0.0) {
+            "rejected"
+        } else {
+            "allowed"
+        }
+        .to_string();
+
+        let quota = ProviderQuota {
+            provider_id: "openrouter".to_string(),
+            display_name: "OpenRouter".to_string(),
+            status,
+            plan_type,
+            windows: Vec::new(),
+            balance_usd: remaining,
+            limit_usd,
+            usage_daily_usd,
+            usage_weekly_usd,
+            detail: None,
+            observed_at: blirp_core::now_ms(),
+        };
+        (remaining, Some(quota))
+    }
+
+    /// Query OpenRouter remaining credit balance (USD) via `/auth/key` with a 3s timeout.
+    pub async fn openrouter_balance(&self) -> Option<f64> {
+        self.openrouter_key_details().await.0
+    }
+
+    /// Aggregate live provider quota/rate-limit snapshots across tracked CLI runtimes
+    /// (Claude Code, Codex), on-demand cached Codex probe (60s TTL), and OpenRouter `/auth/key`.
+    pub async fn usage_quotas(&self) -> Vec<ProviderQuota> {
+        const CODEX_QUOTA_TTL: Duration = Duration::from_secs(60);
+
+        let mut quotas = self.quota.list();
+
+        if let (_, Some(or_quota)) = self.openrouter_key_details().await {
+            quotas.retain(|q| q.provider_id != "openrouter");
+            quotas.push(or_quota);
+        }
+
+        let now_ms = blirp_core::now_ms();
+        let has_fresh_codex = self
+            .quota
+            .get("codex")
+            .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
+        if !has_fresh_codex {
+            let codex_quota = {
+                let mut guard = self.codex_quota_cache.lock().await;
+                if let Some((_, q)) = guard
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < CODEX_QUOTA_TTL)
+                {
+                    q.clone()
+                } else {
+                    let cfg = self.current_config();
+                    let probed = crate::quota::probe_codex_rate_limits(&cfg).await;
+                    *guard = Some((Instant::now(), probed.clone()));
+                    probed
+                }
+            };
+            if let Some(q) = codex_quota {
+                self.quota.record(q.clone());
+                quotas.retain(|existing| existing.provider_id != "codex");
+                quotas.push(q);
+            }
+        }
+
+        quotas.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        quotas
     }
 
     /// Stop a live harness session, cancelling any running turn and marking it completed.
@@ -2035,7 +2143,7 @@ impl HarnessManager {
                             .await;
                     }
                     EngineKind::Runtime => {
-                        let engine = RuntimeEngine::new(mgr.store.clone());
+                        let engine = RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
                         let prompt = match handoff_prefix {
                             Some(h) if !h.trim().is_empty() => format!("{h}\n\n{}", queued.text),
                             _ => queued.text,
@@ -2270,6 +2378,7 @@ impl HarnessManager {
                 mgr.store
                     .insert_session(&child_session)
                     .map_err(|e| e.to_string())?;
+                mgr.notify_session_updated(&child_session);
 
                 {
                     let mut st = parent.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2329,7 +2438,7 @@ impl HarnessManager {
                     }
                 });
 
-                let final_text = match child_engine {
+                let (final_text, stop_reason) = match child_engine {
                     EngineKind::Native | EngineKind::Pty => {
                         let engine = NativeEngine::new(
                             mgr.paths.clone(),
@@ -2361,10 +2470,10 @@ impl HarnessManager {
                                 turn_cancel.child_token(),
                             )
                             .await;
-                        res.final_text
+                        (res.final_text, res.stop_reason)
                     }
                     EngineKind::Runtime => {
-                        let engine = RuntimeEngine::new(mgr.store.clone());
+                        let engine = RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
                         let res = engine
                             .run_turn(
                                 &cfg,
@@ -2395,23 +2504,38 @@ impl HarnessManager {
                                 turn_cancel.child_token(),
                             )
                             .await;
-                        res.final_text
+                        (res.final_text, res.stop_reason)
                     }
                 };
                 let _ = fwd_task.await;
 
+                let final_status = match stop_reason {
+                    StopReason::Error => SessionStatus::Failed,
+                    StopReason::Cancelled => SessionStatus::Detached,
+                    _ => SessionStatus::Completed,
+                };
                 let end_now = blirp_core::now_ms();
-                let _ = mgr.store.modify_session(&child_id, |s| {
-                    s.status = SessionStatus::Completed;
+                if let Ok(updated) = mgr.store.modify_session(&child_id, |s| {
+                    s.status = final_status;
                     s.ended_at = Some(end_now);
                     s.last_activity_at = end_now;
-                });
+                }) {
+                    mgr.notify_session_updated(&updated);
+                }
                 parent.emit(HarnessEvent::SubagentSpawned {
                     child_session_id: child_id,
                     role: format!("{role} ({provider}/{model})"),
-                    status: SessionStatus::Completed,
+                    status: final_status,
                 });
-                Ok(final_text)
+                match stop_reason {
+                    StopReason::Error => Err(if final_text.trim().is_empty() {
+                        format!("subagent `{role}` failed")
+                    } else {
+                        final_text
+                    }),
+                    StopReason::Cancelled => Err(format!("subagent `{role}` was cancelled")),
+                    _ => Ok(final_text),
+                }
             })
         })
     }
@@ -2785,7 +2909,7 @@ mod tests {
             "claude-sonnet-4-6",
             CancellationToken::new(),
         );
-        let _ = (spawner)(SubagentRequest {
+        let res1 = (spawner)(SubagentRequest {
             role: "worker".into(),
             prompt: "test ceiling".into(),
             provider_id: Some("anthropic".into()),
@@ -2794,6 +2918,10 @@ mod tests {
             permission_mode: Some(PermissionMode::Bypass),
         })
         .await;
+        assert!(
+            res1.is_err(),
+            "failed subagent must return Err to spawn_subagent, got {res1:?}"
+        );
         assert_eq!(live.state.lock().unwrap().active_subagents, 0);
         let child_id = {
             let st = live.state.lock().unwrap();
@@ -2801,6 +2929,25 @@ mod tests {
         };
         let child_sess = store.get_session(&child_id).unwrap().unwrap();
         assert_eq!(child_sess.permission_mode, Some(PermissionMode::Ask));
+        assert_eq!(child_sess.status, SessionStatus::Failed);
+
+        let cancel_tok = CancellationToken::new();
+        cancel_tok.cancel();
+        let cancelled_spawner =
+            mgr.make_subagent_spawner(live.clone(), "anthropic", "claude-sonnet-4-6", cancel_tok);
+        let res_cancelled = (cancelled_spawner)(SubagentRequest {
+            role: "cancelled-worker".into(),
+            prompt: "test cancel".into(),
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            isolated_worktree: false,
+            permission_mode: Some(PermissionMode::Plan),
+        })
+        .await;
+        assert_eq!(
+            res_cancelled.unwrap_err(),
+            "subagent `cancelled-worker` was cancelled"
+        );
 
         let _ = (spawner)(SubagentRequest {
             role: "reviewer".into(),
@@ -2814,7 +2961,7 @@ mod tests {
         assert_eq!(live.state.lock().unwrap().active_subagents, 0);
         let child_id_2 = {
             let st = live.state.lock().unwrap();
-            st.subagent_ids[1].clone()
+            st.subagent_ids[2].clone()
         };
         let child_sess_2 = store.get_session(&child_id_2).unwrap().unwrap();
         assert_eq!(child_sess_2.permission_mode, Some(PermissionMode::Plan));

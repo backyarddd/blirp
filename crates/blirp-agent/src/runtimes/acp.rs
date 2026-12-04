@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, BoardItem, BoardStatus, HarnessEvent, OutputStream, PendingApproval,
-    ToolCategory,
+    StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -419,11 +419,25 @@ pub fn parse_acp_session_update(
         "usage_update" => {
             let tokens_in = update
                 .get("inputTokens")
-                .or_else(|| update.get("used"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
-            let tokens_out = update
+            let base_out = update
                 .get("outputTokens")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let thought_tokens = update
+                .get("thoughtTokens")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let tokens_out = base_out + thought_tokens;
+            let cache_read = update
+                .get("cachedReadTokens")
+                .or_else(|| update.get("cacheReadTokens"))
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0);
+            let cache_write = update
+                .get("cachedWriteTokens")
+                .or_else(|| update.get("cacheWriteTokens"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
             let context_used = update
@@ -440,13 +454,20 @@ pub fn parse_acp_session_update(
                 .and_then(|c| c.get("amount"))
                 .and_then(JsonValue::as_f64)
                 .unwrap_or(0.0);
-            if context_used > 0 || context_limit > 0 || cost_usd > 0.0 {
+            if tokens_in > 0
+                || tokens_out > 0
+                || cache_read > 0
+                || cache_write > 0
+                || context_used > 0
+                || context_limit > 0
+                || cost_usd > 0.0
+            {
                 events.push(HarnessEvent::UsageUpdated {
                     turn_id: turn_id.to_string(),
                     tokens_in,
                     tokens_out,
-                    cache_read: 0,
-                    cache_write: 0,
+                    cache_read,
+                    cache_write,
                     context_used,
                     context_limit,
                     cost_usd,
@@ -457,6 +478,86 @@ pub fn parse_acp_session_update(
     }
 
     events
+}
+
+/// Parse an ACP `session/prompt` response (`PromptResponse`) for final token usage,
+/// cost metadata, and normalized `StopReason`.
+pub fn parse_acp_prompt_response(
+    turn_id: &str,
+    val: &JsonValue,
+) -> (Option<HarnessEvent>, StopReason) {
+    let stop_reason = match val.get("stopReason").and_then(JsonValue::as_str) {
+        Some("cancelled" | "canceled") => StopReason::Cancelled,
+        Some("max_tokens" | "maxTokens") => StopReason::MaxTokens,
+        _ => StopReason::EndTurn,
+    };
+
+    let usage = val.get("usage");
+    let tokens_in = usage
+        .and_then(|u| u.get("inputTokens"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let base_out = usage
+        .and_then(|u| u.get("outputTokens"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let thought_tokens = usage
+        .and_then(|u| u.get("thoughtTokens"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let tokens_out = base_out + thought_tokens;
+    let cache_read = usage
+        .and_then(|u| {
+            u.get("cachedReadTokens")
+                .or_else(|| u.get("cacheReadTokens"))
+        })
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .and_then(|u| {
+            u.get("cachedWriteTokens")
+                .or_else(|| u.get("cacheWriteTokens"))
+        })
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .and_then(|u| u.get("totalTokens"))
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0);
+    let context_used = if total_tokens > 0 {
+        total_tokens
+    } else {
+        tokens_in + cache_read + cache_write + tokens_out
+    };
+    let cost_usd = val
+        .get("_meta")
+        .and_then(|m| m.get("cost"))
+        .and_then(|c| c.get("amount"))
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(0.0);
+
+    let usage_event = if tokens_in > 0
+        || tokens_out > 0
+        || cache_read > 0
+        || cache_write > 0
+        || context_used > 0
+        || cost_usd > 0.0
+    {
+        Some(HarnessEvent::UsageUpdated {
+            turn_id: turn_id.to_string(),
+            tokens_in,
+            tokens_out,
+            cache_read,
+            cache_write,
+            context_used,
+            context_limit: 0,
+            cost_usd,
+        })
+    } else {
+        None
+    };
+
+    (usage_event, stop_reason)
 }
 
 /// Parse an ACP `session/request_permission` server-to-client request into a
@@ -1149,10 +1250,18 @@ pub async fn run_turn(
     }
 
     match prompt_res {
-        Ok(_) => Ok(RuntimeTurnResult {
-            external_session_id: Some(session_id),
-            final_text: state.final_text,
-        }),
+        Ok(val) => {
+            let (usage_ev, stop_reason) = parse_acp_prompt_response(&req.turn_id, &val);
+            if let Some(ev) = usage_ev {
+                let _ = tx.send(ev);
+            }
+            Ok(RuntimeTurnResult {
+                external_session_id: Some(session_id),
+                final_text: state.final_text,
+                stop_reason,
+                quota_updates: Vec::new(),
+            })
+        }
         Err(err) => Err(RuntimeError::Protocol(format!(
             "ACP `{provider_id}` session/prompt failed: {}",
             rpc_error_message(&err)
@@ -1564,5 +1673,103 @@ mod tests {
                 ..
             } if call_id == "tc_sub"
         ));
+    }
+
+    #[test]
+    fn parse_acp_usage_update_cache_thought_and_prompt_response() {
+        let mut state = AcpStreamState::default();
+        let upd = parse_acp_session_update(
+            "t3",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "inputTokens": 2000,
+                    "outputTokens": 300,
+                    "thoughtTokens": 150,
+                    "cachedReadTokens": 800,
+                    "cachedWriteTokens": 200,
+                    "used": 3000,
+                    "size": 200000,
+                    "cost": { "amount": 0.015 }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            upd,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t3".into(),
+                tokens_in: 2000,
+                tokens_out: 450,
+                cache_read: 800,
+                cache_write: 200,
+                context_used: 3000,
+                context_limit: 200000,
+                cost_usd: 0.015,
+            }]
+        );
+
+        let (ev, stop) = parse_acp_prompt_response(
+            "t3",
+            &json!({
+                "stopReason": "max_tokens",
+                "usage": {
+                    "inputTokens": 5000,
+                    "outputTokens": 700,
+                    "thoughtTokens": 250,
+                    "cachedReadTokens": 1200,
+                    "cachedWriteTokens": 100,
+                    "totalTokens": 7250
+                },
+                "_meta": {
+                    "cost": { "amount": 0.05 }
+                }
+            }),
+        );
+        assert_eq!(stop, StopReason::MaxTokens);
+        assert_eq!(
+            ev,
+            Some(HarnessEvent::UsageUpdated {
+                turn_id: "t3".into(),
+                tokens_in: 5000,
+                tokens_out: 950,
+                cache_read: 1200,
+                cache_write: 100,
+                context_used: 7250,
+                context_limit: 0,
+                cost_usd: 0.05,
+            })
+        );
+
+        let (ev_cancel, stop_cancel) =
+            parse_acp_prompt_response("t3", &json!({ "stopReason": "cancelled" }));
+        assert_eq!(stop_cancel, StopReason::Cancelled);
+        assert!(ev_cancel.is_none());
+
+        // usage_update carrying only context window (`used` / `size`) must NOT inflate `tokens_in`.
+        let ctx_only = parse_acp_session_update(
+            "t4",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 18500,
+                    "size": 200000
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            ctx_only,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t4".into(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context_used: 18500,
+                context_limit: 200000,
+                cost_usd: 0.0,
+            }]
+        );
     }
 }

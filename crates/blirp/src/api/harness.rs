@@ -65,6 +65,11 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/api/sessions/{id}/mentions", get(session_mentions))
         .route("/api/sessions/{id}/commands", get(session_commands))
+        .route("/api/sessions/{id}/mcp", get(session_mcp))
+        .route(
+            "/api/sessions/{id}/mcp/reconnect",
+            post(session_mcp_reconnect),
+        )
         .route(
             "/api/sessions/{id}/approvals/{request_id}",
             post(resolve_session_approval),
@@ -835,6 +840,64 @@ async fn session_commands(
     Ok(Json(commands).into_response())
 }
 
+async fn session_mcp(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/mcp");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let cwd = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        Ok(PathBuf::from(&session.cwd))
+    })
+    .await?;
+    let overview = s.harness.session_mcp_overview(&cwd).await;
+    Ok(Json(overview).into_response())
+}
+
+async fn session_mcp_reconnect(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/mcp/reconnect");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let cwd = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        Ok(PathBuf::from(&session.cwd))
+    })
+    .await?;
+    let overview = s.harness.reconnect_session_mcp(&cwd).await;
+    Ok(Json(overview).into_response())
+}
+
 #[derive(Serialize, Deserialize)]
 struct ResolveApprovalBody {
     decision: ApprovalDecision,
@@ -870,15 +933,27 @@ async fn resolve_session_approval(
 
 async fn usage_summary(State(s): State<SharedState>) -> ApiResult<Json<UsageSummary>> {
     let store = s.store.clone();
-    let (today_usd, week_usd, total_usd, sessions_today) =
-        blocking(move || Ok(store.spend_summary(blirp_core::now_ms())?)).await?;
-    let openrouter_remaining_usd = s.harness.openrouter_balance().await;
+    let ((today_usd, week_usd, total_usd, sessions_today), providers) = blocking(move || {
+        let now = blirp_core::now_ms();
+        Ok((
+            store.spend_summary(now)?,
+            store.provider_usage_summary(now)?,
+        ))
+    })
+    .await?;
+    let quotas = s.harness.usage_quotas().await;
+    let openrouter_remaining_usd = quotas
+        .iter()
+        .find(|q| q.provider_id == "openrouter")
+        .and_then(|q| q.balance_usd);
     Ok(Json(UsageSummary {
         today_usd,
         week_usd,
         total_usd,
         sessions_today,
         openrouter_remaining_usd,
+        providers,
+        quotas,
     }))
 }
 

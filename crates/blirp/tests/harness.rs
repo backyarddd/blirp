@@ -12,13 +12,13 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
 use blirp::daemon::{Daemon, DaemonOptions};
-use blirp_core::config::{Config, ProviderConfig, Summarizer};
+use blirp_core::config::{Config, McpServerConfig, McpTransport, ProviderConfig, Summarizer};
 use blirp_core::model::{
     AttentionItem, CustomCommandItem, EffortLevel, EngineKind, EventsPage, GitCommitResponse,
     GitStatus, HarnessClientMessage, HarnessEvent, HarnessServerMessage, MentionItem,
     OAuthStartResponse, PermissionMode, ProjectMemory, PromptQueueMode, ProviderAuthSource,
-    ProviderInfo, ProvidersOverview, RewindResponse, Session, SessionDetail, SessionStatus,
-    SwitchMode, UploadedFile, UsageSummary, WsTicket,
+    ProviderInfo, ProvidersOverview, RewindResponse, Session, SessionDetail, SessionMcpOverview,
+    SessionStatus, SwitchMode, UploadedFile, UsageSummary, WsTicket,
 };
 use blirp_core::paths::Paths;
 use blirp_core::store::{StoredCheckpoint, StoredTurn};
@@ -1118,6 +1118,191 @@ async fn harness_new_endpoints_end_to_end() {
         std::fs::read_to_string(repo.join("src/hello.rs")).unwrap(),
         "pub fn original() {}\n"
     );
+
+    td.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_mcp_overview_and_reconnect_endpoints() {
+    let workdir = tempfile::tempdir().unwrap();
+    let work = workdir.path();
+    std::fs::create_dir_all(work.join(".blirp")).unwrap();
+    std::fs::write(
+        work.join(".blirp/mcp.json"),
+        r#"{
+            "mcpServers": {
+                "proj-mcp": {
+                    "command": "blirp_nonexistent_project_mcp_bin_xyz",
+                    "args": ["--stdio"],
+                    "env": { "TOP_SECRET": "do-not-leak-me" }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut global_env = std::collections::BTreeMap::new();
+    global_env.insert("GLOBAL_SECRET".to_string(), "never-expose".to_string());
+    let mut cfg = Config::default();
+    cfg.providers.insert(
+        "mock_openai".into(),
+        ProviderConfig {
+            enabled: true,
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            default_model: Some("mock-model-a".into()),
+            ..Default::default()
+        },
+    );
+    cfg.mcp.servers.push(McpServerConfig {
+        name: "global-mcp".into(),
+        enabled: false,
+        transport: McpTransport::StreamableHttp,
+        command: None,
+        args: Vec::new(),
+        url: Some("https://mcp.example.invalid/global".into()),
+        env: global_env,
+    });
+
+    let td = TestDaemon::start_with_config(Some(cfg)).await;
+
+    // 1. Unknown session returns 404 on GET /api/sessions/{id}/mcp.
+    let not_found = td
+        .http
+        .get(td.url("/api/sessions/does-not-exist/mcp"))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Launch a session in workdir.
+    let launch_resp = td
+        .http
+        .post(td.url("/api/sessions"))
+        .bearer_auth(&td.token)
+        .json(&json!({
+            "cwd": work.to_string_lossy(),
+            "engine_kind": "native",
+            "provider_id": "mock_openai",
+            "model_id": "mock-model-a",
+            "inject_memory": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(launch_resp.status(), reqwest::StatusCode::CREATED);
+    let session: Session = launch_resp.json().await.unwrap();
+
+    // 3. Untrusted project: GET /api/sessions/{id}/mcp returns global + untrusted project server.
+    let mcp_resp = td
+        .http
+        .get(td.url(&format!("/api/sessions/{}/mcp", session.id)))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status(), reqwest::StatusCode::OK);
+    let raw_mcp = mcp_resp.text().await.unwrap();
+    assert!(!raw_mcp.contains("do-not-leak-me"));
+    assert!(!raw_mcp.contains("never-expose"));
+    let overview: SessionMcpOverview = serde_json::from_str(&raw_mcp).unwrap();
+    assert!(!overview.project_trusted);
+    assert_eq!(
+        overview.project_config_path.as_deref(),
+        Some(".blirp/mcp.json")
+    );
+    assert_eq!(overview.servers.len(), 2);
+
+    let global_srv = overview
+        .servers
+        .iter()
+        .find(|s| s.name == "global-mcp")
+        .unwrap();
+    assert_eq!(global_srv.source, "global");
+    assert!(global_srv.trusted);
+    assert_eq!(global_srv.target, "https://mcp.example.invalid/global");
+
+    let proj_srv = overview
+        .servers
+        .iter()
+        .find(|s| s.name == "proj-mcp")
+        .unwrap();
+    assert_eq!(proj_srv.source, ".blirp/mcp.json");
+    assert!(!proj_srv.trusted);
+    assert_eq!(
+        proj_srv.target,
+        "blirp_nonexistent_project_mcp_bin_xyz --stdio"
+    );
+
+    // 4. Trust the project via PATCH /api/settings and reconnect via POST /api/sessions/{id}/mcp/reconnect.
+    let mut updated_cfg = td.daemon.state.config();
+    updated_cfg
+        .harness
+        .trusted_mcp_projects
+        .push(work.to_string_lossy().into_owned());
+    let patch_resp = td
+        .http
+        .patch(td.url("/api/settings"))
+        .bearer_auth(&td.token)
+        .json(&json!({ "config": updated_cfg }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    let reconnect_resp = td
+        .http
+        .post(td.url(&format!("/api/sessions/{}/mcp/reconnect", session.id)))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reconnect_resp.status(), reqwest::StatusCode::OK);
+    let reconnected: SessionMcpOverview = reconnect_resp.json().await.unwrap();
+    assert!(reconnected.project_trusted);
+    let proj_after = reconnected
+        .servers
+        .iter()
+        .find(|s| s.name == "proj-mcp")
+        .unwrap();
+    assert!(proj_after.trusted);
+    assert!(!proj_after.connected);
+    assert!(proj_after.error.is_some());
+
+    // 5. GET /api/usage serializes expanded providers & quotas arrays cleanly.
+    td.daemon
+        .state
+        .store
+        .modify_session(&session.id, |s| {
+            s.tokens_in = 1234;
+            s.tokens_out = 567;
+            s.cache_read_tokens = 200;
+            s.cost_usd = 0.75;
+        })
+        .unwrap();
+
+    let usage_resp = td
+        .http
+        .get(td.url("/api/usage"))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage_resp.status(), reqwest::StatusCode::OK);
+    let usage_val: serde_json::Value = usage_resp.json().await.unwrap();
+    assert!(usage_val["providers"].is_array());
+    assert!(usage_val["quotas"].is_array());
+    let usage: UsageSummary = serde_json::from_value(usage_val).unwrap();
+    let mock_provider = usage
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "mock_openai")
+        .expect("expected mock_openai in UsageSummary.providers");
+    assert_eq!(mock_provider.engine_kind, EngineKind::Native);
+    assert_eq!(mock_provider.tokens_in, 1234);
+    assert_eq!(mock_provider.tokens_out, 567);
+    assert_eq!(mock_provider.cache_read_tokens, 200);
+    assert!((mock_provider.total_usd - 0.75).abs() < 1e-9);
 
     td.daemon.shutdown().await.unwrap();
 }

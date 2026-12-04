@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
+    ProviderQuota, StopReason,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -35,9 +36,31 @@ pub struct ClaudeStreamState {
     pub streamed_text_in_msg: bool,
     pub streamed_thinking_in_msg: bool,
     pub started_tool_calls: HashSet<String>,
+    pub tool_input_empty: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
     pub thinking_started: Option<Instant>,
+    pub active_model: Option<String>,
     pub context_limit: i64,
+    pub last_context_used: i64,
+    pub quota_updates: Vec<ProviderQuota>,
+}
+
+fn initial_context_limit(model_id: Option<&str>) -> i64 {
+    if let Some(m) = model_id {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("opus-4-6")
+            || lower.contains("opus-4-7")
+            || lower.contains("sonnet-4-6")
+            || lower.contains("[1m]")
+        {
+            return 1_000_000;
+        }
+    }
+    200_000
+}
+
+fn is_empty_json_object(val: &JsonValue) -> bool {
+    val.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
 /// Parsed bidirectional `control_request` sent by Claude Code over stdout.
@@ -306,6 +329,11 @@ pub fn parse_claude_line(
         "control_request" => {
             control_request = Some(parse_control_request(&val));
         }
+        "rate_limit_event" => {
+            if let Some(quota) = crate::quota::parse_claude_rate_limit_event(&val) {
+                state.quota_updates.push(quota);
+            }
+        }
         "result" => {
             if let Some(started) = state.thinking_started.take() {
                 let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
@@ -331,36 +359,102 @@ pub fn parse_claude_line(
                 });
             }
 
-            // Capture context window if reported under `modelUsage`.
+            // Capture context window and full per-model usage/cost if reported under `modelUsage`.
+            let mut model_usage_cost = 0.0_f64;
+            let mut mu_in = 0_i64;
+            let mut mu_out = 0_i64;
+            let mut mu_cr = 0_i64;
+            let mut mu_cw = 0_i64;
             if let Some(model_usage) = val.get("modelUsage").and_then(JsonValue::as_object) {
-                for entry in model_usage.values() {
+                let mut active_cw: Option<i64> = None;
+                let mut max_cw: i64 = 0;
+                for (model_key, entry) in model_usage {
                     if let Some(cw) = entry.get("contextWindow").and_then(JsonValue::as_i64)
                         && cw > 0
                     {
-                        state.context_limit = cw;
-                        break;
+                        if state
+                            .active_model
+                            .as_deref()
+                            .is_some_and(|am| am.eq_ignore_ascii_case(model_key))
+                        {
+                            active_cw = Some(cw);
+                        }
+                        max_cw = max_cw.max(cw);
                     }
+                    if let Some(c) = entry.get("costUSD").and_then(JsonValue::as_f64)
+                        && c.is_finite()
+                        && c > 0.0
+                    {
+                        model_usage_cost += c;
+                    }
+                    mu_in += entry
+                        .get("inputTokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    mu_out += entry
+                        .get("outputTokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    mu_cr += entry
+                        .get("cacheReadInputTokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    mu_cw += entry
+                        .get("cacheCreationInputTokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                }
+                if let Some(cw) = active_cw.or((max_cw > 0).then_some(max_cw)) {
+                    state.context_limit = cw;
                 }
             }
 
-            let cost_usd = val
+            let raw_cost = val
                 .get("total_cost_usd")
                 .or_else(|| val.get("cost_usd"))
                 .and_then(JsonValue::as_f64)
                 .unwrap_or(0.0);
+            let cost_usd = if raw_cost > 0.0 {
+                raw_cost
+            } else {
+                model_usage_cost
+            };
 
+            let has_mu_tokens = mu_in > 0 || mu_out > 0 || mu_cr > 0 || mu_cw > 0;
+            let usage_has_tokens = val.get("usage").is_some_and(|u| {
+                u.get("input_tokens")
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(0)
+                    > 0
+                    || u.get("output_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0)
+                        > 0
+                    || u.get("cache_read_input_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0)
+                        > 0
+                    || u.get("cache_creation_input_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0)
+                        > 0
+            });
+            let ctx_override = (state.last_context_used > 0).then_some(state.last_context_used);
             if let Some(usage) = val.get("usage")
-                && let Some(ev) = parse_claude_usage(turn_id, usage, state.context_limit, cost_usd)
+                && (usage_has_tokens || !has_mu_tokens)
+                && let Some(ev) =
+                    parse_claude_usage(turn_id, usage, state.context_limit, cost_usd, ctx_override)
             {
                 events.push(ev);
-            } else if cost_usd > 0.0 {
+            } else if has_mu_tokens || cost_usd > 0.0 {
+                let context_used = ctx_override.unwrap_or(mu_in + mu_cr + mu_cw);
                 events.push(HarnessEvent::UsageUpdated {
                     turn_id: turn_id.to_string(),
-                    tokens_in: 0,
-                    tokens_out: 0,
-                    cache_read: 0,
-                    cache_write: 0,
-                    context_used: 0,
+                    tokens_in: mu_in,
+                    tokens_out: mu_out,
+                    cache_read: mu_cr,
+                    cache_write: mu_cw,
+                    context_used,
                     context_limit: state.context_limit,
                     cost_usd,
                 });
@@ -424,6 +518,9 @@ fn parse_stream_event(
                             .to_string();
                         let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
                         if state.started_tool_calls.insert(call_id.clone()) {
+                            if is_empty_json_object(&input) {
+                                state.tool_input_empty.insert(call_id.clone());
+                            }
                             state.tool_starts.insert(call_id.clone(), Instant::now());
                             events.push(HarnessEvent::ToolCallStarted {
                                 turn_id: turn_id.to_string(),
@@ -549,8 +646,14 @@ fn parse_assistant_message(
                         .unwrap_or("tool")
                         .to_string();
                     let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                    if state.started_tool_calls.insert(call_id.clone()) {
-                        state.tool_starts.insert(call_id.clone(), Instant::now());
+                    let first_start = state.started_tool_calls.insert(call_id.clone());
+                    let enriched = !first_start
+                        && input.as_object().is_some_and(|m| !m.is_empty())
+                        && state.tool_input_empty.remove(&call_id);
+                    if first_start || enriched {
+                        if first_start {
+                            state.tool_starts.insert(call_id.clone(), Instant::now());
+                        }
                         events.push(HarnessEvent::ToolCallStarted {
                             turn_id: turn_id.to_string(),
                             call_id,
@@ -570,10 +673,26 @@ fn parse_assistant_message(
     state.streamed_text_in_msg = false;
     state.streamed_thinking_in_msg = false;
 
-    if let Some(usage) = message.get("usage")
-        && let Some(ev) = parse_claude_usage(turn_id, usage, state.context_limit, 0.0)
-    {
-        events.push(ev);
+    if let Some(usage) = message.get("usage") {
+        let tokens_in = usage
+            .get("input_tokens")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0);
+        let cache_write = usage
+            .get("cache_creation_input_tokens")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0);
+        let ctx = tokens_in + cache_read + cache_write;
+        if ctx > 0 {
+            state.last_context_used = ctx;
+        }
+        if let Some(ev) = parse_claude_usage(turn_id, usage, state.context_limit, 0.0, Some(ctx)) {
+            events.push(ev);
+        }
     }
 }
 
@@ -740,6 +859,7 @@ fn parse_claude_usage(
     usage: &JsonValue,
     context_limit: i64,
     cost_usd: f64,
+    context_used_override: Option<i64>,
 ) -> Option<HarnessEvent> {
     let tokens_in = usage
         .get("input_tokens")
@@ -762,7 +882,7 @@ fn parse_claude_usage(
         return None;
     }
 
-    let context_used = tokens_in + cache_read + cache_write + tokens_out;
+    let context_used = context_used_override.unwrap_or(tokens_in + cache_read + cache_write);
     Some(HarnessEvent::UsageUpdated {
         turn_id: turn_id.to_string(),
         tokens_in,
@@ -855,7 +975,8 @@ pub async fn run_turn(
     let mut lines = BufReader::new(stdout).lines();
     let mut state = ClaudeStreamState {
         external_session_id: req.external_session_id.clone(),
-        context_limit: 200_000,
+        active_model: req.model_id.clone(),
+        context_limit: initial_context_limit(req.model_id.as_deref()),
         ..ClaudeStreamState::default()
     };
 
@@ -895,6 +1016,7 @@ pub async fn run_turn(
             continue;
         }
 
+        let prev_quota_len = state.quota_updates.len();
         let parsed = match parse_claude_line(&req.turn_id, trimmed, &mut state) {
             Ok(p) => p,
             Err(e) => {
@@ -902,6 +1024,11 @@ pub async fn run_turn(
                 continue;
             }
         };
+        if let Some(ref qt) = req.quota {
+            for q in &state.quota_updates[prev_quota_len..] {
+                qt.record(q.clone());
+            }
+        }
 
         for ev in parsed.events {
             let _ = tx.send(ev);
@@ -961,6 +1088,8 @@ pub async fn run_turn(
         Some(Ok(())) => Ok(RuntimeTurnResult {
             external_session_id: state.external_session_id,
             final_text: state.final_text,
+            stop_reason: StopReason::EndTurn,
+            quota_updates: state.quota_updates,
         }),
         Some(Err(err)) => Err(RuntimeError::Protocol(err)),
         None => Err(RuntimeError::Exited(
@@ -989,6 +1118,7 @@ mod tests {
             extra_env: Vec::new(),
             attachments: Vec::new(),
             blirp_home: std::path::PathBuf::from(".blirp"),
+            quota: None,
         };
         let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
         let args = build_claude_args(&req, &[], Some(&mcp_path));
@@ -1297,5 +1427,163 @@ mod tests {
             deny["response"]["response"]["message"],
             "Do not delete build directory"
         );
+    }
+
+    #[test]
+    fn claude_parses_rate_limit_event_and_model_usage_cost_and_context() {
+        let mut state = ClaudeStreamState {
+            context_limit: initial_context_limit(Some("claude-opus-4-6")),
+            ..ClaudeStreamState::default()
+        };
+        assert_eq!(state.context_limit, 1_000_000);
+        assert_eq!(initial_context_limit(Some("claude-haiku-4-5")), 200_000);
+        assert_eq!(initial_context_limit(Some("claude-custom[1m]")), 1_000_000);
+
+        let rl = parse_claude_line(
+            "t_rl",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.75,"resetsAt":1750000000}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(rl.events.is_empty());
+        assert_eq!(state.quota_updates.len(), 1);
+        assert_eq!(state.quota_updates[0].provider_id, "claude_code");
+        assert_eq!(state.quota_updates[0].status, "allowed_warning");
+        assert!((state.quota_updates[0].windows[0].used_percent - 75.0).abs() < 1e-6);
+
+        // Assistant frame sets last_context_used = input + cache_read + cache_write = 1600.
+        let asst = parse_claude_line(
+            "t_rl",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}],"usage":{"input_tokens":100,"output_tokens":40,"cache_read_input_tokens":1000,"cache_creation_input_tokens":500}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.last_context_used, 1600);
+        assert!(asst.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated { context_used: 1600, cost_usd, .. } if *cost_usd == 0.0
+        )));
+
+        // Multi-step result frame has inflated cumulative usage but context_used must stay 1600,
+        // and cost falls back to sum of modelUsage.costUSD when total_cost_usd is missing.
+        let res = parse_claude_line(
+            "t_rl",
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":5000,"output_tokens":300,"cache_read_input_tokens":20000,"cache_creation_input_tokens":1000},"modelUsage":{"claude-opus-4-6":{"contextWindow":1000000,"costUSD":0.08},"claude-haiku-4-5":{"contextWindow":200000,"costUSD":0.02}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(res.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated {
+                tokens_in: 5000,
+                tokens_out: 300,
+                context_used: 1600,
+                context_limit: 1_000_000,
+                cost_usd,
+                ..
+            } if (*cost_usd - 0.10).abs() < 1e-9
+        )));
+    }
+
+    #[test]
+    fn claude_enriches_tool_call_started_when_assistant_provides_non_empty_input() {
+        let mut state = ClaudeStreamState::default();
+
+        // 1. content_block_start arrives with empty `{}` input.
+        let start = parse_claude_line(
+            "t_enrich",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_abc","name":"Bash","input":{}}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(start.events.len(), 1);
+        assert!(state.tool_input_empty.contains("toolu_abc"));
+        assert!(matches!(
+            &start.events[0],
+            HarnessEvent::ToolCallStarted { call_id, input_preview, .. }
+                if call_id == "toolu_abc" && input_preview == &json!({})
+        ));
+
+        // 2. assistant message arrives with populated input -> emits enriched ToolCallStarted.
+        let asst = parse_claude_line(
+            "t_enrich",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_abc","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.tool_input_empty.contains("toolu_abc"));
+        assert_eq!(asst.events.len(), 1);
+        assert!(matches!(
+            &asst.events[0],
+            HarnessEvent::ToolCallStarted { call_id, name, input_preview, .. }
+                if call_id == "toolu_abc"
+                    && name == "Bash"
+                    && input_preview == &json!({"command": "cargo test"})
+        ));
+
+        // 3. Duplicate assistant frame must NOT emit a third ToolCallStarted.
+        let dup = parse_claude_line(
+            "t_enrich",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_abc","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(dup.events.is_empty());
+    }
+
+    #[test]
+    fn claude_model_usage_keeps_1m_context_window_and_falls_back_on_empty_usage() {
+        // When `modelUsage` has both haiku (200k, alphabetically first) and opus (1M),
+        // `context_limit` must stay 1M, and empty `usage: {}` with non-zero `cost_usd`
+        // must still fall back to `modelUsage` token sums instead of emitting zeros.
+        let mut state = ClaudeStreamState {
+            active_model: Some("claude-opus-4-6".into()),
+            context_limit: initial_context_limit(Some("claude-opus-4-6")),
+            ..ClaudeStreamState::default()
+        };
+
+        let res = parse_claude_line(
+            "t_mu",
+            r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.12,"usage":{},"modelUsage":{"claude-haiku-4-5":{"contextWindow":200000,"inputTokens":500,"outputTokens":100,"cacheReadInputTokens":200,"cacheCreationInputTokens":50,"costUSD":0.01},"claude-opus-4-6":{"contextWindow":1000000,"inputTokens":4000,"outputTokens":600,"cacheReadInputTokens":1800,"cacheCreationInputTokens":250,"costUSD":0.11}}}"#,
+            &mut state,
+        )
+        .unwrap();
+
+        assert_eq!(state.context_limit, 1_000_000);
+        assert!(res.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated {
+                tokens_in: 4500,
+                tokens_out: 700,
+                cache_read: 2000,
+                cache_write: 300,
+                context_used: 6800,
+                context_limit: 1_000_000,
+                cost_usd,
+                ..
+            } if (*cost_usd - 0.12).abs() < 1e-9
+        )));
+
+        // Even without `active_model` set, max contextWindow across modelUsage entries wins.
+        let mut state_no_active = ClaudeStreamState {
+            context_limit: 200_000,
+            ..ClaudeStreamState::default()
+        };
+        let res2 = parse_claude_line(
+            "t_mu2",
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{},"modelUsage":{"claude-haiku-4-5":{"contextWindow":200000,"inputTokens":10,"outputTokens":5},"claude-opus-4-6":{"contextWindow":1000000,"inputTokens":90,"outputTokens":25}}}"#,
+            &mut state_no_active,
+        )
+        .unwrap();
+        assert_eq!(state_no_active.context_limit, 1_000_000);
+        assert!(res2.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated {
+                tokens_in: 100,
+                tokens_out: 30,
+                context_limit: 1_000_000,
+                ..
+            }
+        )));
     }
 }
