@@ -19,10 +19,11 @@
   import { tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
-  import type { ApprovalDecision, PendingApproval, Session } from '../api/types.gen';
+  import type { ApprovalDecision, JsonValue, PendingApproval, Session, SessionStatus } from '../api/types.gen';
   import { app } from '../app.svelte';
   import Markdown from '../components/Markdown.svelte';
   import { dialogs } from '../dialogs.svelte';
+  import { formatJsonHighlighted, highlightCode, highlightLine, langFromPath } from '../highlight';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
@@ -51,11 +52,13 @@
     stream: HarnessStreamStore;
     verbose: boolean;
     compact?: boolean;
+    focused?: boolean;
     showAgentsBar: boolean;
     oncloseagentsbar: () => void;
     onreverted?: () => void;
     onopenmedia?: (item: LightboxItem) => void;
     onquickprompt?: (prompt: string) => void;
+    oninspectsubagent?: (subId: string) => void;
   }
 
   let {
@@ -63,11 +66,13 @@
     stream,
     verbose,
     compact = false,
+    focused = true,
     showAgentsBar,
     oncloseagentsbar,
     onreverted,
     onopenmedia,
     onquickprompt,
+    oninspectsubagent,
   }: Props = $props();
 
   const QUICK_PROMPTS: readonly string[] = [
@@ -303,6 +308,51 @@
     }
   }
 
+  export async function focusToolCall(callId: string): Promise<void> {
+    await focusToolSubagent(callId);
+  }
+
+  function resolveSubagentStatus(
+    streamStatus: SessionStatus,
+    knownStatus?: SessionStatus,
+  ): SessionStatus {
+    // Prefer terminal status on stream entry if `app.sessionById` hasn't caught up yet;
+    // prefer terminal known status if session updated outside stream.
+    if (!isLive(streamStatus)) return streamStatus;
+    if (knownStatus && !isLive(knownStatus)) return knownStatus;
+    return knownStatus ?? streamStatus;
+  }
+
+  function detectToolOutputLang(output: string, inputPreview: JsonValue): string | null {
+    if (inputPreview && typeof inputPreview === 'object' && !Array.isArray(inputPreview)) {
+      const obj = inputPreview as Record<string, JsonValue>;
+      const pathVal =
+        typeof obj.path === 'string'
+          ? obj.path
+          : typeof obj.file_path === 'string'
+            ? obj.file_path
+            : null;
+      if (pathVal) {
+        const lang = langFromPath(pathVal);
+        if (lang) return lang;
+      }
+    }
+    const trimmed = output.trim();
+    if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && output.length <= 65536) {
+      try {
+        JSON.parse(trimmed);
+        return 'json';
+      } catch {
+        // Fall back to escaped text.
+      }
+    }
+    return null;
+  }
+
+  function highlightToolOutput(output: string, inputPreview: JsonValue): string {
+    return highlightCode(output, detectToolOutputLang(output, inputPreview)).html;
+  }
+
   function shellDisplayOutput(item: ToolItem): {
     text: string;
     truncated: boolean;
@@ -415,11 +465,14 @@
 
   // Tactile y/a/n keyboard shortcuts when an approval is pending and focus isn't in an input.
   $effect(() => {
-    if (compact || stream.pendingApprovals.length === 0) return;
+    if (compact || !focused || !app.control || stream.readonly || stream.pendingApprovals.length === 0) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+      if (t?.closest('[role="dialog"], dialog[open]') || document.querySelector('[role="dialog"], dialog[open]')) {
+        return;
+      }
       const first = stream.pendingApprovals[0];
       if (!first || first.tool === 'ask_user') return;
       if (e.key === 'y') {
@@ -440,9 +493,6 @@
   const parentSession = $derived(
     session.parent_session_id ? app.sessionById.get(session.parent_session_id) : undefined,
   );
-  const showAgentsStrip = $derived(
-    showAgentsBar || (stream.subagents.length > 0 && showAgentsBar),
-  );
 
   function onWindowKeydown(e: KeyboardEvent): void {
     if (e.key === 'Escape' && rewindMenuId !== null) {
@@ -462,7 +512,7 @@
 <svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
 
 <div class="stream-wrap" class:compact>
-  {#if showAgentsStrip}
+  {#if showAgentsBar}
     <div class="agents-bar" role="region" aria-label="Agent stack">
       <div class="agents-left">
         <Bot size={13} aria-hidden="true" />
@@ -482,19 +532,26 @@
         {:else}
           {#each stream.subagents as sub (sub.id)}
             {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
+            {@const status = resolveSubagentStatus(sub.status, known?.status)}
             <button
               type="button"
               class="agent-chip"
-              title={sub.kind === 'tool' ? `Jump to subagent call: ${sub.role}` : `Open subagent session: ${known?.title ?? sub.role}`}
+              title={oninspectsubagent
+                ? `Inspect subagent: ${known?.title ?? sub.role}`
+                : sub.kind === 'tool'
+                  ? `Jump to subagent call: ${sub.role}`
+                  : `Open subagent session: ${known?.title ?? sub.role}`}
               onclick={() => {
-                if (sub.kind === 'tool' && sub.toolCallId) {
+                if (oninspectsubagent) {
+                  oninspectsubagent(sub.id);
+                } else if (sub.kind === 'tool' && sub.toolCallId) {
                   void focusToolSubagent(sub.toolCallId);
                 } else {
                   navigate(href.sessions(sub.id));
                 }
               }}
             >
-              <span class="sub-dot st-{known?.status ?? sub.status}"></span>
+              <span class="sub-dot st-{status}"></span>
               <span class="ellipsis">{known?.title ?? sub.role}</span>
             </button>
           {/each}
@@ -589,10 +646,10 @@
                     {#if tOpen}
                       <div class="tool-detail mono">
                         {#if t.inputPreview !== null}
-                          <pre class="detail-pre">{JSON.stringify(t.inputPreview, null, 2)}</pre>
+                          <pre class="detail-pre hljs">{@html formatJsonHighlighted(t.inputPreview)}</pre>
                         {/if}
                         {#if t.output}
-                          <pre class="detail-pre out">{t.output}</pre>
+                          <pre class="detail-pre out hljs">{@html highlightToolOutput(t.output, t.inputPreview)}</pre>
                         {/if}
                       </div>
                     {/if}
@@ -777,6 +834,7 @@
           </div>
         {:else if entry.item.kind === 'file_diff'}
           {@const diff = entry.item}
+          {@const diffLang = langFromPath(diff.path)}
           <section class="diff-card" class:reverted={diff.reverted} aria-label="File diff {diff.path}">
             <header class="diff-head">
               <FileCode size={13} class="faint" aria-hidden="true" />
@@ -810,7 +868,7 @@
                     <span class="ln num">{line.old_line ?? ''}</span>
                     <span class="ln num">{line.new_line ?? ''}</span>
                     <span class="sig">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
-                    <span class="code">{line.text}</span>
+                    <span class="code hljs">{@html highlightLine(line.text, diffLang)}</span>
                   </div>
                 {/each}
               {/each}
@@ -883,10 +941,10 @@
             {#if open}
               <div class="tool-detail mono">
                 {#if t.inputPreview !== null}
-                  <pre class="detail-pre">{JSON.stringify(t.inputPreview, null, 2)}</pre>
+                  <pre class="detail-pre hljs">{@html formatJsonHighlighted(t.inputPreview)}</pre>
                 {/if}
                 {#if t.output}
-                  <pre class="detail-pre out">{t.output}</pre>
+                  <pre class="detail-pre out hljs">{@html highlightToolOutput(t.output, t.inputPreview)}</pre>
                 {/if}
               </div>
             {/if}
@@ -930,10 +988,22 @@
           </div>
         {:else if entry.item.kind === 'subagent'}
           {@const sub = entry.item}
+          {@const known = app.sessionById.get(sub.childSessionId)}
+          {@const status = resolveSubagentStatus(sub.status, known?.status)}
           <div class="subagent-row">
             <Bot size={13} aria-hidden="true" />
             <span class="mono small">Subagent spawned: <strong>{sub.role}</strong></span>
+            <span class="badge mono small sub-status st-{status}">{status}</span>
             <span class="spacer"></span>
+            {#if oninspectsubagent}
+              <button
+                type="button"
+                class="btn sm ghost"
+                onclick={() => oninspectsubagent(sub.childSessionId)}
+              >
+                Inspect
+              </button>
+            {/if}
             <button
               type="button"
               class="btn sm"
@@ -1028,7 +1098,7 @@
                 disabled={!app.control || stream.readonly}
                 onclick={() => decide(ap, 'allow_once')}
               >
-                <Check size={12} aria-hidden="true" />Allow once <kbd>y</kbd>
+                <Check size={12} aria-hidden="true" />Allow once{#if !compact} <kbd>y</kbd>{/if}
               </button>
               <button
                 type="button"
@@ -1036,7 +1106,7 @@
                 disabled={!app.control || stream.readonly}
                 onclick={() => decide(ap, 'allow_session')}
               >
-                Allow session <kbd>a</kbd>
+                Allow session{#if !compact} <kbd>a</kbd>{/if}
               </button>
               <button
                 type="button"
@@ -1052,7 +1122,7 @@
                 disabled={!app.control || stream.readonly}
                 onclick={() => decide(ap, 'deny')}
               >
-                Deny <kbd>n</kbd>
+                Deny{#if !compact} <kbd>n</kbd>{/if}
               </button>
               <input
                 class="input sm deny-note"
@@ -1737,7 +1807,8 @@
     background: var(--border);
   }
   .div-label {
-    white-space: nowrap;
+    white-space: normal;
+    text-align: center;
   }
   .compact-div {
     display: grid;
@@ -1755,11 +1826,26 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
     padding: 8px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--panel);
     box-shadow: var(--shadow);
+  }
+  .sub-status.st-working,
+  .sub-status.st-starting {
+    background: var(--working-bg);
+    color: var(--working);
+  }
+  .sub-status.st-completed,
+  .sub-status.st-idle {
+    background: var(--completed-bg);
+    color: var(--completed);
+  }
+  .sub-status.st-failed {
+    background: var(--failed-bg);
+    color: var(--failed);
   }
 
   .error-strip {
@@ -1947,6 +2033,9 @@
 
   .stream-wrap.compact .stream {
     padding: 10px 12px 12px;
+  }
+  .stream-wrap.compact .approvals-dock {
+    padding: 8px 10px;
   }
   .stream-wrap.compact .stream-inner {
     gap: 10px;

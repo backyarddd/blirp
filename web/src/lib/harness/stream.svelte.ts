@@ -223,6 +223,12 @@ export interface SubagentEntry {
   ts: number;
   kind: 'session' | 'tool';
   toolCallId?: string;
+  prompt?: string;
+  model?: string;
+  output?: string;
+  summary?: string;
+  durationMs?: number | null;
+  turnSeq?: number;
 }
 
 const SUBAGENT_TOOL_NAME_RE = /^(?:invoke_subagent|spawn_subagent|task|agent)$/i;
@@ -268,6 +274,42 @@ export function extractSubagentRole(name: string, inputPreview: JsonValue): stri
     }
   }
   return name;
+}
+
+export function extractSubagentPrompt(inputPreview: JsonValue): string | undefined {
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    for (const key of ['Prompt', 'prompt', 'task', 'instructions', 'description'] as const) {
+      const v = obj[key];
+      if (typeof v === 'string') {
+        const cleaned = v.trim();
+        if (cleaned) return cleaned;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function extractSubagentModel(inputPreview: JsonValue): string | undefined {
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    for (const key of ['Model', 'model', 'model_id', 'subagent_type'] as const) {
+      const v = obj[key];
+      if (typeof v === 'string') {
+        const cleaned = v.trim();
+        if (cleaned) return cleaned;
+      }
+    }
+  }
+  return undefined;
+}
+
+function isEmptyInputPreview(v: JsonValue): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === 'string') return v.trim().length === 0;
+  if (Array.isArray(v)) return v.length === 0;
+  if (typeof v === 'object') return Object.keys(v).length === 0;
+  return false;
 }
 
 function sameAttachments(a: readonly string[], b: readonly string[]): boolean {
@@ -379,10 +421,22 @@ export class HarnessStreamStore {
   #auditIndexByCall = new Map<string, number>();
   #diffByPath = new Map<string, SessionDiffFile>();
   #subagentById = new Map<string, SubagentEntry>();
+  #subagentItemIndexBySession = new Map<string, number>();
   #turnCounter = 0;
   #turnSeqById = new Map<string, number>();
   #pendingUserSeq = 0;
   #sawQueueUpdated = false;
+
+  #finalizeWorkingToolSubagents(finalStatus: SessionStatus): boolean {
+    let changed = false;
+    for (const [id, sub] of this.#subagentById) {
+      if (sub.kind === 'tool' && (sub.status === 'working' || sub.status === 'starting')) {
+        this.#subagentById.set(id, { ...sub, status: finalStatus });
+        changed = true;
+      }
+    }
+    return changed;
+  }
 
   #finalizeOpenThinking(items: StreamItem[], ts: number, turnId?: string): void {
     for (let i = 0; i < items.length; i++) {
@@ -543,20 +597,27 @@ export class HarnessStreamStore {
         this.subagentIds = parsed.subagent_ids;
         this.#rebuildFromEvents(parsed.events);
         this.#lastSeq = parsed.last_seq;
+        const sessionLive = isLive(parsed.session.status);
         for (const id of parsed.subagent_ids) {
           if (!this.#subagentById.has(id)) {
             const known = app.sessionById.get(id);
             this.#subagentById.set(id, {
               id,
               role: known?.title ?? 'Subagent',
-              status: known?.status ?? 'working',
+              status: known?.status ?? (sessionLive ? 'working' : 'completed'),
               ts: known?.started_at ?? Date.now(),
               kind: 'session',
             });
           }
         }
-        this.subagents = [...this.#subagentById.values()];
-        if (!isLive(parsed.session.status)) {
+        if (!sessionLive) {
+          const finalSubStatus: SessionStatus =
+            parsed.session.status === 'failed'
+              ? 'failed'
+              : parsed.session.status === 'detached'
+                ? 'detached'
+                : 'completed';
+          this.#finalizeWorkingToolSubagents(finalSubStatus);
           this.activeTurnId = null;
           this.turnStartedAt = null;
           if (this.items.some((it) => it.kind === 'thinking' && !it.done)) {
@@ -568,6 +629,7 @@ export class HarnessStreamStore {
             this.items = next;
           }
         }
+        this.subagents = [...this.#subagentById.values()];
         break;
       }
       case 'replay': {
@@ -600,6 +662,15 @@ export class HarnessStreamStore {
           this.#finalizeOpenThinking(next, Date.now());
           this.items = next;
         }
+        const finalSubStatus: SessionStatus =
+          parsed.status === 'failed'
+            ? 'failed'
+            : parsed.status === 'detached'
+              ? 'detached'
+              : 'completed';
+        if (this.#finalizeWorkingToolSubagents(finalSubStatus)) {
+          this.subagents = [...this.#subagentById.values()];
+        }
         this.conn = 'exited';
         break;
       }
@@ -616,6 +687,7 @@ export class HarnessStreamStore {
     this.#auditIndexByCall.clear();
     this.#diffByPath.clear();
     this.#subagentById.clear();
+    this.#subagentItemIndexBySession.clear();
     this.#turnCounter = 0;
     this.#turnSeqById.clear();
     this.activeTurnId = null;
@@ -794,6 +866,88 @@ export class HarnessStreamStore {
       case 'tool_call_started': {
         this.#finalizeOpenThinking(items, ts, ev.turn_id);
         const turnSeq = this.#turnSeqFor(ev.turn_id);
+        const existingIdx = this.#toolIndexByCall.get(ev.call_id);
+        if (existingIdx !== undefined) {
+          const cur = items[existingIdx];
+          let nextInputPreview = ev.input_preview;
+          if (cur && cur.kind === 'tool') {
+            const hasNewInput =
+              !isEmptyInputPreview(ev.input_preview) || isEmptyInputPreview(cur.inputPreview);
+            nextInputPreview = hasNewInput ? ev.input_preview : cur.inputPreview;
+            items[existingIdx] = {
+              ...cur,
+              inputPreview: nextInputPreview,
+            };
+          }
+          const aIdx = this.#auditIndexByCall.get(ev.call_id);
+          if (aIdx !== undefined) {
+            const curAudit = audit[aIdx];
+            if (curAudit) {
+              const nextDetail = summarizeInput(nextInputPreview);
+              if (nextDetail) {
+                audit[aIdx] = {
+                  ...curAudit,
+                  detail: nextDetail,
+                };
+              }
+            }
+          }
+          if (
+            isSubagentTool(ev.name, ev.category, nextInputPreview) &&
+            ev.name !== 'spawn_subagent'
+          ) {
+            const subId = `tool:${ev.call_id}`;
+            const existingSub = this.#subagentById.get(subId);
+            const nextRole = extractSubagentRole(ev.name, nextInputPreview);
+            const nextPrompt = extractSubagentPrompt(nextInputPreview);
+            const nextModel = extractSubagentModel(nextInputPreview);
+            if (existingSub) {
+              this.#subagentById.set(subId, {
+                ...existingSub,
+                role: nextRole,
+                ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
+                ...(nextModel !== undefined ? { model: nextModel } : {}),
+              });
+            } else {
+              const existingItem = items[existingIdx];
+              const subStatus: SessionStatus =
+                existingItem && existingItem.kind === 'tool' && existingItem.finished
+                  ? existingItem.ok
+                    ? 'completed'
+                    : 'failed'
+                  : 'working';
+              const subOutput =
+                existingItem && existingItem.kind === 'tool' && existingItem.output
+                  ? existingItem.output
+                  : undefined;
+              const subSummary =
+                existingItem && existingItem.kind === 'tool' && existingItem.summary !== null
+                  ? existingItem.summary
+                  : undefined;
+              const subDurationMs =
+                existingItem && existingItem.kind === 'tool' && existingItem.durationMs !== null
+                  ? existingItem.durationMs
+                  : undefined;
+              this.#subagentById.set(subId, {
+                id: subId,
+                role: nextRole,
+                status: subStatus,
+                ts: existingItem ? existingItem.ts : ts,
+                kind: 'tool',
+                toolCallId: ev.call_id,
+                turnSeq:
+                  existingItem && 'turnSeq' in existingItem ? existingItem.turnSeq : turnSeq,
+                ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
+                ...(nextModel !== undefined ? { model: nextModel } : {}),
+                ...(subOutput !== undefined ? { output: subOutput } : {}),
+                ...(subSummary !== undefined ? { summary: subSummary } : {}),
+                ...(subDurationMs !== undefined ? { durationMs: subDurationMs } : {}),
+              });
+            }
+            subagentChanged = true;
+          }
+          break;
+        }
         const idx = items.length;
         this.#toolIndexByCall.set(ev.call_id, idx);
         items.push({
@@ -831,6 +985,8 @@ export class HarnessStreamStore {
           ev.name !== 'spawn_subagent'
         ) {
           const subId = `tool:${ev.call_id}`;
+          const prompt = extractSubagentPrompt(ev.input_preview);
+          const model = extractSubagentModel(ev.input_preview);
           this.#subagentById.set(subId, {
             id: subId,
             role: extractSubagentRole(ev.name, ev.input_preview),
@@ -838,6 +994,9 @@ export class HarnessStreamStore {
             ts,
             kind: 'tool',
             toolCallId: ev.call_id,
+            turnSeq,
+            ...(prompt !== undefined ? { prompt } : {}),
+            ...(model !== undefined ? { model } : {}),
           });
           subagentChanged = true;
         }
@@ -854,6 +1013,15 @@ export class HarnessStreamStore {
               stderr: ev.stream === 'stderr' ? cur.stderr + ev.chunk : cur.stderr,
             };
           }
+        }
+        const toolSubId = `tool:${ev.call_id}`;
+        const existingSub = this.#subagentById.get(toolSubId);
+        if (existingSub) {
+          this.#subagentById.set(toolSubId, {
+            ...existingSub,
+            output: (existingSub.output ?? '') + ev.chunk,
+          });
+          subagentChanged = true;
         }
         break;
       }
@@ -916,6 +1084,8 @@ export class HarnessStreamStore {
           this.#subagentById.set(toolSubId, {
             ...existingSub,
             status: ev.ok ? 'completed' : 'failed',
+            summary: ev.summary,
+            durationMs: ev.duration_ms,
           });
           subagentChanged = true;
         }
@@ -979,19 +1149,31 @@ export class HarnessStreamStore {
         break;
       }
       case 'subagent_spawned': {
-        items.push({
-          kind: 'subagent',
-          id: `sub-${seq}`,
-          ts,
-          childSessionId: ev.child_session_id,
-          role: ev.role,
-          status: ev.status,
-        });
+        const existingIdx = this.#subagentItemIndexBySession.get(ev.child_session_id);
+        const curItem = existingIdx !== undefined ? items[existingIdx] : undefined;
+        if (existingIdx !== undefined && curItem && curItem.kind === 'subagent') {
+          items[existingIdx] = {
+            ...curItem,
+            role: ev.role || curItem.role,
+            status: ev.status,
+          };
+        } else {
+          this.#subagentItemIndexBySession.set(ev.child_session_id, items.length);
+          items.push({
+            kind: 'subagent',
+            id: `sub-${seq}`,
+            ts,
+            childSessionId: ev.child_session_id,
+            role: ev.role,
+            status: ev.status,
+          });
+        }
+        const existingSub = this.#subagentById.get(ev.child_session_id);
         this.#subagentById.set(ev.child_session_id, {
           id: ev.child_session_id,
-          role: ev.role,
+          role: ev.role || existingSub?.role || '',
           status: ev.status,
-          ts,
+          ts: existingSub ? existingSub.ts : ts,
           kind: 'session',
         });
         if (!this.subagentIds.includes(ev.child_session_id)) {
@@ -1059,9 +1241,23 @@ export class HarnessStreamStore {
           items.length = 0;
           items.push(...kept);
           this.#toolIndexByCall.clear();
+          this.#subagentItemIndexBySession.clear();
           items.forEach((it, idx) => {
             if (it.kind === 'tool') this.#toolIndexByCall.set(it.callId, idx);
+            else if (it.kind === 'subagent') {
+              this.#subagentItemIndexBySession.set(it.childSessionId, idx);
+            }
           });
+          for (const [subId, sub] of this.#subagentById) {
+            if (
+              sub.kind === 'tool' &&
+              sub.turnSeq !== undefined &&
+              sub.turnSeq > ev.target_turn_seq
+            ) {
+              this.#subagentById.delete(subId);
+              subagentChanged = true;
+            }
+          }
           this.#turnCounter = Math.max(0, ev.target_turn_seq);
           for (const [tid, tseq] of this.#turnSeqById) {
             if (tseq > ev.target_turn_seq) this.#turnSeqById.delete(tid);
@@ -1118,6 +1314,15 @@ export class HarnessStreamStore {
           this.status = 'idle';
         } else if (isLive(this.status)) {
           this.status = 'idle';
+        }
+        const finalSubStatus: SessionStatus =
+          ev.stop_reason === 'error'
+            ? 'failed'
+            : ev.stop_reason === 'cancelled'
+              ? 'detached'
+              : 'completed';
+        if (this.#finalizeWorkingToolSubagents(finalSubStatus)) {
+          subagentChanged = true;
         }
         break;
       }

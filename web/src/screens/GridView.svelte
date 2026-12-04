@@ -10,8 +10,9 @@
   import { contextmenu } from '../lib/contextmenu';
   import Menu from '../lib/components/Menu.svelte';
   import { app } from '../lib/app.svelte';
+  import { sessionArchived } from '../lib/marks';
   import { href } from '../lib/router';
-  import { agentLabel, isHarnessSession, isLive, sessionTitle } from '../lib/status';
+  import { agentLabel, isHarnessSession, isLive, isSubagent, sessionTitle } from '../lib/status';
   import StatusChip from '../lib/components/StatusChip.svelte';
   import Loadable from '../lib/components/Loadable.svelte';
   import Terminal from '../lib/terminal/Terminal.svelte';
@@ -25,7 +26,16 @@
   const GAP = 12;
 
   let saved = $state(readGridOrder());
-  const liveForGrid = $derived(app.sessions.filter((s) => s.origin === 'blirp' && isLive(s.status)));
+  const liveForGrid = $derived(
+    app.sessions.filter(
+      (s) =>
+        s.origin === 'blirp' &&
+        isLive(s.status) &&
+        !isSubagent(s) &&
+        !s.agent.startsWith('subagent:') &&
+        !sessionArchived(s, app.archived, app.projectById),
+    ),
+  );
   const tiles = $derived(orderTiles(liveForGrid, saved));
   const ptyCount = $derived(tiles.filter((s) => !isHarnessSession(s)).length);
   let width = $state(0);
@@ -55,8 +65,11 @@
   function move(id: string, to: number): void {
     const ids = tiles.map((t) => t.id);
     const from = ids.indexOf(id);
-    if (from < 0 || from === to) return;
-    saved = moveTile(ids, from, to);
+    const clamped = Math.max(0, Math.min(ids.length - 1, to));
+    if (from < 0 || from === clamped) return;
+    const liveSet = new Set(ids);
+    const inactive = saved.filter((s) => !liveSet.has(s));
+    saved = [...moveTile(ids, from, clamped), ...inactive];
     writeGridOrder(saved);
   }
 
@@ -76,6 +89,12 @@
     over = id;
   }
 
+  function onDragLeave(e: DragEvent, id: string): void {
+    const next = e.relatedTarget as Node | null;
+    if (next && (e.currentTarget as HTMLElement).contains(next)) return;
+    if (over === id) over = null;
+  }
+
   function onDrop(e: DragEvent, index: number): void {
     if (dragging === null || !e.dataTransfer?.types.includes(TILE_MIME)) return;
     // Also keeps the browser from dropping the id as text into the terminal's input.
@@ -90,7 +109,7 @@
     const step = steps[e.key];
     if (step === undefined) return;
     e.preventDefault();
-    move(id, Math.max(0, index + step));
+    move(id, Math.max(0, Math.min(tiles.length - 1, index + step)));
     // Moving the focused tile's element drops its focus; give it back so the keys keep working.
     await tick();
     document.querySelector<HTMLElement>(`[data-grip="${CSS.escape(id)}"]`)?.focus();
@@ -118,6 +137,7 @@
           aria-label={sessionTitle(s)}
           style:grid-column="span {i >= layout.lastFrom ? layout.lastSpan : layout.span}"
           ondragover={(e) => onDragOver(e, s.id)}
+          ondragleave={(e) => onDragLeave(e, s.id)}
           ondrop={(e) => onDrop(e, i)}
         >
           <!-- The menu is on the header only: right-click in the terminal below belongs to xterm. -->
@@ -155,7 +175,9 @@
           </header>
           {#if harness}
             <div class="pane-slot">
-              <HarnessPane session={s} compact sharedOverview={overview} />
+              <div class="pane-fill">
+                <HarnessPane session={s} compact sharedOverview={overview} />
+              </div>
             </div>
           {:else}
             <div class="term">
@@ -222,9 +244,16 @@
   .pane-slot {
     flex: 1;
     min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+  .pane-fill {
+    position: absolute;
+    inset: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    min-height: 0;
+    min-width: 0;
   }
   @media (max-width: 720px) {
     .hide-sm {

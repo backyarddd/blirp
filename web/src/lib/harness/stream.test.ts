@@ -66,9 +66,13 @@ vi.mock('../app.svelte', () => ({
   },
 }));
 
-const { HarnessStreamStore, extractSubagentRole, isSubagentTool } = await import(
-  './stream.svelte'
-);
+const {
+  HarnessStreamStore,
+  extractSubagentModel,
+  extractSubagentPrompt,
+  extractSubagentRole,
+  isSubagentTool,
+} = await import('./stream.svelte');
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -164,6 +168,24 @@ describe('subagent tool detection & role extraction', () => {
     const extracted = extractSubagentRole('Task', { description: longDesc });
     expect(extracted.length).toBeLessThanOrEqual(60);
     expect(extracted.endsWith('…')).toBe(true);
+  });
+
+  it('extracts subagent prompt and model from input previews', () => {
+    expect(extractSubagentPrompt({ Prompt: '  Investigate bug  ', description: 'fallback' })).toBe(
+      'Investigate bug',
+    );
+    expect(extractSubagentPrompt({ task: 'Audit auth' })).toBe('Audit auth');
+    expect(extractSubagentPrompt({ instructions: 'Run checks' })).toBe('Run checks');
+    expect(extractSubagentPrompt({ description: 'Check API' })).toBe('Check API');
+    expect(extractSubagentPrompt({})).toBeUndefined();
+    expect(extractSubagentPrompt(null)).toBeUndefined();
+
+    expect(extractSubagentModel({ Model: 'claude-opus', subagent_type: 'explore' })).toBe(
+      'claude-opus',
+    );
+    expect(extractSubagentModel({ model_id: 'gpt-5' })).toBe('gpt-5');
+    expect(extractSubagentModel({ subagent_type: 'explore' })).toBe('explore');
+    expect(extractSubagentModel({})).toBeUndefined();
   });
 });
 
@@ -448,6 +470,7 @@ describe('HarnessStreamStore', () => {
         ts: 1000,
         kind: 'tool',
         toolCallId: 'call-sub-1',
+        turnSeq: 1,
       },
     ]);
 
@@ -913,6 +936,383 @@ describe('HarnessStreamStore', () => {
       }),
     });
     expect(store.queuedPrompts).toEqual(['fix bug']);
+
+    store.dispose();
+  });
+
+  it('updates existing subagent card in place on duplicate subagent_spawned events', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-1',
+        role: 'Implementer',
+        status: 'working',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2500, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-1',
+        role: '',
+        status: 'completed',
+      }),
+    });
+
+    const subItems = store.items.filter((it) => it.kind === 'subagent');
+    expect(subItems).toHaveLength(1);
+    expect(subItems[0]).toMatchObject({
+      kind: 'subagent',
+      childSessionId: 'child-1',
+      role: 'Implementer',
+      status: 'completed',
+    });
+
+    expect(store.subagents).toEqual([
+      {
+        id: 'child-1',
+        role: 'Implementer',
+        status: 'completed',
+        ts: 1000,
+        kind: 'session',
+      },
+    ]);
+
+    store.dispose();
+  });
+
+  it('enriches duplicate tool_call_started in place without duplicating tool items or audit entries', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-enrich-1',
+        name: 'Agent',
+        category: 'agent',
+        input_preview: {},
+      }),
+    });
+    expect(store.items).toHaveLength(1);
+    expect(store.auditLog).toHaveLength(1);
+    expect(store.subagents[0]).toMatchObject({
+      id: 'tool:call-enrich-1',
+      role: 'Agent',
+      status: 'working',
+      ts: 1000,
+      turnSeq: 1,
+    });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-enrich-1',
+        name: 'Agent',
+        category: 'agent',
+        input_preview: {
+          Role: 'Explorer',
+          TypeName: 'explore',
+          Prompt: 'Inspect stream store',
+          Model: 'claude-sonnet',
+        },
+      }),
+    });
+
+    expect(store.items).toHaveLength(1);
+    expect(store.auditLog).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({
+      kind: 'tool',
+      callId: 'call-enrich-1',
+      inputPreview: {
+        Role: 'Explorer',
+        TypeName: 'explore',
+        Prompt: 'Inspect stream store',
+        Model: 'claude-sonnet',
+      },
+    });
+    expect(store.auditLog[0]?.detail).toContain('Explorer');
+    expect(store.subagents).toEqual([
+      {
+        id: 'tool:call-enrich-1',
+        role: 'Explorer (explore)',
+        status: 'working',
+        ts: 1000,
+        kind: 'tool',
+        toolCallId: 'call-enrich-1',
+        turnSeq: 1,
+        prompt: 'Inspect stream store',
+        model: 'claude-sonnet',
+      },
+    ]);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1300, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-enrich-1',
+        stream: 'stdout',
+        chunk: 'line 1\n',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1500, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-enrich-1',
+        stream: 'stdout',
+        chunk: 'line 2',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 2200, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-enrich-1',
+        ok: true,
+        duration_ms: 1200,
+        summary: 'Found 2 items',
+      }),
+    });
+
+    expect(store.subagents[0]).toEqual({
+      id: 'tool:call-enrich-1',
+      role: 'Explorer (explore)',
+      status: 'completed',
+      ts: 1000,
+      kind: 'tool',
+      toolCallId: 'call-enrich-1',
+      turnSeq: 1,
+      prompt: 'Inspect stream store',
+      model: 'claude-sonnet',
+      output: 'line 1\nline 2',
+      summary: 'Found 2 items',
+      durationMs: 1200,
+    });
+
+    store.dispose();
+  });
+
+  it('finalizes open tool-backed subagents on turn_finished, exit, and non-live snapshots', async () => {
+    // 1) turn_finished: end_turn -> completed, error -> failed, cancelled -> detached
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'c-end',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'End turn worker' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1200, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 200,
+      }),
+    });
+    expect(store.subagents[0]?.status).toBe('completed');
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 2000, {
+        type: 'tool_call_started',
+        turn_id: 't2',
+        call_id: 'c-err',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'Error worker' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 2200, {
+        type: 'turn_finished',
+        turn_id: 't2',
+        stop_reason: 'error',
+        duration_ms: 200,
+      }),
+    });
+    expect(store.subagents[1]?.status).toBe('failed');
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 3000, {
+        type: 'tool_call_started',
+        turn_id: 't3',
+        call_id: 'c-cancel',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'Cancelled worker' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 3200, {
+        type: 'turn_finished',
+        turn_id: 't3',
+        stop_reason: 'cancelled',
+        duration_ms: 200,
+      }),
+    });
+    expect(store.subagents[2]?.status).toBe('detached');
+
+    // 2) exit frame finalizes lingering working tool subagent
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 4000, {
+        type: 'tool_call_started',
+        turn_id: 't4',
+        call_id: 'c-exit',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'Exit worker' },
+      }),
+    });
+    expect(store.subagents[3]?.status).toBe('working');
+    ws.receive({ type: 'exit', status: 'failed' });
+    expect(store.subagents[3]?.status).toBe('failed');
+
+    store.dispose();
+
+    // 3) non-live snapshot finalizes lingering tool subagent and does not default subagent_ids to working
+    const endedSession = makeSession({
+      id: 'sess-ended',
+      status: 'completed',
+      ended_at: 5000,
+    });
+    const { store: snapStore, ws: snapWs } = await openStore(endedSession);
+
+    snapWs.receive({
+      type: 'snapshot',
+      session: endedSession,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'tool_call_started',
+          turn_id: 't1',
+          call_id: 'c-snap-open',
+          name: 'Task',
+          category: 'agent',
+          input_preview: { description: 'Snapshot worker' },
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: ['unknown-child-sess'],
+    });
+
+    expect(snapStore.subagents.find((s) => s.id === 'tool:c-snap-open')?.status).toBe('completed');
+    expect(snapStore.subagents.find((s) => s.id === 'unknown-child-sess')?.status).toBe('completed');
+
+    snapStore.dispose();
+  });
+
+  it('prunes rewound tool-backed subagents on turn_rewound and keeps session subagent index in sync', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: 'Turn 1',
+        attachments: [],
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-t1',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'Turn 1 subagent' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-keep',
+        role: 'Reviewer',
+        status: 'working',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 2000, {
+        type: 'user_message',
+        turn_id: 't2',
+        turn_seq: 2,
+        text: 'Turn 2',
+        attachments: [],
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 2100, {
+        type: 'tool_call_started',
+        turn_id: 't2',
+        call_id: 'call-t2',
+        name: 'Task',
+        category: 'agent',
+        input_preview: { description: 'Turn 2 subagent' },
+      }),
+    });
+
+    expect(store.subagents.map((s) => s.id)).toEqual([
+      'tool:call-t1',
+      'child-keep',
+      'tool:call-t2',
+    ]);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 3000, {
+        type: 'turn_rewound',
+        target_turn_seq: 1,
+        restored_files: [],
+        removed_turns: 1,
+      }),
+    });
+
+    expect(store.subagents.map((s) => s.id)).toEqual(['tool:call-t1', 'child-keep']);
+
+    // Subsequent subagent_spawned for child-keep still updates in place after index rebuild
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 3500, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-keep',
+        role: 'Reviewer',
+        status: 'completed',
+      }),
+    });
+    const subItems = store.items.filter((it) => it.kind === 'subagent');
+    expect(subItems).toHaveLength(1);
+    expect(subItems[0]).toMatchObject({
+      childSessionId: 'child-keep',
+      status: 'completed',
+    });
 
     store.dispose();
   });

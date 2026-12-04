@@ -66,6 +66,7 @@ import type {
   Session,
   SessionDetail,
   SessionDiff,
+  SessionMcpOverview,
   SessionStatus,
   SessionsPage,
   SetProviderSecret,
@@ -412,6 +413,12 @@ export const api = {
     /** Custom slash commands and skills discovered for a session. */
     commands: (id: string): Promise<CustomCommandItem[]> =>
       request<CustomCommandItem[]>('GET', `${s(id)}/commands`),
+    /** MCP servers and discovered tools visible to a session. */
+    mcp: (id: string): Promise<SessionMcpOverview> =>
+      request<SessionMcpOverview>('GET', `${s(id)}/mcp`),
+    /** Reconnect MCP servers for a session and refresh discovered tools. */
+    reconnectMcp: (id: string): Promise<SessionMcpOverview> =>
+      request<SessionMcpOverview>('POST', `${s(id)}/mcp/reconnect`),
     /** Resolve a pending harness tool approval or ask_user prompt over HTTP. */
     resolveApproval: (
       id: string,

@@ -10,18 +10,34 @@ vi.hoisted(() => {
   g.window = { innerWidth: 1280, addEventListener: noop, removeEventListener: noop, scrollTo: noop };
   g.document = { addEventListener: noop, removeEventListener: noop };
   g.localStorage = { getItem: () => null, setItem: noop, removeItem: noop };
-  g.history = { pushState: noop, replaceState: noop };
+  const setUrl = (_state: unknown, _title: string, url?: string | URL | null): void => {
+    if (!url) return;
+    const u = new URL(String(url), 'http://127.0.0.1');
+    (g.location as { pathname: string; search: string }).pathname = u.pathname;
+    (g.location as { pathname: string; search: string }).search = u.search;
+  };
+  g.history = { pushState: setUrl, replaceState: setUrl };
 });
 
 const list = vi.hoisted(() => vi.fn<(q?: SessionQuery) => Promise<SessionsPage>>());
 const launch = vi.hoisted(() => vi.fn<(req: LaunchSession) => Promise<Session>>());
+const getProject = vi.hoisted(() => vi.fn<() => Promise<never>>());
 vi.mock('./api/client', async (orig) => {
   const real = await orig<typeof import('./api/client')>();
-  return { ...real, api: { ...real.api, sessions: { ...real.api.sessions, list, launch } } };
+  return {
+    ...real,
+    api: {
+      ...real.api,
+      sessions: { ...real.api.sessions, list, launch },
+      projects: { ...real.api.projects, get: getProject },
+    },
+  };
 });
 
 const { app } = await import('./app.svelte');
 const { ApiError } = await import('./api/client');
+const { nav, navigate } = await import('./router.svelte');
+const { href } = await import('./router');
 
 const mk = (id: string, last: number): Session => ({
   id,
@@ -132,5 +148,73 @@ describe('starting a session from another one', () => {
     launch.mockRejectedValueOnce(new ApiError(409, 'handoff_in_progress', 'already being started'));
     expect(await app.launch({ continue_from: 'src', agent: 'claude' })).toBeUndefined();
     expect(app.toasts.at(-1)).toMatchObject({ kind: 'info', text: expect.stringContaining('already being started') });
+  });
+});
+
+describe('split panes on session and project deletion', () => {
+  const mkProj = (id: string, projectId: string, last: number): Session => ({ ...mk(id, last), project_id: projectId });
+
+  beforeEach(() => {
+    list.mockReset();
+    list.mockResolvedValue({ items: [], next_cursor: null });
+    getProject.mockReset();
+    getProject.mockReturnValue(new Promise<never>(() => undefined));
+    app.setPanes([]);
+    app.sessions = [];
+  });
+
+  it('prunes a deleted focused session from a 2-pane split and navigates to the remaining pane', () => {
+    app.sessions = [mkProj('a', 'p1', 30), mkProj('b', 'p1', 20)];
+    app.setPanes(['a', 'b']);
+    navigate(href.sessions('a'), { replace: true });
+
+    app.removeSession('a');
+
+    expect(app.panes).toEqual([]);
+    expect(nav.route).toEqual({ name: 'sessions', sessionId: 'b' });
+  });
+
+  it('keeps remaining 2 panes in a 3-pane split when the focused pane is deleted', () => {
+    app.sessions = [mkProj('a', 'p1', 30), mkProj('b', 'p1', 20), mkProj('c', 'p1', 10)];
+    app.setPanes(['a', 'b', 'c']);
+    navigate(href.sessions('b'), { replace: true });
+
+    app.removeSession('b');
+
+    expect(app.panes).toEqual(['a', 'c']);
+    expect(nav.route).toEqual({ name: 'sessions', sessionId: 'a' });
+  });
+
+  it('keeps focus unchanged when an unfocused pane is deleted', () => {
+    app.sessions = [mkProj('a', 'p1', 30), mkProj('b', 'p1', 20), mkProj('c', 'p1', 10)];
+    app.setPanes(['a', 'b', 'c']);
+    navigate(href.sessions('a'), { replace: true });
+
+    app.removeSession('c');
+
+    expect(app.panes).toEqual(['a', 'b']);
+    expect(nav.route).toEqual({ name: 'sessions', sessionId: 'a' });
+  });
+
+  it('prunes deleted project sessions from panes and navigates to a surviving pane', () => {
+    app.sessions = [mkProj('a', 'p1', 30), mkProj('b', 'p2', 20), mkProj('c', 'p2', 10)];
+    app.setPanes(['a', 'b', 'c']);
+    navigate(href.sessions('a'), { replace: true });
+
+    app.removeProject('p1');
+
+    expect(app.panes).toEqual(['b', 'c']);
+    expect(nav.route).toEqual({ name: 'sessions', sessionId: 'b' });
+  });
+
+  it('falls back to the single surviving pane when removing a project drops a 2-pane split to 1', () => {
+    app.sessions = [mkProj('a', 'p1', 30), mkProj('b', 'p2', 20)];
+    app.setPanes(['a', 'b']);
+    navigate(href.sessions('a'), { replace: true });
+
+    app.removeProject('p1');
+
+    expect(app.panes).toEqual([]);
+    expect(nav.route).toEqual({ name: 'sessions', sessionId: 'b' });
   });
 });

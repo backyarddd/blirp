@@ -31,13 +31,16 @@
     Session,
     SessionDiff,
     SessionDiffFile,
+    SessionStatus,
   } from '../api/types.gen';
   import { app } from '../app.svelte';
   import Markdown from '../components/Markdown.svelte';
   import MemoryPanel from '../components/MemoryPanel.svelte';
   import { dialogs } from '../dialogs.svelte';
+  import { highlightLine, langFromPath } from '../highlight';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
+  import { isLive } from '../status';
   import { formatTime } from '../time';
   import type { DrawerTab } from './HarnessHeader.svelte';
   import {
@@ -56,8 +59,12 @@
     tab: DrawerTab;
     diffTick: number;
     compact?: boolean;
+    inSplit?: boolean;
+    focusMemoryTick?: number;
     onselecttab: (tab: DrawerTab) => void;
     onclose: () => void;
+    onopenmcp?: () => void;
+    oninspectsubagent?: (subId: string) => void;
   }
 
   let {
@@ -67,8 +74,12 @@
     tab,
     diffTick,
     compact = false,
+    inSplit = false,
+    focusMemoryTick = 0,
     onselecttab,
     onclose,
+    onopenmcp,
+    oninspectsubagent,
   }: Props = $props();
 
   interface ReviewComment {
@@ -97,6 +108,24 @@
   let diffError: string | null = $state(null);
   let revertingId: string | null = $state(null);
   let selectedFile: string | null = $state(null);
+  let memEmbedEl: HTMLDivElement | undefined = $state();
+
+  $effect(() => {
+    if (focusMemoryTick > 0 && tab === 'details') {
+      requestAnimationFrame(() => memEmbedEl?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    }
+  });
+
+  function resolveSubagentStatus(
+    streamStatus: SessionStatus,
+    knownStatus?: SessionStatus,
+  ): SessionStatus {
+    // Prefer terminal status on stream entry if `app.sessionById` hasn't caught up yet;
+    // prefer terminal known status if session updated outside stream.
+    if (!isLive(streamStatus)) return streamStatus;
+    if (knownStatus && !isLive(knownStatus)) return knownStatus;
+    return knownStatus ?? streamStatus;
+  }
 
   // Interactive Review-to-Ship state
   let diffMode: 'unified' | 'split' = $state('unified');
@@ -475,7 +504,7 @@
   });
 </script>
 
-<aside class="drawer" class:wide={tab === 'review' && diffMode === 'split'} class:compact aria-label="Harness inspector">
+<aside class="drawer" class:wide={tab === 'review' && diffMode === 'split'} class:compact class:overlay={compact || inSplit} aria-label="Harness inspector">
   <header class="drawer-head">
     <div class="drawer-tabs" role="tablist">
       <button type="button" role="tab" class="dtab" aria-selected={tab === 'review'} class:on={tab === 'review'} onclick={() => onselecttab('review')}>
@@ -781,6 +810,7 @@
             {#each mergedFiles as f (f.path)}
               {@const expanded = selectedFile === null || selectedFile === f.path}
               {@const isStaged = stagedPaths.has(f.path)}
+              {@const diffLang = langFromPath(f.path)}
               <section class="rfile">
                 <header class="rfile-head">
                   <button
@@ -837,7 +867,7 @@
                             <span class="ln num">{line.old_line ?? ''}</span>
                             <span class="ln num">{line.new_line ?? ''}</span>
                             <span class="sig">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
-                            <span class="code">{line.text}</span>
+                            <span class="code hljs">{@html highlightLine(line.text, diffLang)}</span>
                           </button>
                           {#each lineComments as c (c.id)}
                             <div class="inline-comment">
@@ -916,7 +946,7 @@
                                 onclick={() => startComment(f.path, row.left!, 'old')}
                               >
                                 <span class="ln num">{row.left.old_line ?? ''}</span>
-                                <span class="code">{row.left.text}</span>
+                                <span class="code hljs">{@html highlightLine(row.left.text, diffLang)}</span>
                               </button>
                             {:else}
                               <div class="scell empty"></div>
@@ -931,7 +961,7 @@
                                 onclick={() => startComment(f.path, row.right!, 'new')}
                               >
                                 <span class="ln num">{row.right.new_line ?? ''}</span>
-                                <span class="code">{row.right.text}</span>
+                                <span class="code hljs">{@html highlightLine(row.right.text, diffLang)}</span>
                               </button>
                             {:else}
                               <div class="scell empty"></div>
@@ -1096,17 +1126,20 @@
             <ul class="sub-list">
               {#each stream.subagents as sub (sub.id)}
                 {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
-                {@const status = known?.status ?? sub.status}
+                {@const status = resolveSubagentStatus(sub.status, known?.status)}
+                {@const subMeta = [sub.model, sub.durationMs ? formatDurationMs(sub.durationMs) : null].filter(Boolean).join(' · ') || sub.kind}
                 <li class="sub-item">
                   <Bot size={13} class="faint" aria-hidden="true" />
                   <div class="sub-info">
                     <span class="small ellipsis">{known?.title ?? sub.role}</span>
-                    <span class="faint mono small">{status}</span>
+                    <span class="faint mono small ellipsis">{subMeta}</span>
                   </div>
+                  <span class="badge mono small sub-status st-{status}">{status}</span>
+                  {#if oninspectsubagent}
+                    <button type="button" class="btn sm ghost" onclick={() => oninspectsubagent(sub.id)}>Inspect</button>
+                  {/if}
                   {#if sub.kind === 'session'}
                     <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>Open</button>
-                  {:else}
-                    <span class="badge mono small sub-status st-{status}">{status}</span>
                   {/if}
                 </li>
               {/each}
@@ -1152,9 +1185,15 @@
             </div>
           </div>
 
-          {#if overview && overview.mcp_servers.length > 0}
-            <div class="mcp-sec">
-              <h3 class="section-title">MCP Servers</h3>
+          <div class="mcp-sec">
+            <div class="row mcp-head">
+              <h3 class="section-title m0">MCP Servers</h3>
+              <span class="spacer"></span>
+              {#if onopenmcp}
+                <button type="button" class="btn sm ghost" onclick={onopenmcp}>Manage…</button>
+              {/if}
+            </div>
+            {#if overview && overview.mcp_servers.length > 0}
               <ul class="mcp-list">
                 {#each overview.mcp_servers as srv (srv.name)}
                   <li class="mcp-item small">
@@ -1169,11 +1208,13 @@
                   </li>
                 {/each}
               </ul>
-            </div>
-          {/if}
+            {:else}
+              <p class="muted small m0">No MCP servers configured. Click Manage or run /mcp.</p>
+            {/if}
+          </div>
         </section>
 
-        <div class="mem-embed">
+        <div class="mem-embed" bind:this={memEmbedEl}>
           <MemoryPanel {session} />
         </div>
       </div>
@@ -1197,11 +1238,14 @@
     width: min(680px, 60vw);
   }
   .drawer.compact,
-  .drawer.wide.compact {
+  .drawer.wide.compact,
+  .drawer.overlay,
+  .drawer.wide.overlay {
     position: absolute;
     inset: 0;
     width: 100%;
     max-width: 100%;
+    min-width: 0;
     border-left: 0;
     z-index: 20;
     box-shadow: var(--shadow-lg);
@@ -1215,6 +1259,8 @@
     border-bottom: 1px solid var(--border);
     background: var(--panel-2);
     flex: none;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
   .drawer-tabs {
     display: flex;
@@ -1740,6 +1786,9 @@
   .mcp-sec {
     padding-top: 8px;
     border-top: 1px solid var(--border);
+  }
+  .mcp-head {
+    margin-bottom: 6px;
   }
   .mcp-item {
     display: flex;

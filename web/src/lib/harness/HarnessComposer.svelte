@@ -28,7 +28,18 @@
   import { isMac } from '../prefs';
   import { canResume, isLive } from '../status';
   import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
+  import {
+    commandNeedsArg,
+    matchCommands,
+    mergeCommands,
+    parseSlashInput,
+    type ComposerPopup,
+    type SlashCommand,
+  } from './commands';
+  import CommandsPopup from './CommandsPopup.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
+  import HelpPopup from './HelpPopup.svelte';
+  import McpPopup from './McpPopup.svelte';
   import {
     formatFileSize,
     insertInlineToken,
@@ -38,6 +49,8 @@
   } from './media';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import RewindPopup from './RewindPopup.svelte';
+  import StatusPopup from './StatusPopup.svelte';
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
@@ -54,13 +67,18 @@
     overview: ProvidersOverview | null;
     autofocus?: boolean;
     compact?: boolean;
-    modelPickerOpen: boolean;
-    onmodelpickertoggle: (open: boolean) => void;
-    onopendrawer: (tab: DrawerTab) => void;
+    activePopup: ComposerPopup | null;
+    onpopupchange: (popup: ComposerPopup | null) => void;
+    ontoggledrawer: (tab: DrawerTab) => void;
+    onopenmemory: () => void;
+    ontoggleverbose: () => void;
     ontoggleterminal: () => void;
     ontoggleagents: () => void;
     onopenmedia?: (item: LightboxItem) => void;
+    onreverted?: () => void;
+    onrefreshoverview?: () => void;
     onsent?: () => void;
+    onfiledrop?: () => void;
   }
 
   let {
@@ -69,22 +87,19 @@
     overview,
     autofocus = false,
     compact = false,
-    modelPickerOpen,
-    onmodelpickertoggle,
-    onopendrawer,
+    activePopup,
+    onpopupchange,
+    ontoggledrawer,
+    onopenmemory,
+    ontoggleverbose,
     ontoggleterminal,
     ontoggleagents,
     onopenmedia,
+    onreverted,
+    onrefreshoverview,
     onsent,
+    onfiledrop,
   }: Props = $props();
-
-  interface SlashCommand {
-    name: string;
-    usage: string;
-    desc: string;
-    source?: string;
-    prompt?: string;
-  }
 
   interface SpeechRecognitionResultItem {
     readonly transcript: string;
@@ -128,23 +143,6 @@
 
   const speechCtor = getSpeechRecognitionCtor();
 
-  const BUILTIN_COMMANDS: readonly SlashCommand[] = [
-    { name: '/model', usage: '/model', desc: 'Switch active model or provider' },
-    { name: '/effort', usage: '/effort [low|medium|high|xhigh]', desc: 'Cycle or set reasoning effort' },
-    { name: '/compact', usage: '/compact [focus]', desc: 'Compact conversation context' },
-    { name: '/rewind', usage: '/rewind [turn]', desc: 'Rewind code & chat to an earlier turn' },
-    { name: '/mode', usage: '/mode [ask|auto_edit|plan|bypass]', desc: 'Cycle or set permission mode' },
-    { name: '/review', usage: '/review', desc: 'Toggle file diffs & revert drawer' },
-    { name: '/audit', usage: '/audit', desc: 'Toggle tool & permission audit log' },
-    { name: '/board', usage: '/board', desc: 'Toggle task checklist & subagents' },
-    { name: '/details', usage: '/details', desc: 'Toggle memory, context & MCP details' },
-    { name: '/memory', usage: '/memory', desc: 'Open project memory panel' },
-    { name: '/mcp', usage: '/mcp', desc: 'Inspect connected MCP servers' },
-    { name: '/terminal', usage: '/terminal', desc: 'Toggle inline auxiliary shell' },
-    { name: '/fork', usage: '/fork', desc: 'Fork session into a new branch/session' },
-    { name: '/clear', usage: '/clear', desc: 'Clear visible stream viewport' },
-  ];
-
   interface ComposerAttachment {
     name: string;
     path: string;
@@ -162,7 +160,6 @@
   let dragOver = $state(false);
   let resuming = $state(false);
   let cmdIndex = $state(0);
-  let modelPickerQuery = $state('');
   let textareaEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
 
@@ -194,6 +191,14 @@
     };
   });
 
+  async function refreshCommands(): Promise<void> {
+    try {
+      customCommands = await api.sessions.commands(session.id);
+    } catch {
+      // Older or remote daemons may not expose /commands yet.
+    }
+  }
+
   // Load custom slash commands / skills for the active session.
   $effect(() => {
     const sid = session.id;
@@ -218,35 +223,35 @@
     stream.subagents.some((s) => s.status === 'working' || s.status === 'starting'),
   );
 
+  let prevAutofocus = false;
   $effect(() => {
-    if (autofocus && live) textareaEl?.focus();
+    const shouldFocus = autofocus && live;
+    if (shouldFocus && !prevAutofocus) {
+      const active =
+        typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      const paneRoot = textareaEl?.closest('.harness-root');
+      const insideOtherControl =
+        active &&
+        active !== document.body &&
+        paneRoot?.contains(active) &&
+        active !== textareaEl;
+      if (!insideOtherControl) textareaEl?.focus();
+    }
+    prevAutofocus = shouldFocus;
   });
 
-  // Auto-grow textarea cleanly up to 200px.
+  // Auto-grow textarea cleanly within layout bounds.
   $effect(() => {
     void draft;
     const el = textareaEl;
     if (!el) return;
+    const minH = compact ? 24 : 28;
+    const maxH = compact ? 120 : 200;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(200, Math.max(28, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
   });
 
-  const allCommands: SlashCommand[] = $derived.by(() => {
-    const builtinNames = new Set(BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()));
-    const custom: SlashCommand[] = [];
-    for (const c of customCommands) {
-      const normalized = c.name.startsWith('/') ? c.name : `/${c.name}`;
-      if (builtinNames.has(normalized.toLowerCase())) continue;
-      custom.push({
-        name: normalized,
-        usage: c.prompt.includes('$ARGUMENTS') ? `${normalized} [args]` : normalized,
-        desc: c.description || c.source,
-        source: c.source,
-        prompt: c.prompt,
-      });
-    }
-    return [...BUILTIN_COMMANDS, ...custom];
-  });
+  const allCommands = $derived(mergeCommands(customCommands));
 
   // Slash command matching when typing a single-line leading `/`.
   const slashQuery = $derived.by(() => {
@@ -257,9 +262,7 @@
   });
 
   const matchingCommands = $derived(
-    slashQuery !== null
-      ? allCommands.filter((c) => c.name.toLowerCase().startsWith(slashQuery))
-      : [],
+    slashQuery !== null ? matchCommands(allCommands, slashQuery) : [],
   );
 
   $effect(() => {
@@ -404,9 +407,21 @@
         parts.length > 0 ? `Rewound to turn #${targetTurnSeq} (${parts.join(' · ')})` : `Rewound to turn #${targetTurnSeq}`,
         'info',
       );
+      onreverted?.();
     } catch (e) {
       app.noteForbidden(e);
       app.toast(`Could not rewind: ${errorMessage(e)}`);
+    }
+  }
+
+  async function renameFromSlash(title: string): Promise<void> {
+    try {
+      const updated = await api.sessions.rename(session.id, title);
+      app.upsertSession(updated);
+      app.toast(`Renamed session to "${updated.title ?? title}"`, 'info');
+    } catch (e) {
+      app.noteForbidden(e);
+      app.toast(`Could not rename session: ${errorMessage(e)}`);
     }
   }
 
@@ -446,12 +461,12 @@
   );
 
   function runSlashCommand(raw: string): boolean {
-    const trimmed = raw.trim();
-    const space = trimmed.indexOf(' ');
-    const cmd = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase();
-    const arg = space === -1 ? '' : trimmed.slice(space + 1).trim();
+    const { cmd, arg } = parseSlashInput(raw);
 
     switch (cmd) {
+      case '/mcp':
+        onpopupchange({ kind: 'mcp' });
+        return true;
       case '/model': {
         if (arg && overview) {
           const q = arg.toLowerCase();
@@ -475,76 +490,116 @@
           );
           if (exact) {
             stream.switchModel(exact.pid, exact.mid);
+            app.toast(`Switched model to ${exact.name}`, 'info');
             return true;
           }
           if (matches.length === 1 && matches[0]) {
             stream.switchModel(matches[0].pid, matches[0].mid);
+            app.toast(`Switched model to ${matches[0].name}`, 'info');
             return true;
           }
-          modelPickerQuery = arg;
-          onmodelpickertoggle(true);
+        }
+        onpopupchange({ kind: 'model', query: arg || undefined });
+        return true;
+      }
+      case '/status':
+        onpopupchange({ kind: 'status', tab: 'overview' });
+        return true;
+      case '/cost':
+      case '/usage':
+      case '/context':
+        onpopupchange({ kind: 'status', tab: 'cost' });
+        return true;
+      case '/skills':
+      case '/commands':
+        onpopupchange({ kind: 'commands' });
+        return true;
+      case '/help':
+        onpopupchange({ kind: 'help' });
+        return true;
+      case '/rewind': {
+        if (arg) {
+          if (!/^\d+$/.test(arg)) {
+            app.toast('Usage: /rewind [turn_number]');
+            return true;
+          }
+          const parsed = Number.parseInt(arg, 10);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            app.toast('Usage: /rewind [turn_number]');
+            return true;
+          }
+          void rewindFromSlash(parsed);
           return true;
         }
-        modelPickerQuery = '';
-        onmodelpickertoggle(true);
+        onpopupchange({ kind: 'rewind' });
         return true;
       }
       case '/effort': {
-        const lower = arg.toLowerCase() as EffortLevel;
-        const target = (EFFORT_ORDER as readonly string[]).includes(lower)
-          ? lower
-          : nextEffort(stream.effort, activeModelSpec?.effort_levels);
+        if (arg) {
+          const lower = arg.toLowerCase();
+          if (!(EFFORT_ORDER as readonly string[]).includes(lower)) {
+            app.toast(`Unknown effort "${arg}". Use: ${EFFORT_ORDER.join(', ')}`);
+            return true;
+          }
+          const target = lower as EffortLevel;
+          stream.setEffort(target);
+          app.toast(`Reasoning effort: ${target}`, 'info');
+          return true;
+        }
+        const target = nextEffort(stream.effort, activeModelSpec?.effort_levels);
         stream.setEffort(target);
+        app.toast(`Reasoning effort: ${target}`, 'info');
+        return true;
+      }
+      case '/mode':
+      case '/permissions': {
+        if (arg) {
+          const lower = arg.toLowerCase();
+          if (!(PERMISSION_ORDER as readonly string[]).includes(lower)) {
+            app.toast(`Unknown mode "${arg}". Use: ${PERMISSION_ORDER.join(', ')}`);
+            return true;
+          }
+          const target = lower as PermissionMode;
+          stream.setPermissionMode(target);
+          app.toast(`Permission mode: ${permissionLabel(target)}`, 'info');
+          return true;
+        }
+        const target = nextPermissionMode(stream.permissionMode);
+        stream.setPermissionMode(target);
+        app.toast(`Permission mode: ${permissionLabel(target)}`, 'info');
+        return true;
+      }
+      case '/plan': {
+        const next: PermissionMode = stream.permissionMode === 'plan' ? 'ask' : 'plan';
+        stream.setPermissionMode(next);
+        app.toast(`Permission mode: ${permissionLabel(next)}`, 'info');
         return true;
       }
       case '/compact':
         stream.compact(arg || null);
         app.toast('Compacting conversation context…', 'info');
         return true;
-      case '/rewind': {
-        const parsed = arg ? Number.parseInt(arg, 10) : NaN;
-        let target: number;
-        if (Number.isInteger(parsed) && parsed >= 0) {
-          target = parsed;
-        } else {
-          let latestSeq: number | null = null;
-          for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
-            const it = stream.visibleItems[i];
-            if (it && 'turnSeq' in it) {
-              latestSeq = it.turnSeq;
-              break;
-            }
-          }
-          if (latestSeq === null) {
-            app.toast('No turns available to rewind.', 'info');
-            return true;
-          }
-          target = Math.max(0, latestSeq - 1);
-        }
-        void rewindFromSlash(target);
+      case '/verbose':
+        ontoggleverbose();
         return true;
-      }
-      case '/mode': {
-        const lower = arg.toLowerCase() as PermissionMode;
-        const target = (PERMISSION_ORDER as readonly string[]).includes(lower)
-          ? lower
-          : nextPermissionMode(stream.permissionMode);
-        stream.setPermissionMode(target);
-        return true;
-      }
       case '/review':
-        onopendrawer('review');
+      case '/diff':
+        ontoggledrawer('review');
         return true;
       case '/audit':
-        onopendrawer('audit');
+        ontoggledrawer('audit');
         return true;
       case '/board':
-        onopendrawer('board');
+        ontoggledrawer('board');
         return true;
       case '/details':
+        ontoggledrawer('details');
+        return true;
       case '/memory':
-      case '/mcp':
-        onopendrawer('details');
+        onopenmemory();
+        return true;
+      case '/agents':
+        ontoggleagents();
         return true;
       case '/terminal':
         ontoggleterminal();
@@ -552,12 +607,43 @@
       case '/fork':
         sessionOps.fork(session);
         return true;
+      case '/new':
+        app.openNewSession(session.project_id, session.machine_id);
+        return true;
+      case '/rename':
+        if (arg) void renameFromSlash(arg);
+        else sessionOps.rename(session);
+        return true;
+      case '/export': {
+        const fmt = arg.toLowerCase();
+        if (!fmt || fmt === 'md' || fmt === 'markdown') {
+          sessionOps.exportTranscript(session, 'markdown');
+        } else if (fmt === 'json') {
+          sessionOps.exportTranscript(session, 'json');
+        } else {
+          app.toast('Usage: /export [md|json]');
+        }
+        return true;
+      }
+      case '/cancel':
+        if (stream.isWorking) {
+          stream.cancelTurn();
+          app.toast('Cancelling active turn…', 'info');
+        } else {
+          app.toast('No active turn to cancel.', 'info');
+        }
+        return true;
+      case '/stop':
+        sessionOps.stop(session);
+        return true;
       case '/clear':
         stream.clearLocalView();
+        app.toast('Cleared viewport (history preserved on reload)', 'info');
         return true;
       default: {
         const custom = customCommands.find((c) => {
-          const normalized = (c.name.startsWith('/') ? c.name : `/${c.name}`).toLowerCase();
+          const rawName = c.name.trim();
+          const normalized = (rawName.startsWith('/') ? rawName : `/${rawName}`).toLowerCase();
           return normalized === cmd;
         });
         if (!custom) return false;
@@ -573,6 +659,17 @@
         return false;
       }
     }
+  }
+
+  function executePickedCommand(cmd: SlashCommand): void {
+    if (commandNeedsArg(cmd)) {
+      draft = `${cmd.name} `;
+      caretPos = draft.length;
+    } else {
+      draft = '';
+      runSlashCommand(cmd.name);
+    }
+    textareaEl?.focus();
   }
 
   function submit(steer = false): void {
@@ -644,7 +741,10 @@
       if (e.key === 'Tab') {
         e.preventDefault();
         const picked = matchingCommands[cmdIndex];
-        if (picked) draft = `${picked.name} `;
+        if (picked) {
+          draft = `${picked.name} `;
+          caretPos = draft.length;
+        }
         return;
       }
       if (e.key === 'Escape') {
@@ -655,10 +755,7 @@
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         const picked = matchingCommands[cmdIndex];
-        if (picked) {
-          draft = '';
-          runSlashCommand(picked.name);
-        }
+        if (picked) executePickedCommand(picked);
         return;
       }
     }
@@ -798,6 +895,8 @@
     const action = dropAction(e.dataTransfer);
     if (action.kind !== 'upload') return;
     e.preventDefault();
+    e.stopPropagation();
+    onfiledrop?.();
     void uploadFiles(action.files, action.folders);
   }
 
@@ -843,53 +942,112 @@
       </div>
     {/if}
 
-    {#if !live}
-      <div class="ended-bar">
-        <span class="muted small">Session has ended ({stream.status}).</span>
-        <div class="ended-actions">
-          <button
-            type="button"
-            class="ctrl-pill"
-            title="Toggle subagents (Alt+Left)"
-            onclick={ontoggleagents}
-          >
-            <Bot size={12} aria-hidden="true" />
-            <span>Agents</span>
-            {#if stream.subagents.length > 0}
-              <span class="sub-cnt num">{stream.subagents.length}</span>
-            {/if}
-          </button>
-          {#if ctxLimit > 0 || stream.contextUsed > 0}
-            <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
-              <span class="ctx-track" aria-label="Context usage {ctxPct}%">
-                <span class="ctx-fill" style:width="{ctxPct}%"></span>
-              </span>
-              <span class="ctx-num num">{ctxPct}%</span>
-            </div>
-          {/if}
-          {#if app.control && canResume(session)}
-            <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
-              <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
-            </button>
-          {/if}
-        </div>
-      </div>
-    {:else}
-      <div class="prompt-frame">
-        {#if modelPickerOpen && !disabled}
-          <ModelPicker
-            {overview}
-            providerId={stream.providerId || session.provider_id || ''}
-            modelId={stream.modelId || session.model_id || ''}
-            initialQuery={modelPickerQuery}
+    <div class="popup-anchor">
+      {#if activePopup}
+        {#if activePopup.kind === 'mcp'}
+          <McpPopup
+            {session}
             {compact}
-            onselect={(pid, mid) => stream.switchModel(pid, mid)}
-            onclose={() => {
-              modelPickerQuery = '';
-              onmodelpickertoggle(false);
+            readonly={stream.readonly}
+            onclose={() => onpopupchange(null)}
+            {onrefreshoverview}
+          />
+        {:else if activePopup.kind === 'status'}
+          <StatusPopup
+            {session}
+            {stream}
+            {overview}
+            initialTab={activePopup.tab}
+            {compact}
+            onclose={() => onpopupchange(null)}
+            onopenmodel={!disabled ? () => onpopupchange({ kind: 'model' }) : undefined}
+            onopenmcp={() => onpopupchange({ kind: 'mcp' })}
+            oncompact={!disabled
+              ? () => {
+                  onpopupchange(null);
+                  stream.compact(null);
+                  app.toast('Compacting conversation context…', 'info');
+                }
+              : undefined}
+          />
+        {:else if activePopup.kind === 'help'}
+          <HelpPopup
+            commands={allCommands}
+            {compact}
+            onclose={() => onpopupchange(null)}
+            onrun={(cmd) => {
+              onpopupchange(null);
+              executePickedCommand(cmd);
             }}
           />
+        {:else if !disabled}
+          {#if activePopup.kind === 'model'}
+            <ModelPicker
+              {overview}
+              providerId={stream.providerId || session.provider_id || ''}
+              modelId={stream.modelId || session.model_id || ''}
+              initialQuery={activePopup.query ?? ''}
+              {compact}
+              onselect={(pid, mid) => stream.switchModel(pid, mid)}
+              onclose={() => onpopupchange(null)}
+            />
+          {:else if activePopup.kind === 'rewind'}
+            <RewindPopup
+              {session}
+              {stream}
+              {compact}
+              onclose={() => onpopupchange(null)}
+              {onreverted}
+            />
+          {:else if activePopup.kind === 'commands'}
+            <CommandsPopup
+              {session}
+              {customCommands}
+              {compact}
+              onclose={() => onpopupchange(null)}
+              onrun={(cmd) => {
+                onpopupchange(null);
+                executePickedCommand(cmd);
+              }}
+              onrefresh={refreshCommands}
+            />
+          {/if}
         {/if}
+      {/if}
+
+      {#if !live}
+        <div class="ended-bar">
+          <span class="muted small">Session has ended ({stream.status}).</span>
+          <div class="ended-actions">
+            <button
+              type="button"
+              class="ctrl-pill"
+              title="Toggle subagents (Alt+Left)"
+              onclick={ontoggleagents}
+            >
+              <Bot size={12} aria-hidden="true" />
+              <span>Agents</span>
+              {#if stream.subagents.length > 0}
+                <span class="sub-cnt num">{stream.subagents.length}</span>
+              {/if}
+            </button>
+            {#if ctxLimit > 0 || stream.contextUsed > 0}
+              <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
+                <span class="ctx-track" aria-label="Context usage {ctxPct}%">
+                  <span class="ctx-fill" style:width="{ctxPct}%"></span>
+                </span>
+                <span class="ctx-num num">{ctxPct}%</span>
+              </div>
+            {/if}
+            {#if app.control && canResume(session)}
+              <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
+                <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
+              </button>
+            {/if}
+          </div>
+        </div>
+      {:else}
+        <div class="prompt-frame">
         {#if matchingCommands.length > 0}
           <div class="slash-popup card" role="listbox" aria-label="Slash commands">
             {#each matchingCommands as cmd, idx (cmd.name)}
@@ -900,16 +1058,7 @@
                 role="option"
                 aria-selected={idx === cmdIndex}
                 onmouseenter={() => (cmdIndex = idx)}
-                onclick={() => {
-                  if (cmd.prompt && cmd.prompt.includes('$ARGUMENTS')) {
-                    draft = `${cmd.name} `;
-                    caretPos = draft.length;
-                  } else {
-                    draft = '';
-                    runSlashCommand(cmd.name);
-                  }
-                  textareaEl?.focus();
-                }}
+                onclick={() => executePickedCommand(cmd)}
               >
                 <span class="slash-left">
                   <span class="mono slash-name">{cmd.usage}</span>
@@ -1037,9 +1186,9 @@
               type="button"
               class="ctrl-pill model-pill"
               {disabled}
-              aria-expanded={modelPickerOpen}
+              aria-expanded={activePopup?.kind === 'model'}
               title="Switch model or provider (Ctrl+M / /model)"
-              onclick={() => onmodelpickertoggle(!modelPickerOpen)}
+              onclick={() => onpopupchange(activePopup?.kind === 'model' ? null : { kind: 'model' })}
             >
               <Sparkles size={12} aria-hidden="true" />
               <span class="ellipsis">{modelDisplayName}</span>
@@ -1066,7 +1215,7 @@
               onclick={cyclePermission}
             >
               <Shield size={12} aria-hidden="true" />
-              <span>{permissionLabel(stream.permissionMode)}</span>
+              <span class="ellipsis">{permissionLabel(stream.permissionMode)}</span>
             </button>
 
             <button
@@ -1167,11 +1316,15 @@
           </div>
         </div>
       </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 </div>
 
 <style>
+  .popup-anchor {
+    position: relative;
+  }
   .composer-shell {
     flex: none;
     background: var(--bg);
@@ -1459,6 +1612,7 @@
     font-weight: 500;
     cursor: pointer;
     max-width: 220px;
+    overflow: hidden;
     white-space: nowrap;
     transition:
       background-color 0.12s ease,
@@ -1605,6 +1759,10 @@
     padding: 0 7px;
     font-size: 11px;
     max-width: 150px;
+    overflow: hidden;
+  }
+  .composer-shell.compact .slash-popup {
+    max-height: min(200px, 44vh);
   }
   .composer-shell.compact .ctx-pill {
     height: 22px;

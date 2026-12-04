@@ -6,24 +6,38 @@
   import { api, errorMessage } from '../api/client';
   import type { ProvidersOverview, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
+  import { sessionOps } from '../manage';
+  import { href } from '../router';
+  import { navigate } from '../router.svelte';
   import { isLive } from '../status';
   import { dropAction, pasteAction } from '../terminal/paste';
   import Terminal from '../terminal/Terminal.svelte';
+  import type { ComposerPopup } from './commands';
   import HarnessComposer from './HarnessComposer.svelte';
   import HarnessDrawer from './HarnessDrawer.svelte';
   import HarnessHeader, { type DrawerTab } from './HarnessHeader.svelte';
   import HarnessStream from './HarnessStream.svelte';
   import MediaLightbox, { type LightboxItem } from './MediaLightbox.svelte';
-  import { HarnessStreamStore, nextPermissionMode } from './stream.svelte';
+  import { HarnessStreamStore, nextPermissionMode, type StreamItem } from './stream.svelte';
+  import SubagentInspector from './SubagentInspector.svelte';
 
   interface Props {
     session: Session;
     autofocus?: boolean;
     compact?: boolean;
+    focused?: boolean;
+    inSplit?: boolean;
     sharedOverview?: ProvidersOverview | null;
   }
 
-  let { session, autofocus = false, compact = false, sharedOverview }: Props = $props();
+  let {
+    session,
+    autofocus = false,
+    compact = false,
+    focused = true,
+    inSplit = false,
+    sharedOverview,
+  }: Props = $props();
 
   const stream = untrack(() => new HarnessStreamStore(session));
 
@@ -40,6 +54,14 @@
 
   let overview: ProvidersOverview | null = $state.raw(null);
   const resolvedOverview = $derived(sharedOverview !== undefined ? sharedOverview : overview);
+  async function refreshOverview(): Promise<void> {
+    if (sharedOverview !== undefined) return;
+    try {
+      overview = await api.providers.list();
+    } catch (e: unknown) {
+      console.warn('blirp: providers overview unavailable', e);
+    }
+  }
   $effect(() => {
     if (sharedOverview !== undefined) return;
     let cancelled = false;
@@ -58,8 +80,10 @@
 
   let verbose = $state(true);
   let activeDrawer: DrawerTab | null = $state(null);
-  let modelPickerOpen = $state(false);
-  let showAgentsBar = $state(false);
+  let activePopup: ComposerPopup | null = $state(null);
+  let showAgentsBar = $state(untrack(() => Boolean(session.parent_session_id)));
+  let focusMemoryTick = $state(0);
+  let inspectedSubagentId: string | null = $state(null);
   let lastAutoOpenedSubCount = 0;
 
   $effect(() => {
@@ -80,19 +104,40 @@
   let composerRef:
     | { attachFiles: (files: File[], folders?: number) => Promise<void>; fillPrompt: (text: string) => void }
     | undefined = $state();
-  let streamRef: { scrollToBottom: () => void } | undefined = $state();
+  let streamRef:
+    | { scrollToBottom: () => void; focusToolCall: (callId: string) => Promise<void> }
+    | undefined = $state();
 
   const canSwitchModel = $derived(isLive(stream.status) && !stream.readonly && app.control);
   $effect(() => {
-    if (!canSwitchModel && modelPickerOpen) modelPickerOpen = false;
+    if (!canSwitchModel && activePopup?.kind === 'model') activePopup = null;
   });
+
+  const inspectedSubagent = $derived(
+    inspectedSubagentId
+      ? stream.subagents.find((s) => s.id === inspectedSubagentId) ?? null
+      : null,
+  );
+  const inspectedToolItem = $derived.by((): Extract<StreamItem, { kind: 'tool' }> | null => {
+    const callId = inspectedSubagent?.toolCallId;
+    if (!callId) return null;
+    for (const it of stream.items) {
+      if (it.kind === 'tool' && it.callId === callId) return it;
+    }
+    return null;
+  });
+  const inspectedChildSession = $derived(
+    inspectedSubagent && inspectedSubagent.kind === 'session'
+      ? app.sessionById.get(inspectedSubagent.id) ?? null
+      : null,
+  );
 
   // Inline auxiliary shell drawer (`/terminal`).
   let showAuxShell = $state(false);
   let auxShellId: string | null = $state(null);
   let launchingShell = $state(false);
   let auxShellError: string | null = $state(null);
-  let auxHeight = $state(240);
+  let auxHeight = $state(untrack(() => (compact ? 170 : 240)));
 
   async function toggleAuxTerminal(): Promise<void> {
     if (showAuxShell) {
@@ -132,9 +177,11 @@
     e.preventDefault();
     const startY = e.clientY;
     const startH = auxHeight;
+    const minH = compact ? 110 : 140;
+    const maxH = compact ? 260 : 520;
     const onMove = (ev: PointerEvent): void => {
       const delta = startY - ev.clientY;
-      auxHeight = Math.max(140, Math.min(520, startH + delta));
+      auxHeight = Math.max(minH, Math.min(maxH, startH + delta));
     };
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove);
@@ -158,7 +205,7 @@
     if ((e.key === 'm' || e.key === 'M') && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       if (!isLive(stream.status) || stream.readonly || !app.control) return;
       e.preventDefault();
-      modelPickerOpen = !modelPickerOpen;
+      activePopup = activePopup?.kind === 'model' ? null : { kind: 'model' };
       return;
     }
     if (e.key === 'ArrowLeft' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
@@ -214,6 +261,7 @@
   ondragover={onPaneDragOver}
   ondragleave={onPaneDragLeave}
   ondrop={onPaneDrop}
+  ondragend={() => (paneDragDepth = 0)}
 >
   {#if paneDragDepth > 0 && isLive(stream.status) && app.control && !stream.readonly}
     <div class="drop-overlay" aria-hidden="true">
@@ -222,6 +270,18 @@
         <strong>Drop images, videos, or files to attach</strong>
         <span class="small faint">Up to 25 MB per file · Images are sent directly to vision models</span>
       </div>
+    </div>
+  {/if}
+
+  {#if compact && (stream.conn === 'reconnecting' || stream.conn === 'connecting' || stream.readonly)}
+    <div class="compact-conn-bar" role="status">
+      {#if stream.conn === 'reconnecting'}
+        <span class="conn-pill warn">Reconnecting…</span>
+      {:else if stream.conn === 'connecting'}
+        <span class="conn-pill">Connecting…</span>
+      {:else if stream.readonly}
+        <span class="conn-pill">Read-only</span>
+      {/if}
     </div>
   {/if}
 
@@ -235,7 +295,13 @@
       ontoggleverbose={() => (verbose = !verbose)}
       ontoggledrawer={toggleDrawer}
       onopenmodelpicker={() => {
-        if (canSwitchModel) modelPickerOpen = !modelPickerOpen;
+        if (canSwitchModel) {
+          activePopup = activePopup?.kind === 'model' ? null : { kind: 'model' };
+        }
+      }}
+      onopenstatus={(tab) => {
+        activePopup =
+          activePopup?.kind === 'status' && activePopup.tab === tab ? null : { kind: 'status', tab };
       }}
       oncollapse={() => {
         if (activeDrawer) activeDrawer = null;
@@ -252,8 +318,10 @@
         {stream}
         {verbose}
         {compact}
+        {focused}
         {showAgentsBar}
         oncloseagentsbar={() => (showAgentsBar = false)}
+        oninspectsubagent={(id) => (inspectedSubagentId = id)}
         onopenmedia={(it) => (lightboxItem = it)}
         onquickprompt={(text) => composerRef?.fillPrompt(text)}
         onreverted={() => {
@@ -262,7 +330,7 @@
       />
 
       {#if showAuxShell}
-        <section class="aux-shell" style:height="{auxHeight}px" aria-label="Auxiliary shell">
+        <section class="aux-shell" class:compact style:height="{auxHeight}px" aria-label="Auxiliary shell">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="resize-handle" title="Drag to resize terminal" onpointerdown={startResize}></div>
           <header class="aux-head">
@@ -279,7 +347,7 @@
             {:else if auxShellError}
               <p class="err small pad-msg" role="alert">{auxShellError}</p>
             {:else if auxShellId}
-              <Terminal sessionId={auxShellId} label="Auxiliary shell" compact />
+              <Terminal sessionId={auxShellId} label="Auxiliary shell" compact webgl={!compact} />
             {/if}
           </div>
         </section>
@@ -292,13 +360,26 @@
         overview={resolvedOverview}
         {autofocus}
         {compact}
-        {modelPickerOpen}
-        onmodelpickertoggle={(open) => (modelPickerOpen = open)}
-        onopendrawer={(tab) => (activeDrawer = tab)}
+        {activePopup}
+        onpopupchange={(p) => (activePopup = p)}
+        ontoggledrawer={toggleDrawer}
+        onopenmemory={() => {
+          activeDrawer = 'details';
+          focusMemoryTick++;
+        }}
+        ontoggleverbose={() => {
+          verbose = !verbose;
+          app.toast(verbose ? 'Stream: Verbose' : 'Stream: Compact', 'info');
+        }}
         ontoggleterminal={() => void toggleAuxTerminal()}
         ontoggleagents={() => (showAgentsBar = !showAgentsBar)}
         onopenmedia={(it) => (lightboxItem = it)}
+        onreverted={() => {
+          diffTick++;
+        }}
+        onrefreshoverview={() => void refreshOverview()}
         onsent={() => streamRef?.scrollToBottom()}
+        onfiledrop={() => (paneDragDepth = 0)}
       />
     </div>
 
@@ -310,13 +391,37 @@
         tab={activeDrawer}
         {diffTick}
         {compact}
+        {inSplit}
+        {focusMemoryTick}
         onselecttab={(t) => (activeDrawer = t)}
         onclose={() => (activeDrawer = null)}
+        onopenmcp={() => (activePopup = { kind: 'mcp' })}
+        oninspectsubagent={(id) => (inspectedSubagentId = id)}
       />
     {/if}
   </div>
 
   <MediaLightbox item={lightboxItem} onclose={() => (lightboxItem = null)} />
+  <SubagentInspector
+    subagent={inspectedSubagent}
+    toolItem={inspectedToolItem}
+    childSession={inspectedChildSession}
+    onclose={() => (inspectedSubagentId = null)}
+    onjump={(callId) => {
+      inspectedSubagentId = null;
+      void streamRef?.focusToolCall(callId);
+    }}
+    onopen={(sid) => {
+      inspectedSubagentId = null;
+      navigate(href.sessions(sid));
+    }}
+    onsplit={(sid) => {
+      inspectedSubagentId = null;
+      const target = app.sessionById.get(sid);
+      if (target) sessionOps.split(target);
+      else navigate(href.sessions(sid));
+    }}
+  />
 </div>
 
 <style>
@@ -327,6 +432,25 @@
     flex-direction: column;
     background: var(--bg);
     position: relative;
+  }
+  .compact-conn-bar {
+    display: flex;
+    align-items: center;
+    padding: 3px 8px;
+    border-bottom: 1px solid var(--hairline-soft);
+    background: var(--bg);
+    flex: none;
+  }
+  .conn-pill {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--idle-bg);
+    color: var(--text-2);
+  }
+  .conn-pill.warn {
+    background: var(--waiting-bg);
+    color: var(--waiting);
   }
   .harness-main {
     flex: 1;
@@ -349,6 +473,9 @@
     border-top: 1px solid var(--border-strong);
     background: var(--panel);
     min-height: 140px;
+  }
+  .aux-shell.compact {
+    min-height: 110px;
   }
   .resize-handle {
     height: 5px;

@@ -18,7 +18,7 @@ import { hasTerminal, isHarnessSession, isLive, isSubagent, sessionOrder, sessio
 
 const isLiveOwned = (s: Session): boolean => hasTerminal(s) || (isHarnessSession(s) && isLive(s.status));
 import { readPref, writePref } from './prefs';
-import { readPanes, writePanes } from './panes';
+import { closePane, readPanes, writePanes } from './panes';
 import {
   EVENT_TEXT,
   backend,
@@ -425,7 +425,16 @@ class AppState {
     if (this.pinned.has(key)) this.setMark('pinned', key, false);
     if (this.archived.has(key)) this.setMark('archived', key, false);
     this.sessions = this.sessions.filter((s) => s.id !== id && !(isSubagent(s) && s.parent_session_id === id));
-    if (nav.route.name === 'sessions' && nav.route.sessionId === id) navigate(href.sessions(), { replace: true });
+    const beforePanes = this.panes;
+    let fallbackPane: string | null = null;
+    if (beforePanes.includes(id)) {
+      const nextPanes = closePane(beforePanes, id);
+      this.setPanes(nextPanes);
+      fallbackPane = nextPanes[0] ?? beforePanes.find((x) => x !== id) ?? null;
+    }
+    if (nav.route.name === 'sessions' && nav.route.sessionId === id) {
+      navigate(href.sessions(fallbackPane), { replace: true });
+    }
     // Session counts are part of the project summary; the daemon only reports the delete.
     if (gone) void this.refreshProject(gone.project_id);
   }
@@ -486,8 +495,15 @@ class AppState {
     this.projects = this.projects.filter((p) => p.id !== id);
     const kept = this.sessions.filter((s) => s.project_id !== id);
     if (kept.length === this.sessions.length) return;
+    const removedIds = new Set(this.sessions.filter((s) => s.project_id === id).map((s) => s.id));
+    const beforePanes = this.panes;
+    const nextPanes = [...removedIds].reduce(closePane, beforePanes);
+    if (nextPanes.length !== beforePanes.length) this.setPanes(nextPanes);
     const open = nav.route.name === 'sessions' ? nav.route.sessionId : null;
-    if (open !== null && this.sessionById.get(open)?.project_id === id) navigate(href.sessions(), { replace: true });
+    if (open !== null && removedIds.has(open)) {
+      const fallback = nextPanes[0] ?? beforePanes.find((x) => !removedIds.has(x)) ?? null;
+      navigate(href.sessions(fallback), { replace: true });
+    }
     this.sessions = kept;
     void this.refreshSessions();
   }
@@ -679,10 +695,16 @@ class AppState {
     return document.visibilityState === 'visible' && document.hasFocus();
   }
 
-  /** The session is on screen: its own pane, or its tile in the grid. */
+  /** The session is on screen: its own pane, another open split pane, or its tile in the grid. */
   #viewing(s: Session): boolean {
     const r = nav.route;
-    return (r.name === 'sessions' && r.sessionId === s.id) || (r.name === 'grid' && isLiveOwned(s));
+    return (
+      (r.name === 'sessions' &&
+        r.sessionId !== null &&
+        (r.sessionId === s.id ||
+          (this.panes.length >= 2 && this.panes.includes(r.sessionId) && this.panes.includes(s.id)))) ||
+      (r.name === 'grid' && isLiveOwned(s))
+    );
   }
 
   #maybeNotify(prev: Session, next: Session): void {

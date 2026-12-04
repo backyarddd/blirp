@@ -21,6 +21,7 @@
     McpTransport,
     PermissionMode,
     ProviderInfo,
+    ProviderQuota,
     ProvidersOverview,
     SettingsView,
     UsageSummary,
@@ -42,6 +43,7 @@
 
   let overview = $state.raw<ProvidersOverview | null>(null);
   let usage = $state.raw<UsageSummary | null>(null);
+  let refreshingUsage = $state(false);
   let loading = $state(true);
   let loadError: string | null = $state(null);
 
@@ -377,6 +379,62 @@
       app.toast('Copy failed');
     }
   }
+
+  function formatReset(resetsAt: number | null): string {
+    if (resetsAt === null || !Number.isFinite(resetsAt)) return '';
+    const diffMs = resetsAt - Date.now();
+    if (diffMs <= 0) return 'resetting';
+    const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
+    const days = Math.floor(totalMins / 1440);
+    const hours = Math.floor((totalMins % 1440) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) return `in ${days}d ${hours}h`;
+    if (hours > 0) return `in ${hours}h ${mins}m`;
+    return `in ${mins}m`;
+  }
+
+  function clampPercent(pct: number): number {
+    if (!Number.isFinite(pct)) return 0;
+    return Math.min(100, Math.max(0, pct));
+  }
+
+  function quotaTone(status: string, maxPct: number): 'ok' | 'warn' | 'crit' {
+    const s = status.toLowerCase();
+    if (s === 'rejected' || s === 'limited' || maxPct >= 95) return 'crit';
+    if (s.includes('warn') || maxPct >= 80) return 'warn';
+    return 'ok';
+  }
+
+  function quotaMaxPercent(q: ProviderQuota): number {
+    let max = 0;
+    for (const w of q.windows ?? []) {
+      const pct = clampPercent(w.used_percent);
+      if (pct > max) max = pct;
+    }
+    return max;
+  }
+
+  function quotaStatusLabel(status: string): string {
+    const s = status.toLowerCase();
+    if (s === 'allowed_warning') return 'warning';
+    return status.replace(/_/g, ' ');
+  }
+
+  function providerDisplayName(id: string): string {
+    return overview?.providers.find((p) => p.id === id)?.display_name ?? id;
+  }
+
+  async function refreshUsage(): Promise<void> {
+    if (refreshingUsage) return;
+    refreshingUsage = true;
+    try {
+      usage = await api.usage();
+    } catch (e) {
+      app.toast(`Could not refresh usage: ${errorMessage(e)}`);
+    } finally {
+      refreshingUsage = false;
+    }
+  }
 </script>
 
 <div class="stack">
@@ -400,26 +458,206 @@
 
   {#if usage}
     <section class="card spend-strip" aria-label="Spend and credit summary">
-      <div class="spend-cell">
-        <span class="faint small">Today</span>
-        <strong class="mono num">{formatCost(usage.today_usd)}</strong>
-        <span class="faint small mono num">{usage.sessions_today} {usage.sessions_today === 1 ? 'session' : 'sessions'}</span>
-      </div>
-      <div class="spend-cell">
-        <span class="faint small">7-Day</span>
-        <strong class="mono num">{formatCost(usage.week_usd)}</strong>
-      </div>
-      <div class="spend-cell">
-        <span class="faint small">All-time</span>
-        <strong class="mono num">{formatCost(usage.total_usd)}</strong>
-      </div>
-      {#if usage.openrouter_remaining_usd !== null}
+      <div class="spend-cells">
         <div class="spend-cell">
-          <span class="faint small">OpenRouter credit</span>
-          <strong class="mono num or-val">{formatCost(usage.openrouter_remaining_usd)}</strong>
+          <span class="faint small">Today</span>
+          <strong class="mono num">{formatCost(usage.today_usd)}</strong>
+          <span class="faint small mono num">{usage.sessions_today} {usage.sessions_today === 1 ? 'session' : 'sessions'}</span>
         </div>
-      {/if}
+        <div class="spend-cell">
+          <span class="faint small">7-Day</span>
+          <strong class="mono num">{formatCost(usage.week_usd)}</strong>
+        </div>
+        <div class="spend-cell">
+          <span class="faint small">All-time</span>
+          <strong class="mono num">{formatCost(usage.total_usd)}</strong>
+        </div>
+        {#if usage.openrouter_remaining_usd !== null}
+          <div class="spend-cell">
+            <span class="faint small">OpenRouter credit</span>
+            <strong class="mono num or-val">{formatCost(usage.openrouter_remaining_usd)}</strong>
+          </div>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="icon-btn sm spend-refresh"
+        title="Refresh usage & quotas"
+        aria-label="Refresh usage and quotas"
+        disabled={refreshingUsage}
+        onclick={() => void refreshUsage()}
+      >
+        <RefreshCw size={13} class={refreshingUsage ? 'spin' : ''} aria-hidden="true" />
+      </button>
     </section>
+
+    {#if (usage.quotas ?? []).length > 0 || (usage.providers ?? []).length > 0}
+      <section class="card panel-pad usage-details" aria-label="CLI quotas and per-provider usage">
+        {#if (usage.quotas ?? []).length > 0}
+          <div class="usage-subsec">
+            <div class="usage-subhead">
+              <h3 class="usage-heading m0">Connected CLI &amp; API Quotas</h3>
+              <span class="faint small">Rate limits &amp; credit</span>
+            </div>
+            <div class="quota-grid">
+              {#each usage.quotas ?? [] as q (q.provider_id)}
+                {@const tone = quotaTone(q.status, quotaMaxPercent(q))}
+                <div class="quota-card" data-tone={tone}>
+                  <div class="quota-head">
+                    <div class="row wrap quota-title-row">
+                      <strong class="quota-name ellipsis">{q.display_name || providerDisplayName(q.provider_id)}</strong>
+                      {#if q.plan_type}
+                        <span class="badge quota-plan">{q.plan_type}</span>
+                      {/if}
+                    </div>
+                    <span
+                      class="badge quota-status"
+                      class:ok={tone === 'ok'}
+                      class:warn-badge={tone === 'warn'}
+                      class:crit-badge={tone === 'crit'}
+                    >
+                      {quotaStatusLabel(q.status)}
+                    </span>
+                  </div>
+
+                  {#if (q.windows ?? []).length > 0}
+                    <div class="quota-windows">
+                      {#each q.windows ?? [] as w, i (`${w.label}:${i}`)}
+                        {@const pct = clampPercent(w.used_percent)}
+                        {@const wTone = quotaTone(
+                          q.status.toLowerCase() === 'rejected' || q.status.toLowerCase() === 'limited'
+                            ? q.status
+                            : '',
+                          pct,
+                        )}
+                        {@const resetLabel = formatReset(w.resets_at)}
+                        <div class="quota-window">
+                          <div class="quota-window-meta">
+                            <span class="quota-window-label">{w.label}</span>
+                            <span class="quota-window-right mono num">
+                              <span class="quota-pct" data-tone={wTone}>{Math.round(pct)}%</span>
+                              {#if resetLabel}
+                                <span class="faint">· {resetLabel}</span>
+                              {/if}
+                            </span>
+                          </div>
+                          <div
+                            class="quota-track"
+                            role="progressbar"
+                            aria-label={`${q.display_name || q.provider_id} ${w.label}`}
+                            aria-valuenow={Math.round(pct)}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                          >
+                            <div
+                              class="quota-fill"
+                              data-tone={wTone}
+                              style={`width: ${pct.toFixed(1)}%`}
+                            ></div>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if q.balance_usd !== null || q.limit_usd !== null || q.usage_daily_usd !== null || q.usage_weekly_usd !== null}
+                    <div class="quota-metrics mono num">
+                      {#if q.balance_usd !== null}
+                        <span class="quota-metric">
+                          <span class="faint">Balance</span>
+                          <span class="or-val">{formatCost(q.balance_usd)}</span>
+                          {#if q.limit_usd !== null}
+                            <span class="faint">/ {formatCost(q.limit_usd)}</span>
+                          {/if}
+                        </span>
+                      {:else if q.limit_usd !== null}
+                        <span class="quota-metric">
+                          <span class="faint">Limit</span>
+                          <span>{formatCost(q.limit_usd)}</span>
+                        </span>
+                      {/if}
+                      {#if q.usage_daily_usd !== null}
+                        <span class="quota-metric">
+                          <span class="faint">Today</span>
+                          <span>{formatCost(q.usage_daily_usd)}</span>
+                        </span>
+                      {/if}
+                      {#if q.usage_weekly_usd !== null}
+                        <span class="quota-metric">
+                          <span class="faint">7-Day</span>
+                          <span>{formatCost(q.usage_weekly_usd)}</span>
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if q.detail}
+                    <p class="quota-detail small muted m0">{q.detail}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if (usage.providers ?? []).length > 0}
+          <div class="usage-subsec" class:usage-subsec-sep={(usage.quotas ?? []).length > 0}>
+            <div class="usage-subhead">
+              <h3 class="usage-heading m0">Usage by CLI &amp; Provider</h3>
+              <span class="faint small">{(usage.providers ?? []).length} {(usage.providers ?? []).length === 1 ? 'source' : 'sources'}</span>
+            </div>
+            <div class="usage-table-wrap">
+              <table class="usage-table">
+                <thead>
+                  <tr>
+                    <th>Provider</th>
+                    <th class="num-col">Today</th>
+                    <th class="num-col">7-Day</th>
+                    <th class="num-col">All-time</th>
+                    <th class="num-col">Tokens</th>
+                    <th class="num-col">Sessions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each usage.providers ?? [] as p (`${p.provider_id}:${p.engine_kind}`)}
+                    {@const cachedTokens = p.cache_read_tokens + p.cache_write_tokens}
+                    <tr>
+                      <td class="prov-col">
+                        <div class="prov-col-inner">
+                          <strong class="ellipsis">{providerDisplayName(p.provider_id)}</strong>
+                          <span class="badge engine-badge mono">{p.engine_kind}</span>
+                        </div>
+                      </td>
+                      <td class="num-col mono num">{formatCost(p.today_usd)}</td>
+                      <td class="num-col mono num">{formatCost(p.week_usd)}</td>
+                      <td class="num-col mono num"><strong>{formatCost(p.total_usd)}</strong></td>
+                      <td
+                        class="num-col mono num tokens-col"
+                        title={`Input: ${p.tokens_in.toLocaleString()} · Output: ${p.tokens_out.toLocaleString()} · Cache read: ${p.cache_read_tokens.toLocaleString()} · Cache write: ${p.cache_write_tokens.toLocaleString()}`}
+                      >
+                        <span>{formatTokens(p.tokens_in)} in</span>
+                        <span class="faint">/</span>
+                        <span>{formatTokens(p.tokens_out)} out</span>
+                        {#if cachedTokens > 0}
+                          <span class="faint">· {formatTokens(cachedTokens)} cache</span>
+                        {/if}
+                      </td>
+                      <td
+                        class="num-col mono num"
+                        title={`${p.sessions_today} today, ${p.sessions_total} total`}
+                      >
+                        <span>{p.sessions_today}</span>
+                        <span class="faint">/ {p.sessions_total}</span>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
   {/if}
 
   <div class="tab-bar" role="tablist" aria-label="Provider settings sections">
@@ -1342,6 +1580,10 @@
     background: var(--waiting-bg);
     color: var(--waiting);
   }
+  .badge.crit-badge {
+    background: var(--failed-bg);
+    color: var(--failed);
+  }
   .err {
     color: var(--danger);
   }
@@ -1369,11 +1611,24 @@
     flex: 1 1 200px;
   }
   .spend-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    display: flex;
+    align-items: flex-start;
     gap: 10px;
     padding: 11px 14px;
     background: var(--panel);
+  }
+  .spend-cells {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 10px;
+  }
+  .spend-refresh {
+    margin-top: -1px;
+  }
+  .spend-refresh :global(.spin) {
+    animation: spin 0.8s linear infinite;
   }
   .spend-cell {
     display: grid;
@@ -1390,6 +1645,210 @@
   }
   .or-val {
     color: var(--completed);
+  }
+  .usage-details {
+    display: grid;
+    gap: 14px;
+    padding: 14px 16px;
+  }
+  .usage-subsec {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+  }
+  .usage-subsec-sep {
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .usage-subhead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .usage-heading {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .quota-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 10px;
+  }
+  .quota-card {
+    display: grid;
+    gap: 8px;
+    align-content: start;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    min-width: 0;
+  }
+  .quota-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .quota-title-row {
+    gap: 6px;
+    min-width: 0;
+  }
+  .quota-name {
+    font-size: 13px;
+    color: var(--text);
+  }
+  .quota-plan {
+    font-size: 10.5px;
+    height: 18px;
+    padding: 0 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .quota-status {
+    flex-shrink: 0;
+    font-size: 11px;
+    height: 19px;
+    text-transform: capitalize;
+  }
+  .quota-windows {
+    display: grid;
+    gap: 7px;
+  }
+  .quota-window {
+    display: grid;
+    gap: 4px;
+  }
+  .quota-window-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .quota-window-label {
+    color: var(--text-2);
+    font-weight: 500;
+  }
+  .quota-window-right {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .quota-pct {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .quota-pct[data-tone='ok'] {
+    color: var(--completed);
+  }
+  .quota-pct[data-tone='warn'] {
+    color: var(--waiting);
+  }
+  .quota-pct[data-tone='crit'] {
+    color: var(--failed);
+  }
+  .quota-track {
+    height: 5px;
+    border-radius: 999px;
+    background: var(--panel-3);
+    overflow: hidden;
+  }
+  .quota-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--completed);
+    transition: width 0.2s ease;
+  }
+  .quota-fill[data-tone='warn'] {
+    background: var(--waiting);
+  }
+  .quota-fill[data-tone='crit'] {
+    background: var(--failed);
+  }
+  .quota-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    font-size: 12px;
+    color: var(--text);
+  }
+  .quota-metric {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .quota-detail {
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .usage-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .usage-table th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-3);
+    padding: 0 8px 7px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .usage-table th:first-child,
+  .usage-table td:first-child {
+    padding-left: 0;
+  }
+  .usage-table th:last-child,
+  .usage-table td:last-child {
+    padding-right: 0;
+  }
+  .usage-table td {
+    padding: 8px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+  .usage-table tbody tr:last-child td {
+    border-bottom: 0;
+    padding-bottom: 2px;
+  }
+  .usage-table .num-col {
+    text-align: right;
+  }
+  .prov-col {
+    max-width: 240px;
+  }
+  .prov-col-inner {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .engine-badge {
+    font-size: 10.5px;
+    height: 18px;
+    padding: 0 6px;
+    font-weight: 500;
+  }
+  .tokens-col {
+    font-size: 12px;
   }
   .safety-form {
     display: grid;

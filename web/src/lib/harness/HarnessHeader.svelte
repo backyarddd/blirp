@@ -26,6 +26,7 @@
     ontoggleverbose: () => void;
     ontoggledrawer: (tab: DrawerTab) => void;
     onopenmodelpicker?: () => void;
+    onopenstatus?: (tab: 'overview' | 'cost') => void;
     oncollapse: () => void;
   }
 
@@ -38,6 +39,7 @@
     ontoggleverbose,
     ontoggledrawer,
     onopenmodelpicker,
+    onopenstatus,
     oncollapse,
   }: Props = $props();
 
@@ -105,7 +107,13 @@
       </span>
     {/if}
 
-    <div class="metrics" aria-label="Session telemetry">
+    <button
+      type="button"
+      class="metrics metrics-btn"
+      aria-label="Session telemetry"
+      title="View session cost, context & CLI quotas (/cost)"
+      onclick={() => onopenstatus?.('cost')}
+    >
       <span class="metric num" title="Session API cost">{formatCost(stream.costUsd)}</span>
       <span class="metric-dot" aria-hidden="true">·</span>
       <span
@@ -115,7 +123,7 @@
       >
         {turnElapsed}
       </span>
-    </div>
+    </button>
 
     {#if stream.conn === 'reconnecting'}
       <span class="conn-pill warn">Reconnecting…</span>
@@ -278,6 +286,16 @@
     border-radius: 999px;
     background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
+  }
+  .metrics-btn {
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .metrics-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--panel);
   }
   .metric-dot {
     color: var(--text-3);

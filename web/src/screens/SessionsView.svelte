@@ -3,6 +3,7 @@
   import Menu from '@lucide/svelte/icons/menu';
   import X from '@lucide/svelte/icons/x';
   import { ApiError, api, errorMessage } from '../lib/api/client';
+  import type { ProvidersOverview } from '../lib/api/types.gen';
   import { app } from '../lib/app.svelte';
   import { closePane, followRoute } from '../lib/panes';
   import { navigate } from '../lib/router.svelte';
@@ -29,15 +30,25 @@
   const project = $derived(session ? app.projectById.get(session.project_id) : undefined);
 
   // Two or more sessions tiled side by side; the routed one is the focused pane.
-  const split = $derived(sessionId !== null && app.panes.length >= 2 && app.panes.includes(sessionId));
+  // Compute effectivePanes synchronously so clicking another session in split view
+  // never flashes single view or remounts surviving panes for one render cycle.
+  let lastFocusedPane: string | null = null;
+  const effectivePanes = $derived(
+    sessionId !== null && app.panes.length >= 2
+      ? app.panes.includes(sessionId)
+        ? app.panes
+        : followRoute(app.panes, lastFocusedPane, sessionId)
+      : app.panes,
+  );
+  const split = $derived(sessionId !== null && effectivePanes.length >= 2 && effectivePanes.includes(sessionId));
   const isSingleHarness = $derived(!split && Boolean(session && isHarnessSession(session)));
   // A session opened while split (sidebar click) takes the focused pane's place.
-  let prevRouted: string | null = null;
   $effect(() => {
     const id = sessionId;
+    const next = effectivePanes;
     untrack(() => {
-      if (id && app.panes.length >= 2 && !app.panes.includes(id)) app.setPanes(followRoute(app.panes, prevRouted, id));
-      prevRouted = id;
+      if (id && app.panes.length >= 2 && !app.panes.includes(id)) app.setPanes(next);
+      if (id && next.includes(id)) lastFocusedPane = id;
     });
   });
   $effect(() => {
@@ -45,23 +56,54 @@
     if (gone.length) untrack(() => app.setPanes(gone.reduce(closePane, app.panes)));
   });
 
-  // Restored panes can be older than the loaded list: read each once; one that is gone closes.
-  const asked = new Set<string>();
+  // Share a single providers overview across all open split panes / harness sessions.
+  let overview: ProvidersOverview | null = $state.raw(null);
+  const needOverview = $derived(
+    split ||
+      Boolean(session && isHarnessSession(session)) ||
+      effectivePanes.some((id) => {
+        const ps = app.sessionById.get(id);
+        return Boolean(ps && isHarnessSession(ps));
+      }),
+  );
+  $effect(() => {
+    if (!needOverview || overview !== null) return;
+    let cancelled = false;
+    api.providers
+      .list()
+      .then((o) => {
+        if (!cancelled) overview = o;
+      })
+      .catch((e: unknown) => {
+        console.warn('blirp: providers overview unavailable', e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Restored or evicted panes can be outside the loaded list: read each on demand; 404 closes the pane.
+  const loadingPanes = new Set<string>();
   $effect(() => {
     if (!app.sessionsLoaded) return;
-    for (const id of app.panes) {
-      if (id === sessionId || app.sessionById.has(id) || asked.has(id)) continue;
-      asked.add(id);
-      api.sessions.get(id).then(
-        ({ children_count, ...s }) => {
-          void children_count;
-          app.upsertSession(s);
-        },
-        (e: unknown) => {
-          if (e instanceof ApiError && e.status === 404) app.setPanes(closePane(app.panes, id));
-          else console.warn(`blirp: could not read session ${id}`, e);
-        },
-      );
+    for (const id of effectivePanes) {
+      if (id === sessionId || app.sessionById.has(id) || loadingPanes.has(id)) continue;
+      loadingPanes.add(id);
+      api.sessions
+        .get(id)
+        .then(
+          ({ children_count, ...s }) => {
+            void children_count;
+            app.upsertSession(s);
+          },
+          (e: unknown) => {
+            if (e instanceof ApiError && e.status === 404) app.setPanes(closePane(app.panes, id));
+            else console.warn(`blirp: could not read session ${id}`, e);
+          },
+        )
+        .finally(() => {
+          loadingPanes.delete(id);
+        });
     }
   });
 
@@ -160,9 +202,9 @@
 
     <div class="frame" class:card={!isSingleHarness && !split} class:split class:harness-frame={isSingleHarness}>
       {#if split}
-        <div class="split-strip" role="tablist" aria-label="Split panes ({app.panes.length} open)">
-          <span class="faint small split-label">{app.panes.length} panes:</span>
-          {#each app.panes as id (id)}
+        <div class="split-strip" role="tablist" aria-label="Split panes ({effectivePanes.length} open)">
+          <span class="faint small split-label">{effectivePanes.length} panes:</span>
+          {#each effectivePanes as id (id)}
             {@const ps = app.sessionById.get(id)}
             <button
               type="button"
@@ -176,8 +218,8 @@
             </button>
           {/each}
         </div>
-        <div class="panes" style:--cols={app.panes.length === 4 ? 2 : app.panes.length}>
-          {#each app.panes as id (id)}
+        <div class="panes" style:--cols={effectivePanes.length === 4 ? 2 : effectivePanes.length}>
+          {#each effectivePanes as id (id)}
             {@const ps = app.sessionById.get(id)}
             <section
               class="pane"
@@ -208,7 +250,13 @@
                 >
               </header>
               {#if ps}
-                <SessionPane session={ps} autofocus={id === sessionId} />
+                <SessionPane
+                  session={ps}
+                  autofocus={id === sessionId}
+                  focused={id === sessionId}
+                  inSplit={true}
+                  sharedOverview={overview}
+                />
               {:else}
                 <div class="empty" role="status"><p class="muted">{id === sessionId && missing ? missing : 'Loading session…'}</p></div>
               {/if}
@@ -216,7 +264,7 @@
           {/each}
         </div>
       {:else if session}
-        <SessionPane {session} autofocus />
+        <SessionPane {session} autofocus sharedOverview={overview} />
       {:else if sessionId && missing}
         <div class="empty">
           <h2>Session unavailable</h2>
@@ -317,6 +365,8 @@
     box-shadow: none;
   }
   .frame.split {
+    display: flex;
+    flex-direction: column;
     background: none;
     border: 0;
     box-shadow: none;
@@ -327,7 +377,8 @@
     grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
     grid-auto-rows: minmax(0, 1fr);
     gap: 10px;
-    height: 100%;
+    flex: 1;
+    min-height: 0;
   }
   .pane {
     display: flex;
@@ -463,7 +514,6 @@
     }
     .panes {
       grid-template-columns: minmax(0, 1fr);
-      height: calc(100% - 36px);
     }
     .pane:not(.focused) {
       display: none;
