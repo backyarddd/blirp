@@ -10,6 +10,21 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-04
+
+### Added
+
+- **Dedicated `/mcp` popup & session MCP APIs**: added `GET /api/sessions/{id}/mcp` and `POST /api/sessions/{id}/mcp/reconnect` (with remote forwarding, scoped reconnect that preserves other projects' live servers, and zero env-secret exposure) and an anchored `/mcp` popup to search servers and tools, expand tool descriptions, reconnect, toggle project `.blirp/mcp.json`/`.mcp.json` trust, and add/toggle/remove global MCP servers without falling back to Details.
+- **Complete essential slash commands & anchored popups**: extracted a tested slash-command registry (`commands.ts`) with exact-match ranking and added dedicated popups for `/status`, `/cost` (`/usage`, `/context`), `/rewind` (per-turn Code+Chat / Code / Chat / Fork picker), `/skills` (`/commands`), and `/help`, alongside `/effort`, `/mode` (`/permissions`), `/plan`, `/compact`, `/verbose`, `/review` (`/diff`), `/audit`, `/board`, `/details`, `/memory`, `/agents`, `/terminal`, `/fork`, `/new`, `/rename`, `/export`, `/cancel`, `/stop`, and `/clear`.
+- **Connected CLI usage & rate-limit tracking**: added `QuotaTracker`, SQLite usage persistence for runtime sessions (Claude Code, Codex, and ACP runtimes including `agy`, OpenCode, Copilot, and Gemini CLI), Claude `rate_limit_event` stdout parsing, serialized cached Codex `account/rateLimits/read` + `account/rateLimits/updated` tracking, full OpenRouter `/auth/key` details, per-provider breakdown (`providers`) and rate-limit windows (`quotas`) on `GET /api/usage`, and usage/quota dashboards in Settings -> Providers and the `/cost` popup (also clickable from the header cost pill).
+- **Syntax highlighting**: added `highlight.js/lib/core` (~27 languages with size caps, safe HTML escaping, and light/dark CSS tokens) across Markdown fenced code blocks (with language header and XSS-safe Copy button), tool inputs/outputs, inline & Review drawer diffs (unified and split), the project Files viewer, and Git diffs.
+- **Subagent Inspector & lifecycle upgrades**: added a dedicated `SubagentInspector` modal accessible from the Agents bar, inline subagent cards, and Board drawer showing prompt, model, status, duration, output, and Jump/Open/Split actions; fixed Claude live `Agent`/`Task` input enrichment, Codex `collabAgentToolCall` tracking, native `spawn_subagent` output streaming, accurate `Failed`/`Detached` status propagation, duplicate subagent cards, stuck-working subagents on turn finish/exit, rewind pruning, and `background_tasks` terminal status names.
+
+### Fixed
+
+- **Split View & Grid View stability**: ended PTY sessions in Split View now keep their exit banner across pane switches and entering/leaving split mode; opening a non-pane session while split no longer flashes single view or remounts surviving panes; Grid View harness tiles now stay bounded and scroll internally instead of inflating rows, exclude subagent/archived sessions, and clear drag-over highlights cleanly.
+- **Compact & Split Harness UX**: fixed compact permission-pill text overflow, compact textarea auto-grow bounds, duplicate file uploads and stuck drop overlays when dropping files on the composer, split-pane `y`/`a`/`n` approval shortcut collisions, autofocus stealing on clicks, split drawer width overlays, and split-pane deletion/notification handling.
+
 ## [0.5.3] - 2026-12-03
 
 ### Added
@@ -588,7 +603,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/backyarddd/blirp/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/backyarddd/blirp/compare/v0.5.0...v0.5.1
