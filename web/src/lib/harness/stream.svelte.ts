@@ -15,6 +15,7 @@ import type {
   SequencedHarnessEvent,
   Session,
   SessionDiffFile,
+  SessionLoop,
   SessionStatus,
   SwitchMode,
   ToolCategory,
@@ -356,6 +357,7 @@ export class HarnessStreamStore {
   board: BoardItem[] = $state.raw([]);
   pendingApprovals: PendingApproval[] = $state.raw([]);
   queuedPrompts: string[] = $state.raw([]);
+  loops: SessionLoop[] = $state.raw([]);
   subagentIds: string[] = $state.raw([]);
   subagents: SubagentEntry[] = $state.raw([]);
   auditLog: AuditEntry[] = $state.raw([]);
@@ -729,6 +731,7 @@ export class HarnessStreamStore {
           }
         }
         this.subagents = [...this.#subagentById.values()];
+        this.loops = parsed.loops ?? [];
         break;
       }
       case 'replay': {
@@ -1376,6 +1379,22 @@ export class HarnessStreamStore {
         usageStore.recordQuota(ev.quota);
         break;
       }
+      case 'loops_updated': {
+        this.loops = ev.loops;
+        break;
+      }
+      case 'hook_executed': {
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'approval',
+          title: `Hook ${ev.event}${ev.tool ? ` (${ev.tool})` : ''}`,
+          detail: ev.output ? `${ev.command} -> ${ev.output}` : ev.command,
+          ok: !ev.blocked,
+          durationMs: ev.duration_ms,
+        });
+        break;
+      }
       case 'model_switched': {
         this.providerId = ev.to_provider;
         this.modelId = ev.to_model;
@@ -1611,6 +1630,14 @@ export class HarnessStreamStore {
 
   cancelSubagent(subagentId: string): boolean {
     return this.#send({ type: 'cancel_subagent', subagent_id: subagentId });
+  }
+
+  createLoop(intervalSecs: number | null, prompt: string): boolean {
+    return this.#send({ type: 'create_loop', interval_secs: intervalSecs, prompt });
+  }
+
+  cancelLoop(loopId: string | null = null): boolean {
+    return this.#send({ type: 'cancel_loop', loop_id: loopId });
   }
 
   approve(requestId: string, decision: ApprovalDecision, message: string | null = null): boolean {

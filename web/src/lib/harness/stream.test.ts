@@ -279,6 +279,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items.map((it) => (it.kind === 'user' ? it.text : ''))).toEqual([
       'Earlier prompt',
@@ -311,6 +312,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 2,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[1]).toMatchObject({ kind: 'user', id: 'u-2', turnSeq: 1 });
@@ -592,6 +594,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
 
     // User sends another "continue" prompt after seq 1.
@@ -622,6 +625,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', text: 'continue' });
@@ -657,6 +661,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 2,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', turnSeq: 1, text: 'continue' });
@@ -719,6 +724,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({
@@ -757,6 +763,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 2,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[1]).toMatchObject({
@@ -793,6 +800,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: [],
+      loops: [],
     });
 
     expect(store.items).toHaveLength(1);
@@ -938,6 +946,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 0,
       queued_prompts: ['fix bug'],
       subagent_ids: [],
+      loops: [],
     });
     expect(store.queuedPrompts).toEqual(['fix bug']);
 
@@ -1232,6 +1241,7 @@ describe('HarnessStreamStore', () => {
       last_seq: 1,
       queued_prompts: [],
       subagent_ids: ['unknown-child-sess'],
+      loops: [],
     });
 
     expect(snapStore.subagents.find((s) => s.id === 'tool:c-snap-open')?.status).toBe('completed');

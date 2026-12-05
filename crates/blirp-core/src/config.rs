@@ -261,14 +261,25 @@ impl Default for FilesConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEvent {
+    SessionStart,
+    UserPromptSubmit,
     PreToolUse,
     PostEdit,
     PostToolUse,
+    PostToolUseFailure,
+    Notification,
+    SubagentStart,
+    SubagentStop,
     PreCompact,
     Stop,
+    SessionEnd,
+}
+
+fn default_hook_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -280,6 +291,8 @@ pub struct HarnessHookConfig {
     pub matcher: Option<String>,
     pub command: String,
     pub timeout_secs: u64,
+    #[serde(default = "default_hook_enabled")]
+    pub enabled: bool,
 }
 
 impl Default for HarnessHookConfig {
@@ -289,6 +302,7 @@ impl Default for HarnessHookConfig {
             matcher: None,
             command: String::new(),
             timeout_secs: 30,
+            enabled: true,
         }
     }
 }

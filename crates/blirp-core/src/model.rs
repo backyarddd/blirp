@@ -2197,6 +2197,19 @@ pub enum HarnessEvent {
     QueueUpdated {
         queued_prompts: Vec<String>,
     },
+    LoopsUpdated {
+        loops: Vec<SessionLoop>,
+    },
+    HookExecuted {
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        command: String,
+        blocked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        duration_ms: i64,
+    },
     SubagentSpawned {
         child_session_id: String,
         role: String,
@@ -2274,6 +2287,8 @@ pub enum HarnessServerMessage {
         last_seq: i64,
         queued_prompts: Vec<String>,
         subagent_ids: Vec<String>,
+        #[serde(default)]
+        loops: Vec<SessionLoop>,
     },
     Replay {
         events: Vec<SequencedHarnessEvent>,
@@ -2329,6 +2344,15 @@ pub enum HarnessClientMessage {
     },
     CancelSubagent {
         subagent_id: String,
+    },
+    CreateLoop {
+        #[serde(default)]
+        interval_secs: Option<u64>,
+        prompt: String,
+    },
+    CancelLoop {
+        #[serde(default)]
+        loop_id: Option<String>,
     },
 }
 
@@ -2455,6 +2479,42 @@ pub struct SessionMcpServer {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionLoop {
+    pub id: String,
+    pub interval_secs: u64,
+    pub prompt: String,
+    pub created_at: i64,
+    pub next_run_at: i64,
+    pub expires_at: i64,
+    pub run_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HookOverviewItem {
+    pub source: String,
+    pub event: crate::config::HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matcher: Option<String>,
+    pub command: String,
+    pub timeout_secs: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionHooksOverview {
+    pub project_config_path: String,
+    pub global_config_path: String,
+    pub hooks: Vec<HookOverviewItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SaveHooksRequest {
+    pub scope: String,
+    pub hooks: Vec<crate::config::HarnessHookConfig>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SessionMcpOverview {
     pub project_trusted: bool,
@@ -2569,6 +2629,7 @@ mod tests {
             DiffLine, DiffHunk, BoardItem, PendingApproval, HarnessCheckpoint,
             SessionDiffFile, SessionDiff, RevertCheckpointRequest, RevertCheckpointResponse,
             HarnessEvent, SequencedHarnessEvent, HarnessServerMessage, HarnessClientMessage,
+            SessionLoop, HookOverviewItem, SessionHooksOverview, SaveHooksRequest,
             HookEvent, HarnessHookConfig, SessionPreset, RewindRequest, RewindResponse,
             GitStageRequest, GitCommitRequest, GitCommitResponse, GitPrStatus, GitCreatePrRequest,
             CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,

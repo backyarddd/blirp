@@ -107,6 +107,11 @@ fn queued_prompt_labels(queued: &VecDeque<QueuedPrompt>) -> Vec<String> {
         .collect()
 }
 
+struct ActiveSessionLoop {
+    info: blirp_core::model::SessionLoop,
+    cancel: CancellationToken,
+}
+
 struct SessionRuntimeState {
     engine_kind: EngineKind,
     provider_id: String,
@@ -119,6 +124,7 @@ struct SessionRuntimeState {
     running_turn: bool,
     active_turn_cancel: Option<CancellationToken>,
     queued: VecDeque<QueuedPrompt>,
+    loops: Vec<ActiveSessionLoop>,
     subagent_ids: Vec<String>,
     active_subagents: usize,
     next_seq: i64,
@@ -434,6 +440,7 @@ impl LiveHarnessSession {
                 running_turn: false,
                 active_turn_cancel: None,
                 queued: VecDeque::new(),
+                loops: Vec::new(),
                 subagent_ids: store
                     .list_child_session_ids(&session.id)
                     .unwrap_or_default(),
@@ -494,6 +501,7 @@ impl LiveHarnessSession {
                 running_turn: true,
                 active_turn_cancel: Some(cancel.clone()),
                 queued: VecDeque::new(),
+                loops: Vec::new(),
                 subagent_ids: store
                     .list_child_session_ids(&session.id)
                     .unwrap_or_default(),
@@ -627,13 +635,15 @@ impl LiveHarnessSession {
             .get_harness_board(&self.session_id)
             .unwrap_or_default();
         let pending_approvals = self.gate.pending_approvals();
-        let (events, last_seq, queued_prompts, subagent_ids) = {
+        let (events, last_seq, queued_prompts, subagent_ids, loops) = {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let events: Vec<SequencedHarnessEvent> = st.snapshot_events.iter().cloned().collect();
             let last_seq = st.next_seq.saturating_sub(1);
             let queued_prompts = queued_prompt_labels(&st.queued);
             let subagent_ids = st.subagent_ids.clone();
-            (events, last_seq, queued_prompts, subagent_ids)
+            let loops: Vec<blirp_core::model::SessionLoop> =
+                st.loops.iter().map(|l| l.info.clone()).collect();
+            (events, last_seq, queued_prompts, subagent_ids, loops)
         };
 
         Ok(HarnessServerMessage::Snapshot {
@@ -644,6 +654,7 @@ impl LiveHarnessSession {
             last_seq,
             queued_prompts,
             subagent_ids,
+            loops,
         })
     }
 
@@ -1166,6 +1177,7 @@ impl HarnessManager {
                     .store
                     .list_child_session_ids(session_id)
                     .unwrap_or_default(),
+                loops: Vec::new(),
             },
             status,
         ))
@@ -1267,7 +1279,138 @@ impl HarnessManager {
                 }
                 Ok(())
             }
+            HarnessClientMessage::CreateLoop {
+                interval_secs,
+                prompt,
+            } => self.create_loop(session_id, interval_secs, prompt),
+            HarnessClientMessage::CancelLoop { loop_id } => {
+                self.cancel_loop(session_id, loop_id.as_deref())
+            }
         }
+    }
+
+    /// Create and start a recurring `/loop` schedule scoped to `session_id`.
+    /// Immediately queues the first run and schedules subsequent ticks until
+    /// cancelled, session stopped, or 3-day auto-expiry.
+    pub fn create_loop(
+        &self,
+        session_id: &str,
+        interval_secs: Option<u64>,
+        prompt: String,
+    ) -> Result<(), AgentError> {
+        let trimmed = prompt.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AgentError::Invalid("loop prompt cannot be empty".into()));
+        }
+        let live = self.ensure_live_session(session_id)?;
+        let interval = crate::loops::normalize_interval_secs(interval_secs);
+        let now = blirp_core::now_ms();
+        let loop_id = blirp_core::new_id();
+        let loop_cancel = live.session_cancel.child_token();
+        let jitter_ms = crate::loops::compute_jitter_ms(&loop_id, interval, 1);
+        let next_run_at =
+            now.saturating_add(i64::try_from(interval * 1000 + jitter_ms).unwrap_or(600_000));
+        let expires_at = now.saturating_add(crate::loops::DEFAULT_LOOP_EXPIRY_MS);
+
+        let info = blirp_core::model::SessionLoop {
+            id: loop_id.clone(),
+            interval_secs: interval,
+            prompt: trimmed.clone(),
+            created_at: now,
+            next_run_at,
+            expires_at,
+            run_count: 1,
+        };
+
+        {
+            let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.loops.len() >= crate::loops::MAX_LOOPS_PER_SESSION {
+                return Err(AgentError::Invalid(format!(
+                    "at most {} active loops per session",
+                    crate::loops::MAX_LOOPS_PER_SESSION
+                )));
+            }
+            st.loops.push(ActiveSessionLoop {
+                info: info.clone(),
+                cancel: loop_cancel.clone(),
+            });
+            let snapshot: Vec<blirp_core::model::SessionLoop> =
+                st.loops.iter().map(|l| l.info.clone()).collect();
+            live.emit_locked(&mut st, HarnessEvent::LoopsUpdated { loops: snapshot });
+        }
+
+        // Fire the first run immediately (matches Claude Code /loop semantics).
+        live.enqueue_prompt(trimmed.clone(), Vec::new(), PromptQueueMode::Queue);
+
+        // Spawn background ticker tied to loop_cancel (child of session_cancel).
+        let live_bg = live.clone();
+        let id_bg = loop_id;
+        let prompt_bg = trimmed;
+        tokio::spawn(async move {
+            let mut run_count: u32 = 1;
+            let mut next_ts = next_run_at;
+            loop {
+                let wait_ms = (next_ts - blirp_core::now_ms()).max(1_000) as u64;
+                tokio::select! {
+                    biased;
+                    () = loop_cancel.cancelled() => break,
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                }
+                let tick_now = blirp_core::now_ms();
+                if tick_now >= expires_at {
+                    let mut st = live_bg.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.loops.retain(|l| l.info.id != id_bg);
+                    let snapshot = st.loops.iter().map(|l| l.info.clone()).collect();
+                    live_bg.emit_locked(&mut st, HarnessEvent::LoopsUpdated { loops: snapshot });
+                    break;
+                }
+                run_count = run_count.saturating_add(1);
+                let next_jitter = crate::loops::compute_jitter_ms(&id_bg, interval, run_count);
+                next_ts = tick_now.saturating_add(
+                    i64::try_from(interval * 1000 + next_jitter).unwrap_or(600_000),
+                );
+                {
+                    let mut st = live_bg.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(slot) = st.loops.iter_mut().find(|l| l.info.id == id_bg) {
+                        slot.info.run_count = run_count;
+                        slot.info.next_run_at = next_ts;
+                    } else {
+                        break;
+                    }
+                    let snapshot = st.loops.iter().map(|l| l.info.clone()).collect();
+                    live_bg.emit_locked(&mut st, HarnessEvent::LoopsUpdated { loops: snapshot });
+                }
+                live_bg.enqueue_prompt(prompt_bg.clone(), Vec::new(), PromptQueueMode::Queue);
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Cancel one loop (by id) or all loops (`loop_id == None`) on `session_id`.
+    pub fn cancel_loop(&self, session_id: &str, loop_id: Option<&str>) -> Result<(), AgentError> {
+        let live = self.ensure_live_session(session_id)?;
+        let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match loop_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => {
+                for l in &st.loops {
+                    if l.info.id == target || l.info.id.starts_with(target) {
+                        l.cancel.cancel();
+                    }
+                }
+                st.loops
+                    .retain(|l| l.info.id != target && !l.info.id.starts_with(target));
+            }
+            None => {
+                for l in &st.loops {
+                    l.cancel.cancel();
+                }
+                st.loops.clear();
+            }
+        }
+        let snapshot = st.loops.iter().map(|l| l.info.clone()).collect();
+        live.emit_locked(&mut st, HarnessEvent::LoopsUpdated { loops: snapshot });
+        Ok(())
     }
 
     fn persist_runtime_steer(

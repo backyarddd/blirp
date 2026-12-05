@@ -4,7 +4,7 @@
 
 use crate::catalog::{estimate_cost, is_native_provider, lookup_model};
 use crate::compact::{self, estimate_messages_tokens};
-use crate::hooks::{HookOutcome, run_hooks};
+use crate::hooks::{HookOutcome, collect_effective_hooks, run_hooks_detailed};
 use crate::ir::{
     CanonicalMessage, CanonicalRole, CompletionRequest, ContentPart, ProviderDelta, UsageReport,
 };
@@ -542,8 +542,9 @@ impl NativeEngine {
                 config.harness.auto_compact_threshold,
             )
         {
-            let hook_res = run_hooks(
-                &config.harness.hooks,
+            let eff_hooks = collect_effective_hooks(&params.cwd, self.paths.home(), config);
+            let hook_report = run_hooks_detailed(
+                &eff_hooks,
                 HookEvent::PreCompact,
                 None,
                 &params.cwd,
@@ -555,7 +556,10 @@ impl NativeEngine {
                 }),
             )
             .await;
-            if hook_res == HookOutcome::Allow {
+            for rec in hook_report.records {
+                let _ = tx.send(rec.into_harness_event());
+            }
+            if hook_report.outcome == HookOutcome::Allow {
                 let _ = compact::compact_session(
                     &self.http,
                     &self.store,
@@ -572,8 +576,9 @@ impl NativeEngine {
             }
         }
 
-        let _ = run_hooks(
-            &config.harness.hooks,
+        let stop_hooks = collect_effective_hooks(&params.cwd, self.paths.home(), config);
+        let stop_report = run_hooks_detailed(
+            &stop_hooks,
             HookEvent::Stop,
             None,
             &params.cwd,
@@ -584,6 +589,9 @@ impl NativeEngine {
             }),
         )
         .await;
+        for rec in stop_report.records {
+            let _ = tx.send(rec.into_harness_event());
+        }
 
         let duration_ms = i64::try_from(turn_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let _ = tx.send(HarnessEvent::TurnFinished {
@@ -923,13 +931,14 @@ impl NativeEngine {
                     let ctx = self.make_tool_context(params, &call.id, turn_seq, gate, tx, &cancel);
                     let registry = self.tools.clone();
                     let call_cloned = call.clone();
-                    let hooks_cfg = config.harness.hooks.clone();
+                    let hooks_cfg = collect_effective_hooks(&params.cwd, self.paths.home(), config);
                     let cwd = params.cwd.clone();
                     let session_id = params.session_id.clone();
                     let turn_id = params.turn_id.clone();
+                    let tx_hook = tx.clone();
                     set.spawn(async move {
                         let start = Instant::now();
-                        let pre = run_hooks(
+                        let pre = run_hooks_detailed(
                             &hooks_cfg,
                             HookEvent::PreToolUse,
                             Some(&call_cloned.name),
@@ -943,13 +952,15 @@ impl NativeEngine {
                             }),
                         )
                         .await;
-                        if let HookOutcome::Block(reason) = pre {
+                        for rec in pre.records {
+                            let _ = tx_hook.send(rec.into_harness_event());
+                        }
+                        if let HookOutcome::Block(reason) = pre.outcome {
                             let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                             return (pos, call_cloned, ToolOutput::err(reason), ms, false);
                         }
-                        let out = registry
-                            .execute(&ctx, &call_cloned.name, &call_cloned.arguments)
-                            .await;
+                        let args = pre.updated_input.as_ref().unwrap_or(&call_cloned.arguments);
+                        let out = registry.execute(&ctx, &call_cloned.name, args).await;
                         let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                         (pos, call_cloned, out, ms, true)
                     });
@@ -969,7 +980,7 @@ impl NativeEngine {
                     };
                     if let Ok((pos, call, mut out, ms, executed)) = joined {
                         if executed {
-                            self.run_post_tool_hooks(config, params, &call, &mut out)
+                            self.run_post_tool_hooks(config, params, &call, &mut out, tx)
                                 .await;
                         }
                         self.finish_tool_call(params, &call, &out, ms, tx);
@@ -1028,13 +1039,14 @@ impl NativeEngine {
                     let ctx = self.make_tool_context(params, &call.id, turn_seq, gate, tx, &cancel);
                     let registry = self.tools.clone();
                     let call_cloned = call.clone();
-                    let hooks_cfg = config.harness.hooks.clone();
+                    let hooks_cfg = collect_effective_hooks(&params.cwd, self.paths.home(), config);
                     let cwd = params.cwd.clone();
                     let session_id = params.session_id.clone();
                     let turn_id = params.turn_id.clone();
+                    let tx_hook = tx.clone();
                     set.spawn(async move {
                         let start = Instant::now();
-                        let pre = run_hooks(
+                        let pre = run_hooks_detailed(
                             &hooks_cfg,
                             HookEvent::PreToolUse,
                             Some(&call_cloned.name),
@@ -1048,13 +1060,15 @@ impl NativeEngine {
                             }),
                         )
                         .await;
-                        if let HookOutcome::Block(reason) = pre {
+                        for rec in pre.records {
+                            let _ = tx_hook.send(rec.into_harness_event());
+                        }
+                        if let HookOutcome::Block(reason) = pre.outcome {
                             let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                             return (pos, call_cloned, ToolOutput::err(reason), ms, false);
                         }
-                        let out = registry
-                            .execute(&ctx, &call_cloned.name, &call_cloned.arguments)
-                            .await;
+                        let args = pre.updated_input.as_ref().unwrap_or(&call_cloned.arguments);
+                        let out = registry.execute(&ctx, &call_cloned.name, args).await;
                         let ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                         (pos, call_cloned, out, ms, true)
                     });
@@ -1076,7 +1090,7 @@ impl NativeEngine {
                     };
                     if let Ok((pos, call, mut out, ms, executed)) = joined {
                         if executed {
-                            self.run_post_tool_hooks(config, params, &call, &mut out)
+                            self.run_post_tool_hooks(config, params, &call, &mut out, tx)
                                 .await;
                         }
                         self.finish_tool_call(params, &call, &out, ms, tx);
@@ -1108,8 +1122,10 @@ impl NativeEngine {
                     .await
                 {
                     Ok(()) => {
-                        let pre = run_hooks(
-                            &config.harness.hooks,
+                        let eff_hooks =
+                            collect_effective_hooks(&params.cwd, self.paths.home(), config);
+                        let pre = run_hooks_detailed(
+                            &eff_hooks,
                             HookEvent::PreToolUse,
                             Some(&call.name),
                             &params.cwd,
@@ -1122,14 +1138,18 @@ impl NativeEngine {
                             }),
                         )
                         .await;
-                        match pre {
+                        for rec in pre.records {
+                            let _ = tx.send(rec.into_harness_event());
+                        }
+                        match pre.outcome {
                             HookOutcome::Block(reason) => ToolOutput::err(reason),
                             HookOutcome::Allow => {
                                 executed = true;
                                 let ctx = self.make_tool_context(
                                     params, &call.id, turn_seq, gate, tx, &cancel,
                                 );
-                                self.tools.execute(&ctx, &call.name, &call.arguments).await
+                                let args = pre.updated_input.as_ref().unwrap_or(&call.arguments);
+                                self.tools.execute(&ctx, &call.name, args).await
                             }
                         }
                     }
@@ -1137,7 +1157,7 @@ impl NativeEngine {
                 };
 
                 if executed {
-                    self.run_post_tool_hooks(config, params, call, &mut out)
+                    self.run_post_tool_hooks(config, params, call, &mut out, tx)
                         .await;
                 }
 
@@ -1279,8 +1299,10 @@ impl NativeEngine {
         params: &NativeTurnParams,
         call: &PendingCall,
         out: &mut ToolOutput,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
     ) {
-        if config.harness.hooks.is_empty() {
+        let eff_hooks = collect_effective_hooks(&params.cwd, self.paths.home(), config);
+        if eff_hooks.is_empty() {
             return;
         }
         let payload = json!({
@@ -1293,32 +1315,39 @@ impl NativeEngine {
             "summary": out.summary,
         });
 
-        if matches!(call.name.as_str(), "edit_file" | "write_file")
-            && !out.is_error
-            && let HookOutcome::Block(feedback) = run_hooks(
-                &config.harness.hooks,
+        if matches!(call.name.as_str(), "edit_file" | "write_file") && !out.is_error {
+            let rep = run_hooks_detailed(
+                &eff_hooks,
                 HookEvent::PostEdit,
                 Some(&call.name),
                 &params.cwd,
                 payload.clone(),
             )
-            .await
-        {
-            out.content
-                .push_str(&format!("\n\n[PostEdit hook feedback]:\n{feedback}"));
+            .await;
+            for rec in rep.records {
+                let _ = tx.send(rec.into_harness_event());
+            }
+            if let HookOutcome::Block(feedback) = rep.outcome {
+                out.content
+                    .push_str(&format!("\n\n[PostEdit hook feedback]:\n{feedback}"));
+            }
         }
 
-        if let HookOutcome::Block(feedback) = run_hooks(
-            &config.harness.hooks,
-            HookEvent::PostToolUse,
-            Some(&call.name),
-            &params.cwd,
-            payload,
-        )
-        .await
-        {
+        let post_ev = if out.is_error {
+            HookEvent::PostToolUseFailure
+        } else {
+            HookEvent::PostToolUse
+        };
+        let rep =
+            run_hooks_detailed(&eff_hooks, post_ev, Some(&call.name), &params.cwd, payload).await;
+        for rec in rep.records {
+            let _ = tx.send(rec.into_harness_event());
+        }
+        if let HookOutcome::Block(feedback) = rep.outcome {
             out.content
                 .push_str(&format!("\n\n[PostToolUse hook feedback]:\n{feedback}"));
+        } else if let Some(ctx) = rep.additional_context {
+            out.content.push_str(&format!("\n\n[Hook context]:\n{ctx}"));
         }
     }
 

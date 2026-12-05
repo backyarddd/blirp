@@ -11,6 +11,7 @@
   import Paperclip from '@lucide/svelte/icons/paperclip';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Play from '@lucide/svelte/icons/play';
+  import Repeat from '@lucide/svelte/icons/repeat';
   import Shield from '@lucide/svelte/icons/shield';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Square from '@lucide/svelte/icons/square';
@@ -34,8 +35,10 @@
   import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
   import {
     commandNeedsArg,
+    formatLoopInterval,
     matchCommands,
     mergeCommands,
+    parseLoopCommandArg,
     parseSlashInput,
     type ComposerPopup,
     type SlashCommand,
@@ -43,6 +46,7 @@
   import CommandsPopup from './CommandsPopup.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
   import HelpPopup from './HelpPopup.svelte';
+  import HooksPopup from './HooksPopup.svelte';
   import McpPopup from './McpPopup.svelte';
   import {
     formatFileSize,
@@ -529,6 +533,42 @@
       case '/mcp':
         onpopupchange({ kind: 'mcp' });
         return true;
+      case '/hooks':
+        onpopupchange({ kind: 'hooks' });
+        return true;
+      case '/loop':
+      case '/loops': {
+        const parsed = parseLoopCommandArg(arg);
+        if (!parsed) {
+          app.toast('Usage: /loop [interval] <prompt> · /loop list · /loop stop [id|all]');
+          return true;
+        }
+        if (parsed.action === 'list') {
+          if (stream.loops.length === 0) {
+            app.toast('No active loops. Start one with /loop 5m <prompt>', 'info');
+          } else {
+            const summary = stream.loops
+              .map((l) => `${formatLoopInterval(l.interval_secs)}: ${l.prompt.slice(0, 40)}`)
+              .join(' | ');
+            app.toast(`${stream.loops.length} active loop(s): ${summary}`, 'info');
+          }
+          return true;
+        }
+        if (parsed.action === 'stop') {
+          stream.cancelLoop(parsed.loopId ?? null);
+          app.toast(parsed.loopId ? 'Stopped loop' : 'Stopped all loops', 'info');
+          return true;
+        }
+        if (parsed.prompt) {
+          stream.createLoop(parsed.intervalSecs ?? 600, parsed.prompt);
+          app.toast(
+            `Loop started (every ${formatLoopInterval(parsed.intervalSecs ?? 600)}): ${parsed.prompt.slice(0, 60)}`,
+            'info',
+          );
+          onsent?.();
+        }
+        return true;
+      }
       case '/model': {
         if (arg && overview) {
           const q = arg.toLowerCase();
@@ -1021,6 +1061,29 @@
       </div>
     {/if}
 
+    {#if stream.loops.length > 0 && live}
+      <div class="loop-list" role="status" aria-label="Active loops">
+        {#each stream.loops as lp (lp.id)}
+          <div class="loop-row">
+            <Repeat size={12} class="loop-icon" aria-hidden="true" />
+            <span class="mono small loop-cadence">every {formatLoopInterval(lp.interval_secs)}</span>
+            <span class="small ellipsis loop-prompt" title={lp.prompt}>{lp.prompt}</span>
+            <span class="faint mono tiny num">#{lp.run_count}</span>
+            <button
+              type="button"
+              class="btn sm ghost loop-stop"
+              title="Stop this loop"
+              {disabled}
+              onclick={() => stream.cancelLoop(lp.id)}
+            >
+              <X size={11} aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     {#if stream.queuedPrompts.length > 0 && live}
       <div class="queue-list" role="status">
         <div class="queue-header">
@@ -1076,6 +1139,13 @@
             readonly={stream.readonly}
             onclose={() => onpopupchange(null)}
             {onrefreshoverview}
+          />
+        {:else if activePopup.kind === 'hooks'}
+          <HooksPopup
+            {session}
+            {compact}
+            readonly={stream.readonly}
+            onclose={() => onpopupchange(null)}
           />
         {:else if activePopup.kind === 'status'}
           <StatusPopup
@@ -1543,6 +1613,43 @@
     border-color: color-mix(in srgb, currentColor 50%, transparent);
   }
 
+  .loop-list {
+    display: grid;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 1px solid color-mix(in srgb, var(--working) 30%, var(--border));
+    border-radius: var(--radius-sm);
+    background: var(--working-bg);
+  }
+  .loop-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .loop-row :global(.loop-icon) {
+    color: var(--working);
+    flex: none;
+  }
+  .loop-cadence {
+    color: var(--working);
+    font-weight: 600;
+    flex: none;
+  }
+  .loop-prompt {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+  }
+  .loop-stop {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+    flex: none;
+  }
+  .tiny {
+    font-size: 11px;
+  }
   .queue-list {
     display: flex;
     flex-direction: column;

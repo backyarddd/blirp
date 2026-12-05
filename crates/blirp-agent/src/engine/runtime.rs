@@ -3,11 +3,12 @@
 //! interactive approvals through [`ApprovalGate`], and persists redacted
 //! `Event` rows + `external_session_id`.
 
+use crate::hooks::{HookOutcome, collect_effective_hooks, run_hooks_detailed};
 use crate::ir::CanonicalMessage;
 use crate::policy::ApprovalGate;
 use crate::quota::QuotaTracker;
 use crate::runtimes::{ApprovalResponder, RuntimeError, RuntimeTurnRequest, run_runtime_turn};
-use blirp_core::config::Config;
+use blirp_core::config::{Config, HookEvent};
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, PendingApproval, PermissionMode,
     SessionStatus, StopReason,
@@ -92,11 +93,62 @@ impl RuntimeEngine {
             })),
         );
 
+        let effective_hooks = Arc::new(collect_effective_hooks(
+            &params.cwd,
+            &params.blirp_home,
+            config,
+        ));
+
+        // Run UserPromptSubmit hooks before dispatching to the runtime.
+        let mut effective_prompt = params.prompt.clone();
+        if !effective_hooks.is_empty() {
+            let report = run_hooks_detailed(
+                &effective_hooks,
+                HookEvent::UserPromptSubmit,
+                None,
+                &params.cwd,
+                json!({
+                    "session_id": params.session_id,
+                    "turn_id": params.turn_id,
+                    "provider_id": params.provider_id,
+                    "prompt": params.prompt,
+                }),
+            )
+            .await;
+            for rec in report.records {
+                let _ = tx.send(rec.into_harness_event());
+            }
+            if let HookOutcome::Block(reason) = report.outcome {
+                let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+                let _ = tx.send(HarnessEvent::Error {
+                    code: "hook_blocked".into(),
+                    message: reason,
+                    retryable: false,
+                });
+                let _ = tx.send(HarnessEvent::TurnFinished {
+                    turn_id: params.turn_id,
+                    stop_reason: StopReason::Cancelled,
+                    duration_ms,
+                });
+                return RuntimeEngineResult {
+                    external_session_id: params.external_session_id,
+                    final_text: String::new(),
+                    stop_reason: StopReason::Cancelled,
+                };
+            }
+            if let Some(extra_ctx) = report.additional_context {
+                effective_prompt = format!("{effective_prompt}\n\n[Hook context]\n{extra_ctx}");
+            }
+        }
+
         let approve_store = self.store.clone();
         let approve_sid = params.session_id.clone();
         let approve_tx = tx.clone();
         let approve_gate = gate.clone();
         let approve_cancel = cancel.clone();
+        let approve_hooks = effective_hooks.clone();
+        let approve_cwd = params.cwd.clone();
+        let approve_turn_id = params.turn_id.clone();
 
         let responder: Arc<ApprovalResponder> = Arc::new(Box::new(
             move |approval: PendingApproval| {
@@ -105,7 +157,37 @@ impl RuntimeEngine {
                 let tx = approve_tx.clone();
                 let gate = approve_gate.clone();
                 let cancel = approve_cancel.clone();
+                let hooks = approve_hooks.clone();
+                let cwd = approve_cwd.clone();
+                let turn_id = approve_turn_id.clone();
                 Box::pin(async move {
+                    if !hooks.is_empty() {
+                        let report = run_hooks_detailed(
+                            &hooks,
+                            HookEvent::PreToolUse,
+                            Some(&approval.tool),
+                            &cwd,
+                            json!({
+                                "session_id": sid,
+                                "turn_id": turn_id,
+                                "call_id": approval.call_id,
+                                "tool": approval.tool,
+                                "command_or_path": approval.command_or_path,
+                                "summary": approval.summary,
+                            }),
+                        )
+                        .await;
+                        for rec in report.records {
+                            let _ = tx.send(rec.into_harness_event());
+                        }
+                        if let HookOutcome::Block(reason) = report.outcome {
+                            return (ApprovalDecision::Deny, Some(reason));
+                        }
+                        if report.explicit_allow {
+                            return (ApprovalDecision::AllowOnce, None);
+                        }
+                    }
+
                     let req_id = approval.request_id.clone();
                     let rx = gate.register(approval.clone());
                     let _ = store.modify_session(&sid, |s| {
@@ -135,11 +217,13 @@ impl RuntimeEngine {
             },
         ));
 
+        let req_cwd_for_hooks = params.cwd.clone();
+        let req_provider_for_hooks = params.provider_id.clone();
         let req = RuntimeTurnRequest {
             session_id: params.session_id.clone(),
             turn_id: params.turn_id.clone(),
             cwd: params.cwd,
-            prompt: params.prompt,
+            prompt: effective_prompt,
             system_prompt: params.system_prompt,
             model_id: (!params.model_id.is_empty()).then_some(params.model_id.clone()),
             effort: params.effort,
@@ -188,6 +272,9 @@ impl RuntimeEngine {
             params.external_session_id.as_deref(),
             prior_provider_id.as_deref(),
         );
+        let fwd_hooks = effective_hooks.clone();
+        let fwd_cwd = req_cwd_for_hooks.clone();
+        let fwd_provider = req_provider_for_hooks.clone();
         let fwd_task = tokio::spawn(async move {
             let mut turn_in: i64 = 0;
             let mut turn_out: i64 = 0;
@@ -327,7 +414,67 @@ impl RuntimeEngine {
                                 })),
                             });
                         }
-                        let _ = fwd_tx.send(ev);
+                        let _ = fwd_tx.send(ev.clone());
+                        // For non-Claude runtimes (Claude receives projected hooks via --settings),
+                        // run PostToolUse / PostToolUseFailure hooks here.
+                        if fwd_provider != "claude_code" && !fwd_hooks.is_empty() {
+                            let hook_ev = if ok {
+                                HookEvent::PostToolUse
+                            } else {
+                                HookEvent::PostToolUseFailure
+                            };
+                            let report = run_hooks_detailed(
+                                &fwd_hooks,
+                                hook_ev,
+                                (!tool_name.is_empty()).then_some(tool_name.as_str()),
+                                &fwd_cwd,
+                                json!({
+                                    "session_id": fwd_sid,
+                                    "turn_id": turn_id,
+                                    "call_id": call_id,
+                                    "tool": tool_name,
+                                    "ok": ok,
+                                    "duration_ms": duration_ms,
+                                    "summary": summary,
+                                }),
+                            )
+                            .await;
+                            for rec in report.records {
+                                let _ = fwd_tx.send(rec.into_harness_event());
+                            }
+                        }
+                    }
+                    HarnessEvent::FileDiff {
+                        ref turn_id,
+                        ref call_id,
+                        ref path,
+                        lines_added,
+                        lines_removed,
+                        ..
+                    } => {
+                        let tool_name = tool_names.get(call_id).cloned().unwrap_or_default();
+                        let _ = fwd_tx.send(ev.clone());
+                        if !fwd_hooks.is_empty() {
+                            let report = run_hooks_detailed(
+                                &fwd_hooks,
+                                HookEvent::PostEdit,
+                                (!tool_name.is_empty()).then_some(tool_name.as_str()),
+                                &fwd_cwd,
+                                json!({
+                                    "session_id": fwd_sid,
+                                    "turn_id": turn_id,
+                                    "call_id": call_id,
+                                    "tool": tool_name,
+                                    "path": path,
+                                    "lines_added": lines_added,
+                                    "lines_removed": lines_removed,
+                                }),
+                            )
+                            .await;
+                            for rec in report.records {
+                                let _ = fwd_tx.send(rec.into_harness_event());
+                            }
+                        }
                     }
                     other => {
                         let _ = fwd_tx.send(other);
@@ -371,15 +518,34 @@ impl RuntimeEngine {
                         Some(json!({ "turn_id": params.turn_id })),
                     );
                 }
+                let stop_reason = rt.stop_reason;
+                if !effective_hooks.is_empty() {
+                    let report = run_hooks_detailed(
+                        &effective_hooks,
+                        HookEvent::Stop,
+                        None,
+                        &req_cwd_for_hooks,
+                        json!({
+                            "session_id": params.session_id,
+                            "turn_id": params.turn_id,
+                            "provider_id": params.provider_id,
+                            "stop_reason": stop_reason.as_str(),
+                        }),
+                    )
+                    .await;
+                    for rec in report.records {
+                        let _ = tx.send(rec.into_harness_event());
+                    }
+                }
                 let _ = tx.send(HarnessEvent::TurnFinished {
                     turn_id: params.turn_id,
-                    stop_reason: rt.stop_reason,
+                    stop_reason,
                     duration_ms,
                 });
                 RuntimeEngineResult {
                     external_session_id: rt.external_session_id,
                     final_text: rt.final_text,
-                    stop_reason: rt.stop_reason,
+                    stop_reason,
                 }
             }
             Err(RuntimeError::Cancelled) => {

@@ -62,10 +62,12 @@ import type {
   RewindRequest,
   RewindResponse,
   SearchHitKind,
+  SaveHooksRequest,
   SearchResults,
   Session,
   SessionDetail,
   SessionDiff,
+  SessionHooksOverview,
   SessionMcpOverview,
   SessionStatus,
   SessionsPage,
@@ -413,6 +415,12 @@ export const api = {
     /** Custom slash commands and skills discovered for a session. */
     commands: (id: string): Promise<CustomCommandItem[]> =>
       request<CustomCommandItem[]>('GET', `${s(id)}/commands`),
+    /** Lifecycle hooks effective for a session (config + global + project). */
+    hooks: (id: string): Promise<SessionHooksOverview> =>
+      request<SessionHooksOverview>('GET', `${s(id)}/hooks`),
+    /** Save project or global hooks.json for a session. */
+    saveHooks: (id: string, body: SaveHooksRequest): Promise<SessionHooksOverview> =>
+      request<SessionHooksOverview>('PUT', `${s(id)}/hooks`, body),
     /** MCP servers and discovered tools visible to a session. */
     mcp: (id: string): Promise<SessionMcpOverview> =>
       request<SessionMcpOverview>('GET', `${s(id)}/mcp`),

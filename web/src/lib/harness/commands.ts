@@ -15,6 +15,7 @@ export interface SlashCommand {
 export type ComposerPopup =
   | { kind: 'model'; query?: string }
   | { kind: 'mcp' }
+  | { kind: 'hooks' }
   | { kind: 'status'; tab: 'overview' | 'cost' }
   | { kind: 'rewind' }
   | { kind: 'commands' }
@@ -23,6 +24,7 @@ export type ComposerPopup =
 export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
   // Popups & primary controls
   { name: '/mcp', usage: '/mcp', desc: 'Inspect & manage MCP servers and tools', group: 'popups' },
+  { name: '/hooks', usage: '/hooks', desc: 'Inspect & edit lifecycle hooks (Claude/Codex style)', group: 'popups' },
   { name: '/model', usage: '/model [query]', desc: 'Switch active model or provider', group: 'controls' },
   { name: '/status', usage: '/status', desc: 'Show session info, context & CLI quotas', group: 'popups' },
   {
@@ -58,6 +60,13 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
   },
   { name: '/plan', usage: '/plan', desc: 'Toggle plan permission mode', group: 'controls' },
   { name: '/compact', usage: '/compact [focus]', desc: 'Compact conversation context', group: 'controls' },
+  {
+    name: '/loop',
+    usage: '/loop [interval] <prompt>',
+    desc: 'Schedule a recurring prompt (e.g. /loop 5m check CI, /loop stop)',
+    group: 'controls',
+    aliases: ['/loops'],
+  },
   { name: '/verbose', usage: '/verbose', desc: 'Toggle verbose vs compact tool stream', group: 'controls' },
 
   // Panels
@@ -172,5 +181,102 @@ export function parseSlashInput(raw: string): { cmd: string; arg: string } {
 }
 
 export function commandNeedsArg(cmd: SlashCommand): boolean {
+  if (cmd.name === '/loop') return true;
   return Boolean(cmd.prompt && cmd.prompt.includes('$ARGUMENTS'));
+}
+
+export interface ParsedLoopInput {
+  action: 'create' | 'list' | 'stop';
+  intervalSecs?: number;
+  prompt?: string;
+  loopId?: string | null;
+}
+
+const LOOP_TOKEN_RE = /^(\d+)([smhd])$/i;
+const LOOP_UNIT_MULT: Record<string, number> = {
+  s: 1,
+  sec: 1,
+  secs: 1,
+  second: 1,
+  seconds: 1,
+  m: 60,
+  min: 60,
+  mins: 60,
+  minute: 60,
+  minutes: 60,
+  h: 3600,
+  hr: 3600,
+  hrs: 3600,
+  hour: 3600,
+  hours: 3600,
+  d: 86400,
+  day: 86400,
+  days: 86400,
+};
+
+function clampLoopSecs(raw: number): number {
+  return Math.min(7 * 86400, Math.max(60, Math.round(raw)));
+}
+
+export function parseLoopCommandArg(raw: string): ParsedLoopInput | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'list') {
+    return { action: 'list' };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'stop' || lower === 'cancel' || lower === 'clear' || lower === 'stop all') {
+    return { action: 'stop', loopId: null };
+  }
+  const stopMatch = /^(?:stop|cancel)\s+(\S+)$/i.exec(trimmed);
+  if (stopMatch) {
+    const target = stopMatch[1]!;
+    return { action: 'stop', loopId: target.toLowerCase() === 'all' ? null : target };
+  }
+
+  // Leading token: `5m <prompt>`
+  const wsIdx = trimmed.search(/\s/);
+  if (wsIdx > 0) {
+    const first = trimmed.slice(0, wsIdx);
+    const rest = trimmed.slice(wsIdx).trim();
+    const m = LOOP_TOKEN_RE.exec(first);
+    if (m) {
+      const n = Number.parseInt(m[1]!, 10);
+      const mult = LOOP_UNIT_MULT[m[2]!.toLowerCase()];
+      if (n > 0 && mult && rest) {
+        return { action: 'create', intervalSecs: clampLoopSecs(n * mult), prompt: rest };
+      }
+      return null;
+    }
+  }
+
+  // Trailing `every <N><unit>` or `every <N> <unit-word>`
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length >= 3 && tokens[tokens.length - 2]!.toLowerCase() === 'every') {
+    const m = LOOP_TOKEN_RE.exec(tokens[tokens.length - 1]!);
+    if (m) {
+      const n = Number.parseInt(m[1]!, 10);
+      const mult = LOOP_UNIT_MULT[m[2]!.toLowerCase()];
+      const prompt = tokens.slice(0, -2).join(' ').trim();
+      if (n > 0 && mult && prompt) {
+        return { action: 'create', intervalSecs: clampLoopSecs(n * mult), prompt };
+      }
+    }
+  }
+  if (tokens.length >= 4 && tokens[tokens.length - 3]!.toLowerCase() === 'every') {
+    const n = Number.parseInt(tokens[tokens.length - 2]!, 10);
+    const mult = LOOP_UNIT_MULT[tokens[tokens.length - 1]!.toLowerCase()];
+    const prompt = tokens.slice(0, -3).join(' ').trim();
+    if (Number.isFinite(n) && n > 0 && mult && prompt) {
+      return { action: 'create', intervalSecs: clampLoopSecs(n * mult), prompt };
+    }
+  }
+
+  return { action: 'create', intervalSecs: 600, prompt: trimmed };
+}
+
+export function formatLoopInterval(secs: number): string {
+  if (secs >= 86400 && secs % 86400 === 0) return `${secs / 86400}d`;
+  if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs >= 60) return `${Math.round(secs / 60)}m`;
+  return `${secs}s`;
 }

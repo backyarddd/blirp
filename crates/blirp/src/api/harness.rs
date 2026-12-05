@@ -35,7 +35,8 @@ use blirp_core::model::{
     GitCommitRequest, GitCommitResponse, GitCreatePrRequest, GitStageRequest, HarnessClientMessage,
     HarnessEvent, HarnessServerMessage, MentionItem, OAuthStartResponse, ProviderAuthSource,
     ProviderInfo, ProviderKind, ProvidersOverview, RecordStatus, RevertCheckpointRequest,
-    RewindRequest, SequencedHarnessEvent, SessionStatus, SetProviderSecret, UsageSummary,
+    RewindRequest, SaveHooksRequest, SequencedHarnessEvent, SessionHooksOverview, SessionStatus,
+    SetProviderSecret, UsageSummary,
 };
 use blirp_core::secrets::{
     ProviderSecretPayload, SecretError, clear_provider_secret, read_provider_secret,
@@ -65,6 +66,10 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/api/sessions/{id}/mentions", get(session_mentions))
         .route("/api/sessions/{id}/commands", get(session_commands))
+        .route(
+            "/api/sessions/{id}/hooks",
+            get(session_hooks).put(save_session_hooks),
+        )
         .route("/api/sessions/{id}/mcp", get(session_mcp))
         .route(
             "/api/sessions/{id}/mcp/reconnect",
@@ -838,6 +843,102 @@ async fn session_commands(
     })
     .await?;
     Ok(Json(commands).into_response())
+}
+
+async fn session_hooks(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/hooks");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let blirp_home = s.paths.home().to_path_buf();
+    let cfg = s.config();
+    let overview: SessionHooksOverview = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        Ok(blirp_agent::hooks::collect_hooks_overview(
+            &cwd,
+            &blirp_home,
+            &cfg,
+        ))
+    })
+    .await?;
+    Ok(Json(overview).into_response())
+}
+
+async fn save_session_hooks(
+    State(s): State<SharedState>,
+    _: Control,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+    ApiJson(body): ApiJson<SaveHooksRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/hooks");
+        let raw = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("encoding hooks payload", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::PUT,
+            &path,
+            Some(raw),
+        )
+        .await;
+    }
+    if !matches!(body.scope.as_str(), "project" | "global") {
+        return Err(ApiError::bad_request(
+            "scope must be \"project\" or \"global\"",
+        ));
+    }
+    for h in &body.hooks {
+        if h.command.trim().is_empty() {
+            return Err(ApiError::bad_request("hook command cannot be empty"));
+        }
+        if h.timeout_secs == 0 || h.timeout_secs > 300 {
+            return Err(ApiError::bad_request(
+                "hook timeout_secs must be between 1 and 300",
+            ));
+        }
+    }
+    let store = s.store.clone();
+    let blirp_home = s.paths.home().to_path_buf();
+    let cfg = s.config();
+    let overview: SessionHooksOverview = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        let target_path = if body.scope == "project" {
+            blirp_agent::hooks::project_hooks_path(&cwd)
+        } else {
+            blirp_agent::hooks::global_hooks_path(&blirp_home)
+        };
+        blirp_agent::hooks::save_hooks_file(&target_path, &body.hooks)
+            .map_err(|e| ApiError::internal("writing hooks.json", e))?;
+        Ok(blirp_agent::hooks::collect_hooks_overview(
+            &cwd,
+            &blirp_home,
+            &cfg,
+        ))
+    })
+    .await?;
+    Ok(Json(overview).into_response())
 }
 
 async fn session_mcp(

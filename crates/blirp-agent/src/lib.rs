@@ -8,6 +8,7 @@ pub mod diff;
 pub mod engine;
 pub mod hooks;
 pub mod ir;
+pub mod loops;
 pub mod policy;
 pub mod providers;
 pub mod quota;

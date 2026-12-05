@@ -197,6 +197,17 @@ pub fn build_claude_args(
     extra_args: &[String],
     mcp_config_path: Option<&Path>,
 ) -> Vec<String> {
+    build_claude_args_with_settings(req, extra_args, mcp_config_path, None)
+}
+
+/// Build the CLI argument list for spawning Claude Code with an optional
+/// `--settings <path>` file (used to project blirp hooks into Claude CLI).
+pub fn build_claude_args_with_settings(
+    req: &RuntimeTurnRequest,
+    extra_args: &[String],
+    mcp_config_path: Option<&Path>,
+    settings_path: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--input-format".to_string(),
@@ -215,6 +226,11 @@ pub fn build_claude_args(
         "--effort".to_string(),
         map_claude_effort(req.effort).to_string(),
     ];
+    if let Some(spath) = settings_path {
+        args.push("--settings".to_string());
+        args.push(spath.to_string_lossy().into_owned());
+        args.push("--include-hook-events".to_string());
+    }
     if let Some(path) = mcp_config_path {
         args.push("--mcp-config".to_string());
         args.push(path.to_string_lossy().into_owned());
@@ -1189,23 +1205,40 @@ pub async fn run_turn(
         .unwrap_or("claude");
     let extra_args: &[String] = provider_cfg.map_or(&[], |p| p.args.as_slice());
     let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
-    let mcp_config_path =
+    let effective_hooks = crate::hooks::collect_effective_hooks(&req.cwd, &req.blirp_home, config);
+    let (mcp_config_path, settings_path) =
         match blirp_core::paths::Paths::at(&req.blirp_home).launch_dir(&req.session_id) {
             Ok(dir) => {
                 if std::fs::create_dir_all(&dir).is_ok() {
-                    let path = dir.join("claude-mcp.json");
-                    let payload = build_claude_mcp_config_json(&mcp_servers);
-                    serde_json::to_vec_pretty(&payload)
-                        .ok()
-                        .and_then(|bytes| std::fs::write(&path, bytes).ok())
-                        .map(|()| path)
+                    let mcp_path = {
+                        let path = dir.join("claude-mcp.json");
+                        let payload = build_claude_mcp_config_json(&mcp_servers);
+                        serde_json::to_vec_pretty(&payload)
+                            .ok()
+                            .and_then(|bytes| std::fs::write(&path, bytes).ok())
+                            .map(|()| path)
+                    };
+                    let s_path = crate::hooks::build_claude_settings_hooks_json(&effective_hooks)
+                        .and_then(|payload| {
+                            let path = dir.join("claude-settings.json");
+                            serde_json::to_vec_pretty(&payload)
+                                .ok()
+                                .and_then(|bytes| std::fs::write(&path, bytes).ok())
+                                .map(|()| path)
+                        });
+                    (mcp_path, s_path)
                 } else {
-                    None
+                    (None, None)
                 }
             }
-            Err(_) => None,
+            Err(_) => (None, None),
         };
-    let args = build_claude_args(&req, extra_args, mcp_config_path.as_deref());
+    let args = build_claude_args_with_settings(
+        &req,
+        extra_args,
+        mcp_config_path.as_deref(),
+        settings_path.as_deref(),
+    );
 
     let mut child = spawn_runtime_stdio(binary, &args, &req.cwd, &req.extra_env)?;
     let mut stdin = child

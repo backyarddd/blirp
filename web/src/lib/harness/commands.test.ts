@@ -3,8 +3,10 @@ import type { CustomCommandItem } from '../api/types.gen';
 import {
   BUILTIN_COMMANDS,
   commandNeedsArg,
+  formatLoopInterval,
   matchCommands,
   mergeCommands,
+  parseLoopCommandArg,
   parseSlashInput,
   type SlashCommand,
 } from './commands';
@@ -130,5 +132,30 @@ describe('harness slash commands registry', () => {
     expect(commandNeedsArg(withArg)).toBe(true);
     expect(commandNeedsArg(withoutArg)).toBe(false);
     expect(commandNeedsArg(builtin)).toBe(false);
+  });
+
+  it('parses /loop intervals, trailing every clauses, list, and stop', () => {
+    expect(parseLoopCommandArg('5m check CI')).toEqual({
+      action: 'create',
+      intervalSecs: 300,
+      prompt: 'check CI',
+    });
+    expect(parseLoopCommandArg('check deploy every 2 hours')).toEqual({
+      action: 'create',
+      intervalSecs: 7200,
+      prompt: 'check deploy',
+    });
+    expect(parseLoopCommandArg('watch build')).toEqual({
+      action: 'create',
+      intervalSecs: 600,
+      prompt: 'watch build',
+    });
+    expect(parseLoopCommandArg('')).toEqual({ action: 'list' });
+    expect(parseLoopCommandArg('stop')).toEqual({ action: 'stop', loopId: null });
+    expect(parseLoopCommandArg('stop abc123')).toEqual({ action: 'stop', loopId: 'abc123' });
+    expect(formatLoopInterval(300)).toBe('5m');
+    expect(formatLoopInterval(7200)).toBe('2h');
+    expect(BUILTIN_COMMANDS.some((c) => c.name === '/hooks')).toBe(true);
+    expect(BUILTIN_COMMANDS.some((c) => c.name === '/loop')).toBe(true);
   });
 });
