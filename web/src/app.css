@@ -328,6 +328,15 @@ kbd,
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
+.popup-anchor > .card[role='dialog'],
+.popup-anchor > [role='dialog'].card {
+  background: color-mix(in srgb, var(--panel) 95%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
 .panel-pad {
   padding: 16px;
 }

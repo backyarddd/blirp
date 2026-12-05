@@ -91,7 +91,7 @@
     ontoggleterminal: () => void;
     ontoggleagents: () => void;
     onopenmedia?: (item: LightboxItem) => void;
-    onreverted?: () => void;
+    onreverted?: (restoredPrompt?: string) => void;
     onrefreshoverview?: () => void;
     onsent?: () => void;
     onfiledrop?: () => void;
@@ -1723,19 +1723,21 @@
   .prompt-frame {
     position: relative;
     border: 1px solid var(--border-strong);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
     padding: 10px 12px 8px;
     display: grid;
     gap: 6px;
-    background: var(--panel-2);
-    box-shadow: var(--shadow);
+    background: var(--panel);
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
     transition:
       border-color 0.14s ease,
       box-shadow 0.14s ease;
   }
   .prompt-frame:focus-within {
     border-color: color-mix(in srgb, var(--focus) 55%, var(--border-strong));
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 14%, transparent);
+    box-shadow:
+      0 2px 12px rgb(0 0 0 / 0.1),
+      0 0 0 2px color-mix(in srgb, var(--focus) 14%, transparent);
   }
   .slash-popup {
     position: absolute;
@@ -1747,8 +1749,11 @@
     max-height: 260px;
     overflow: auto;
     padding: 4px;
-    background: var(--panel);
+    background: color-mix(in srgb, var(--panel) 95%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
     border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
   }
   .slash-item {
@@ -1942,9 +1947,9 @@
     align-items: center;
     gap: 5px;
     height: 26px;
-    padding: 0 9px;
+    padding: 0 8px;
     border: 1px solid transparent;
-    border-radius: 999px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-2);
     font-size: 12px;
@@ -1959,7 +1964,7 @@
       color 0.12s ease;
   }
   .ctrl-pill:hover:not(:disabled) {
-    background: var(--panel);
+    background: var(--panel-2);
     border-color: var(--border);
     color: var(--text);
   }
@@ -1968,7 +1973,7 @@
     cursor: default;
   }
   .model-pill {
-    background: var(--panel);
+    background: var(--panel-2);
     border-color: var(--border);
     color: var(--text);
   }
@@ -2015,8 +2020,8 @@
     gap: 6px;
     height: 26px;
     padding: 0 8px;
-    border-radius: 999px;
-    background: var(--panel);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
   }
   .ctx-track {
@@ -2106,7 +2111,7 @@
   .stop-btn {
     height: 28px;
     padding: 0 11px;
-    border-radius: 999px;
+    border-radius: var(--radius-sm);
     font-size: 12px;
   }
   .steer-btn {

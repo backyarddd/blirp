@@ -17,7 +17,7 @@
     stream: HarnessStreamStore;
     compact?: boolean;
     onclose: () => void;
-    onreverted?: () => void;
+    onreverted?: (restoredPrompt?: string) => void;
   }
 
   let { session, stream, compact = false, onclose, onreverted }: Props = $props();
@@ -85,6 +85,12 @@
     if (rewinding || !app.control || stream.readonly) return;
     rewinding = true;
     busyKey = `${turnSeq}:${actionKey}`;
+    const rewoundPrompt = opts.restore_chat
+      ? stream.visibleItems.find(
+          (it): it is Extract<typeof it, { kind: 'user' }> =>
+            it.kind === 'user' && it.turnSeq === turnSeq,
+        )?.text
+      : undefined;
     try {
       const res = await api.sessions.rewind(session.id, {
         target_turn_seq: turnSeq,
@@ -115,7 +121,7 @@
             : `Rewound to turn #${turnSeq}`,
           'info',
         );
-        onreverted?.();
+        onreverted?.(rewoundPrompt);
         onclose();
       }
     } catch (e) {

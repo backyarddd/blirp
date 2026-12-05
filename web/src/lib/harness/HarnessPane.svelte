@@ -208,6 +208,11 @@
       activePopup = activePopup?.kind === 'model' ? null : { kind: 'model' };
       return;
     }
+    if ((e.key === 'k' || e.key === 'K') && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      activePopup = activePopup?.kind === 'help' ? null : { kind: 'help' };
+      return;
+    }
     if (e.key === 'ArrowLeft' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
       showAgentsBar = !showAgentsBar;
@@ -303,6 +308,16 @@
         activePopup =
           activePopup?.kind === 'status' && activePopup.tab === tab ? null : { kind: 'status', tab };
       }}
+      onopenpopup={(popup) => {
+        activePopup = activePopup?.kind === popup.kind ? null : popup;
+      }}
+      ontoggleterminal={() => void toggleAuxTerminal()}
+      oncompact={() => {
+        if (isLive(stream.status) && !stream.readonly && app.control) {
+          stream.compact(null);
+          app.toast('Compacting conversation context…', 'info');
+        }
+      }}
       oncollapse={() => {
         if (activeDrawer) activeDrawer = null;
         else verbose = !verbose;
@@ -324,8 +339,11 @@
         oninspectsubagent={(id) => (inspectedSubagentId = id)}
         onopenmedia={(it) => (lightboxItem = it)}
         onquickprompt={(text) => composerRef?.fillPrompt(text)}
-        onreverted={() => {
+        onreverted={(restoredPrompt) => {
           diffTick++;
+          if (restoredPrompt?.trim()) {
+            composerRef?.fillPrompt(restoredPrompt.trim());
+          }
         }}
       />
 
@@ -374,8 +392,11 @@
         ontoggleterminal={() => void toggleAuxTerminal()}
         ontoggleagents={() => (showAgentsBar = !showAgentsBar)}
         onopenmedia={(it) => (lightboxItem = it)}
-        onreverted={() => {
+        onreverted={(restoredPrompt) => {
           diffTick++;
+          if (restoredPrompt?.trim()) {
+            composerRef?.fillPrompt(restoredPrompt.trim());
+          }
         }}
         onrefreshoverview={() => void refreshOverview()}
         onsent={() => streamRef?.scrollToBottom()}

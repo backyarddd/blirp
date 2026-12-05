@@ -59,7 +59,7 @@
     focused?: boolean;
     showAgentsBar: boolean;
     oncloseagentsbar: () => void;
-    onreverted?: () => void;
+    onreverted?: (restoredPrompt?: string) => void;
     onopenmedia?: (item: LightboxItem) => void;
     onquickprompt?: (prompt: string) => void;
     oninspectsubagent?: (subId: string) => void;
@@ -466,6 +466,12 @@
     if (rewinding) return;
     rewinding = true;
     rewindMenuId = null;
+    const restoredPrompt = opts.restore_chat
+      ? stream.items.find(
+          (it): it is Extract<StreamItem, { kind: 'user' }> =>
+            it.kind === 'user' && it.turnSeq === turnSeq && it.text.trim().length > 0,
+        )?.text
+      : undefined;
     try {
       const res = await api.sessions.rewind(session.id, {
         target_turn_seq: turnSeq,
@@ -489,7 +495,7 @@
           parts.length > 0 ? `Rewound to turn #${turnSeq} (${parts.join(' · ')})` : `Rewound to turn #${turnSeq}`,
           'info',
         );
-        onreverted?.();
+        onreverted?.(restoredPrompt);
       }
     } catch (e) {
       app.noteForbidden(e);

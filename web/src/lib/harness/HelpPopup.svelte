@@ -25,6 +25,8 @@
   ];
 
   const SHORTCUTS: readonly ShortcutItem[] = [
+    { keys: ['Ctrl', 'K'], desc: 'Open command palette' },
+    { keys: ['Ctrl', 'M'], desc: 'Switch active model or provider' },
     { keys: ['Enter'], desc: 'Send prompt (or queue while working)' },
     { keys: ['Shift', 'Enter'], desc: 'Insert a newline' },
     { keys: ['/'], desc: 'Open slash command completions' },
@@ -127,7 +129,7 @@
   class="picker card"
   class:compact
   role="dialog"
-  aria-label="Slash commands and keyboard shortcuts"
+  aria-label="Command palette and keyboard shortcuts"
   tabindex="-1"
   onkeydown={onKeydown}
 >
@@ -138,10 +140,11 @@
       class="search-input"
       type="text"
       bind:value={query}
-      placeholder="Search commands and shortcuts…"
-      aria-label="Search commands and shortcuts"
+      placeholder="Command palette: search slash commands and shortcuts…"
+      aria-label="Command palette search"
       spellcheck="false"
     />
+    <kbd>Ctrl+K</kbd>
     <kbd>Esc</kbd>
   </div>
 
