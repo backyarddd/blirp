@@ -2345,6 +2345,10 @@ pub enum HarnessClientMessage {
     CancelSubagent {
         subagent_id: String,
     },
+    SendSubagentMessage {
+        subagent_id: String,
+        text: String,
+    },
     CreateLoop {
         #[serde(default)]
         interval_secs: Option<u64>,

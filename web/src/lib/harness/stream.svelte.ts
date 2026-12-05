@@ -1632,6 +1632,12 @@ export class HarnessStreamStore {
     return this.#send({ type: 'cancel_subagent', subagent_id: subagentId });
   }
 
+  sendSubagentMessage(subagentId: string, text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    return this.#send({ type: 'send_subagent_message', subagent_id: subagentId, text: trimmed });
+  }
+
   createLoop(intervalSecs: number | null, prompt: string): boolean {
     return this.#send({ type: 'create_loop', interval_secs: intervalSecs, prompt });
   }

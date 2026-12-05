@@ -39,13 +39,16 @@
   } from './media';
   import MediaCard from './MediaCard.svelte';
   import type { LightboxItem } from './MediaLightbox.svelte';
+  import SubagentCard from './SubagentCard.svelte';
   import {
     extractShellCommand,
     formatDurationMs,
     formatTokens,
+    isSubagentTool,
     summarizeInput,
     type HarnessStreamStore,
     type StreamItem,
+    type SubagentEntry,
   } from './stream.svelte';
 
   interface Props {
@@ -139,8 +142,41 @@
     | { kind: 'item'; item: StreamItem }
     | { kind: 'tool_group'; id: string; tools: ToolItem[] };
 
+  const subagentById = $derived.by(() => {
+    const map = new Map<string, SubagentEntry>();
+    for (const s of stream.subagents) map.set(s.id, s);
+    return map;
+  });
+
+  const subagentByCallId = $derived.by(() => {
+    const map = new Map<string, SubagentEntry>();
+    for (const s of stream.subagents) {
+      if (s.toolCallId) map.set(s.toolCallId, s);
+    }
+    return map;
+  });
+
+  const toolItemByCallId = $derived.by(() => {
+    const map = new Map<string, ToolItem>();
+    for (const it of stream.items) {
+      if (it.kind === 'tool') map.set(it.callId, it);
+    }
+    return map;
+  });
+
+  // Hide raw `spawn_subagent` tool rows when a dedicated session SubagentCard exists for that call.
+  const hiddenSpawnCallIds = $derived.by(() => {
+    const set = new Set<string>();
+    for (const s of stream.subagents) {
+      if (s.kind === 'session' && s.toolCallId) set.add(s.toolCallId);
+    }
+    return set;
+  });
+
   const entries: RenderEntry[] = $derived.by(() => {
-    const raw = stream.visibleItems;
+    const raw = stream.visibleItems.filter(
+      (it) => !(it.kind === 'tool' && it.name === 'spawn_subagent' && hiddenSpawnCallIds.has(it.callId)),
+    );
     if (verbose) return raw.map((item) => ({ kind: 'item', item }));
 
     const out: RenderEntry[] = [];
@@ -946,6 +982,29 @@
               <pre class="shell-out mono">{#each spans as sp, sIdx (sIdx)}<span class={ansiClasses(sp.style)} style={ansiInlineStyle(sp.style)}>{sp.text}</span>{/each}</pre>
             {/if}
           </section>
+        {:else if entry.item.kind === 'tool' && isSubagentTool(entry.item.name, entry.item.category, entry.item.inputPreview)}
+          {@const t = entry.item}
+          {@const matchedSub =
+            subagentByCallId.get(t.callId) ??
+            subagentById.get(`tool:${t.callId}`) ?? {
+              id: `tool:${t.callId}`,
+              role: t.name,
+              status: t.finished ? (t.ok ? 'completed' : 'failed') : 'working',
+              ts: t.ts,
+              kind: 'tool' as const,
+              toolCallId: t.callId,
+              output: t.output || undefined,
+              summary: t.summary ?? undefined,
+              durationMs: t.durationMs,
+            }}
+          <SubagentCard
+            subagent={matchedSub}
+            toolItem={t}
+            canControl={app.control && !stream.readonly}
+            oninspect={oninspectsubagent}
+            oncancel={(sid) => stream.cancelSubagent(sid)}
+            onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
+          />
         {:else if entry.item.kind === 'tool'}
           {@const t = entry.item}
           {@const open = expandedTools.has(t.id)}
@@ -1021,41 +1080,23 @@
           </div>
         {:else if entry.item.kind === 'subagent'}
           {@const sub = entry.item}
-          {@const known = app.sessionById.get(sub.childSessionId)}
-          {@const status = resolveSubagentStatus(sub.status, known?.status)}
-          <div class="subagent-row">
-            <Bot size={13} aria-hidden="true" />
-            <span class="mono small">Subagent spawned: <strong>{sub.role}</strong></span>
-            <span class="badge mono small sub-status st-{status}">{status}</span>
-            <span class="spacer"></span>
-            {#if oninspectsubagent}
-              <button
-                type="button"
-                class="btn sm ghost"
-                onclick={() => oninspectsubagent(sub.childSessionId)}
-              >
-                Inspect
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="btn sm ghost"
-              onclick={() => {
-                const target = app.sessionById.get(sub.childSessionId);
-                if (target) sessionOps.split(target);
-                else navigate(href.sessions(sub.childSessionId));
-              }}
-            >
-              Open in split
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              onclick={() => navigate(href.sessions(sub.childSessionId))}
-            >
-              Open stream →
-            </button>
-          </div>
+          {@const fullSub =
+            subagentById.get(sub.childSessionId) ?? {
+              id: sub.childSessionId,
+              role: sub.role,
+              status: sub.status,
+              ts: sub.ts,
+              kind: 'session' as const,
+            }}
+          {@const linkedTool = fullSub.toolCallId ? (toolItemByCallId.get(fullSub.toolCallId) ?? null) : null}
+          <SubagentCard
+            subagent={fullSub}
+            toolItem={linkedTool}
+            canControl={app.control && !stream.readonly}
+            oninspect={oninspectsubagent}
+            oncancel={(sid) => stream.cancelSubagent(sid)}
+            onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
+          />
         {:else if entry.item.kind === 'error'}
           <div class="error-strip" role="alert">
             <span class="mono err-code">{entry.item.code}</span>

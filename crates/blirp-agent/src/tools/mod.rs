@@ -31,6 +31,7 @@ pub struct SubagentRequest {
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub isolated_worktree: bool,
+    pub run_in_background: bool,
     pub permission_mode: Option<PermissionMode>,
     pub call_id: String,
 }
@@ -267,6 +268,10 @@ impl ToolRegistry {
                     .get("isolated_worktree")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
+                let run_in_background = args
+                    .get("run_in_background")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
                 let permission_mode = match args
                     .get("permission_mode")
                     .and_then(JsonValue::as_str)
@@ -298,6 +303,7 @@ impl ToolRegistry {
                     provider_id,
                     model_id,
                     isolated_worktree,
+                    run_in_background,
                     permission_mode,
                     call_id: ctx.call_id.clone(),
                 })
@@ -571,6 +577,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                     "provider_id": { "type": "string", "description": "Optional target provider id (defaults to current session provider)." },
                     "model_id": { "type": "string", "description": "Optional target model id (defaults to current session model or provider default)." },
                     "isolated_worktree": { "type": "boolean", "description": "Run the subagent inside a dedicated git worktree branched from HEAD." },
+                    "run_in_background": { "type": "boolean", "description": "If true, launch the subagent asynchronously in the background and return its session_id immediately; it reports back to the parent when finished." },
                     "permission_mode": {
                         "type": "string",
                         "enum": ["plan", "ask", "auto_edit", "bypass"],

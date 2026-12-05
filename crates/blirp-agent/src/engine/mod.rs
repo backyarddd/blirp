@@ -1279,6 +1279,40 @@ impl HarnessManager {
                 }
                 Ok(())
             }
+            HarnessClientMessage::SendSubagentMessage { subagent_id, text } => {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                let child_session = self
+                    .store
+                    .get_session(&subagent_id)?
+                    .ok_or_else(|| AgentError::SessionNotFound(subagent_id.clone()))?;
+                if child_session.parent_session_id.as_deref() != Some(session_id) {
+                    return Err(AgentError::Invalid(
+                        "subagent does not belong to this session".into(),
+                    ));
+                }
+                if let Some(child) = self.get_live(&subagent_id) {
+                    if let Some((pid, mid, steer_text, steer_att)) =
+                        child.enqueue_prompt_checked(trimmed, Vec::new(), PromptQueueMode::Steer)
+                    {
+                        self.persist_runtime_steer(
+                            &subagent_id,
+                            &pid,
+                            &mid,
+                            &steer_text,
+                            &steer_att,
+                        );
+                    }
+                } else {
+                    // Child finished its initial turn; wake it back up as a live mini-session
+                    // and run the user's follow-up message.
+                    let resumed = self.ensure_live_session(&subagent_id)?;
+                    resumed.enqueue_prompt(trimmed, Vec::new(), PromptQueueMode::Queue);
+                }
+                Ok(())
+            }
             HarnessClientMessage::CreateLoop {
                 interval_secs,
                 prompt,
@@ -2786,6 +2820,7 @@ impl HarnessManager {
                     provider_id: req_provider,
                     model_id: req_model,
                     isolated_worktree,
+                    run_in_background,
                     permission_mode: req_mode,
                     call_id,
                 } = req;
@@ -2936,7 +2971,11 @@ impl HarnessManager {
                     .map_err(|e| e.to_string())?;
                 mgr.notify_session_updated(&child_session);
 
-                let child_cancel = turn_cancel.child_token();
+                let child_cancel = if run_in_background {
+                    parent.session_cancel.child_token()
+                } else {
+                    turn_cancel.child_token()
+                };
                 let child_turn_id = blirp_core::new_id();
                 let child_live = Arc::new(LiveHarnessSession::new_managed_child(
                     &mgr.store,
@@ -2950,7 +2989,7 @@ impl HarnessManager {
                     map.insert(child_id.clone(), child_live.clone());
                 }
                 let role_label = format!("{role} ({provider}/{model})");
-                let mut managed_child_guard = ManagedChildGuard {
+                let managed_child_guard = ManagedChildGuard {
                     sessions: mgr.sessions.clone(),
                     child_id: child_id.clone(),
                     completed: false,
@@ -2978,157 +3017,246 @@ impl HarnessManager {
                     call_id: Some(call_id.clone()),
                 });
 
-                let (tx, mut rx) = mpsc::unbounded_channel::<HarnessEvent>();
-                let parent_fwd = parent.clone();
-                let child_fwd = child_live.clone();
-                let mgr_fwd = mgr.clone();
-                let child_id_fwd = child_id.clone();
-                let fwd_task = tokio::spawn(async move {
-                    while let Some(ev) = rx.recv().await {
-                        let _ = child_fwd.emit(ev.clone());
-                        match &ev {
-                            HarnessEvent::ApprovalRequested { .. } => {
-                                // Never leave the child session row in `Waiting` when its
-                                // approval is forwarded to `parent.gate`, so `attention_items()`
-                                // surfaces one clean parent row with no duplicates.
-                                let _ = mgr_fwd.store.modify_session(&child_id_fwd, |s| {
-                                    if s.status == SessionStatus::Waiting {
-                                        s.status = SessionStatus::Working;
+                // Fire SubagentStart hooks.
+                let eff_hooks =
+                    crate::hooks::collect_effective_hooks(&child_cwd, mgr.paths.home(), &cfg);
+                if !eff_hooks.is_empty() {
+                    let rep = crate::hooks::run_hooks_detailed(
+                        &eff_hooks,
+                        blirp_core::config::HookEvent::SubagentStart,
+                        Some(&role),
+                        &child_cwd,
+                        serde_json::json!({
+                            "parent_session_id": parent.session_id,
+                            "subagent_session_id": child_id,
+                            "role": role,
+                            "provider_id": provider,
+                            "model_id": model,
+                        }),
+                    )
+                    .await;
+                    for rec in rep.records {
+                        let _ = parent.emit(rec.into_harness_event());
+                    }
+                }
+
+                let run_child_fut = {
+                    let mgr = mgr.clone();
+                    let parent = parent.clone();
+                    let child_live = child_live.clone();
+                    let child_id = child_id.clone();
+                    let child_cwd = child_cwd.clone();
+                    let provider = provider.clone();
+                    let model = model.clone();
+                    let role = role.clone();
+                    let role_label = role_label.clone();
+                    let call_id = call_id.clone();
+                    let cfg = cfg.clone();
+                    let eff_hooks = eff_hooks.clone();
+                    let mut managed_child_guard = managed_child_guard;
+                    let _subagent_guard = _subagent_guard;
+
+                    async move {
+                        let (tx, mut rx) = mpsc::unbounded_channel::<HarnessEvent>();
+                        let parent_fwd = parent.clone();
+                        let child_fwd = child_live.clone();
+                        let mgr_fwd = mgr.clone();
+                        let child_id_fwd = child_id.clone();
+                        let fwd_task = tokio::spawn(async move {
+                            while let Some(ev) = rx.recv().await {
+                                let _ = child_fwd.emit(ev.clone());
+                                match &ev {
+                                    HarnessEvent::ApprovalRequested { .. } => {
+                                        let _ = mgr_fwd.store.modify_session(&child_id_fwd, |s| {
+                                            if s.status == SessionStatus::Waiting {
+                                                s.status = SessionStatus::Working;
+                                            }
+                                        });
+                                        if let Ok(updated) = mgr_fwd.store.modify_session(
+                                            &parent_fwd.session_id,
+                                            |s| {
+                                                s.status = SessionStatus::Waiting;
+                                                s.last_activity_at = blirp_core::now_ms();
+                                            },
+                                        ) {
+                                            mgr_fwd.notify_session_updated(&updated);
+                                        }
+                                        let _ = parent_fwd.emit(ev);
                                     }
-                                });
-                                if let Ok(updated) =
-                                    mgr_fwd.store.modify_session(&parent_fwd.session_id, |s| {
-                                        s.status = SessionStatus::Waiting;
-                                        s.last_activity_at = blirp_core::now_ms();
-                                    })
-                                {
-                                    mgr_fwd.notify_session_updated(&updated);
+                                    HarnessEvent::ApprovalResolved { .. } => {
+                                        let next_status =
+                                            if parent_fwd.gate.pending_approvals().is_empty() {
+                                                SessionStatus::Working
+                                            } else {
+                                                SessionStatus::Waiting
+                                            };
+                                        if let Ok(updated) = mgr_fwd.store.modify_session(
+                                            &parent_fwd.session_id,
+                                            |s| {
+                                                s.status = next_status;
+                                                s.last_activity_at = blirp_core::now_ms();
+                                            },
+                                        ) {
+                                            mgr_fwd.notify_session_updated(&updated);
+                                        }
+                                        let _ = parent_fwd.emit(ev);
+                                    }
+                                    _ => {}
                                 }
-                                let _ = parent_fwd.emit(ev);
                             }
-                            HarnessEvent::ApprovalResolved { .. } => {
-                                let next_status = if parent_fwd.gate.pending_approvals().is_empty()
-                                {
-                                    SessionStatus::Working
+                        });
+
+                        let (final_text, stop_reason) = match child_engine {
+                            EngineKind::Native | EngineKind::Pty => {
+                                let engine = NativeEngine::new(
+                                    mgr.paths.clone(),
+                                    mgr.store.clone(),
+                                    mgr.http.clone(),
+                                    ToolRegistry::new(mgr.mcp.clone()),
+                                );
+                                let res = engine
+                                    .run_turn(
+                                        &cfg,
+                                        NativeTurnParams {
+                                            session_id: child_id.clone(),
+                                            project_id: parent.project_id.clone(),
+                                            turn_id: child_turn_id,
+                                            cwd: child_cwd.clone(),
+                                            provider_id: provider.clone(),
+                                            model_id: model.clone(),
+                                            effort: EffortLevel::Medium,
+                                            permission_mode: child_mode,
+                                            prompt,
+                                            attachments: Vec::new(),
+                                            inject_memory: false,
+                                            handoff_prefix: None,
+                                            steering_queue: child_live.steering_queue.clone(),
+                                            subagent_spawner: None,
+                                        },
+                                        parent.gate.clone(),
+                                        tx,
+                                        child_cancel.clone(),
+                                    )
+                                    .await;
+                                (res.final_text, res.stop_reason)
+                            }
+                            EngineKind::Runtime => {
+                                let engine =
+                                    RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
+                                let res = engine
+                                    .run_turn(
+                                        &cfg,
+                                        RuntimeTurnParams {
+                                            session_id: child_id.clone(),
+                                            turn_id: child_turn_id,
+                                            cwd: child_cwd.clone(),
+                                            provider_id: provider.clone(),
+                                            model_id: model.clone(),
+                                            effort: EffortLevel::Medium,
+                                            permission_mode: child_mode,
+                                            prompt,
+                                            system_prompt: build_runtime_system_prompt(
+                                                &mgr.store,
+                                                &cfg,
+                                                &parent.project_id,
+                                                &child_cwd,
+                                                mgr.paths.home(),
+                                                false,
+                                            ),
+                                            external_session_id: None,
+                                            extra_env: Vec::new(),
+                                            attachments: Vec::new(),
+                                            blirp_home: mgr.paths.home().to_path_buf(),
+                                            steer: Some(child_live.runtime_steer.clone()),
+                                        },
+                                        parent.gate.clone(),
+                                        tx,
+                                        child_cancel.clone(),
+                                    )
+                                    .await;
+                                (res.final_text, res.stop_reason)
+                            }
+                        };
+                        let _ = fwd_task.await;
+
+                        let final_status = match stop_reason {
+                            StopReason::Error => SessionStatus::Failed,
+                            StopReason::Cancelled => SessionStatus::Detached,
+                            _ => SessionStatus::Completed,
+                        };
+                        let end_now = blirp_core::now_ms();
+                        if let Ok(updated) = mgr.store.modify_session(&child_id, |s| {
+                            s.status = final_status;
+                            s.ended_at = Some(end_now);
+                            s.last_activity_at = end_now;
+                        }) {
+                            mgr.notify_session_updated(&updated);
+                        }
+                        if !eff_hooks.is_empty() {
+                            let rep = crate::hooks::run_hooks_detailed(
+                                &eff_hooks,
+                                blirp_core::config::HookEvent::SubagentStop,
+                                Some(&role),
+                                &child_cwd,
+                                serde_json::json!({
+                                    "parent_session_id": parent.session_id,
+                                    "subagent_session_id": child_id,
+                                    "role": role,
+                                    "status": final_status.as_str(),
+                                }),
+                            )
+                            .await;
+                            for rec in rep.records {
+                                let _ = parent.emit(rec.into_harness_event());
+                            }
+                        }
+                        parent.emit(HarnessEvent::SubagentSpawned {
+                            child_session_id: child_id.clone(),
+                            role: role_label,
+                            status: final_status,
+                            call_id: Some(call_id),
+                        });
+                        managed_child_guard.completed = true;
+                        drop(managed_child_guard);
+                        drop(_subagent_guard);
+
+                        if run_in_background && !parent.session_cancel.is_cancelled() {
+                            let summary_clip: String = final_text.chars().take(2000).collect();
+                            let notice = format!(
+                                "[Background subagent `{role}` ({child_id}) finished with status {}]\n\n{}",
+                                final_status.as_str(),
+                                if summary_clip.trim().is_empty() {
+                                    "(no output)".to_string()
                                 } else {
-                                    SessionStatus::Waiting
-                                };
-                                if let Ok(updated) =
-                                    mgr_fwd.store.modify_session(&parent_fwd.session_id, |s| {
-                                        s.status = next_status;
-                                        s.last_activity_at = blirp_core::now_ms();
-                                    })
-                                {
-                                    mgr_fwd.notify_session_updated(&updated);
+                                    summary_clip
                                 }
-                                let _ = parent_fwd.emit(ev);
+                            );
+                            parent.enqueue_prompt(notice, Vec::new(), PromptQueueMode::Queue);
+                        }
+
+                        match stop_reason {
+                            StopReason::Error => Err(if final_text.trim().is_empty() {
+                                format!("subagent `{role}` failed")
+                            } else {
+                                final_text
+                            }),
+                            StopReason::Cancelled => {
+                                Err(format!("subagent `{role}` was cancelled"))
                             }
-                            _ => {}
+                            _ => Ok(final_text),
                         }
                     }
-                });
-
-                let (final_text, stop_reason) = match child_engine {
-                    EngineKind::Native | EngineKind::Pty => {
-                        let engine = NativeEngine::new(
-                            mgr.paths.clone(),
-                            mgr.store.clone(),
-                            mgr.http.clone(),
-                            ToolRegistry::new(mgr.mcp.clone()),
-                        );
-                        let res = engine
-                            .run_turn(
-                                &cfg,
-                                NativeTurnParams {
-                                    session_id: child_id.clone(),
-                                    project_id: parent.project_id.clone(),
-                                    turn_id: child_turn_id,
-                                    cwd: child_cwd.clone(),
-                                    provider_id: provider.clone(),
-                                    model_id: model.clone(),
-                                    effort: EffortLevel::Medium,
-                                    permission_mode: child_mode,
-                                    prompt,
-                                    attachments: Vec::new(),
-                                    inject_memory: false,
-                                    handoff_prefix: None,
-                                    steering_queue: Arc::new(Mutex::new(Vec::new())),
-                                    subagent_spawner: None,
-                                },
-                                parent.gate.clone(),
-                                tx,
-                                child_cancel.clone(),
-                            )
-                            .await;
-                        (res.final_text, res.stop_reason)
-                    }
-                    EngineKind::Runtime => {
-                        let engine = RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
-                        let res = engine
-                            .run_turn(
-                                &cfg,
-                                RuntimeTurnParams {
-                                    session_id: child_id.clone(),
-                                    turn_id: child_turn_id,
-                                    cwd: child_cwd.clone(),
-                                    provider_id: provider.clone(),
-                                    model_id: model.clone(),
-                                    effort: EffortLevel::Medium,
-                                    permission_mode: child_mode,
-                                    prompt,
-                                    system_prompt: build_runtime_system_prompt(
-                                        &mgr.store,
-                                        &cfg,
-                                        &parent.project_id,
-                                        &child_cwd,
-                                        mgr.paths.home(),
-                                        false,
-                                    ),
-                                    external_session_id: None,
-                                    extra_env: Vec::new(),
-                                    attachments: Vec::new(),
-                                    blirp_home: mgr.paths.home().to_path_buf(),
-                                    steer: None,
-                                },
-                                parent.gate.clone(),
-                                tx,
-                                child_cancel.clone(),
-                            )
-                            .await;
-                        (res.final_text, res.stop_reason)
-                    }
                 };
-                let _ = fwd_task.await;
 
-                let final_status = match stop_reason {
-                    StopReason::Error => SessionStatus::Failed,
-                    StopReason::Cancelled => SessionStatus::Detached,
-                    _ => SessionStatus::Completed,
-                };
-                let end_now = blirp_core::now_ms();
-                if let Ok(updated) = mgr.store.modify_session(&child_id, |s| {
-                    s.status = final_status;
-                    s.ended_at = Some(end_now);
-                    s.last_activity_at = end_now;
-                }) {
-                    mgr.notify_session_updated(&updated);
-                }
-                parent.emit(HarnessEvent::SubagentSpawned {
-                    child_session_id: child_id,
-                    role: role_label,
-                    status: final_status,
-                    call_id: Some(call_id),
-                });
-                managed_child_guard.completed = true;
-                drop(managed_child_guard);
-                match stop_reason {
-                    StopReason::Error => Err(if final_text.trim().is_empty() {
-                        format!("subagent `{role}` failed")
-                    } else {
-                        final_text
-                    }),
-                    StopReason::Cancelled => Err(format!("subagent `{role}` was cancelled")),
-                    _ => Ok(final_text),
+                if run_in_background {
+                    tokio::spawn(async move {
+                        let _ = run_child_fut.await;
+                    });
+                    Ok(format!(
+                        "Background subagent `{role}` started (session_id: {child_id}). It will report back automatically when complete."
+                    ))
+                } else {
+                    run_child_fut.await
                 }
             })
         })
@@ -3509,6 +3637,7 @@ mod tests {
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
+            run_in_background: false,
             permission_mode: Some(PermissionMode::Bypass),
             call_id: "call-sub-1".into(),
         })
@@ -3536,6 +3665,7 @@ mod tests {
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
+            run_in_background: false,
             permission_mode: Some(PermissionMode::Plan),
             call_id: "call-sub-2".into(),
         })
@@ -3551,6 +3681,7 @@ mod tests {
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
+            run_in_background: false,
             permission_mode: Some(PermissionMode::Plan),
             call_id: "call-sub-3".into(),
         })

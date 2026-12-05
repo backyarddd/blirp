@@ -8,6 +8,7 @@
   import Copy from '@lucide/svelte/icons/copy';
   import ExternalLink from '@lucide/svelte/icons/external-link';
   import FileDiff from '@lucide/svelte/icons/file-diff';
+  import Send from '@lucide/svelte/icons/send';
   import Square from '@lucide/svelte/icons/square';
   import Wrench from '@lucide/svelte/icons/wrench';
   import { untrack } from 'svelte';
@@ -33,6 +34,7 @@
     canControl?: boolean;
     onclose: () => void;
     oncancel?: (subagentId: string) => void;
+    onsendmessage?: (subagentId: string, text: string) => void;
     onjump?: (callId: string) => void;
     onopen?: (sessionId: string) => void;
     onsplit?: (sessionId: string) => void;
@@ -45,6 +47,7 @@
     canControl = false,
     onclose,
     oncancel,
+    onsendmessage,
     onjump,
     onopen,
     onsplit,
@@ -73,6 +76,15 @@
 
   let childStream: HarnessStreamStore | null = $state.raw(null);
   let liveStreamEl: HTMLDivElement | undefined = $state();
+  let steerDraft = $state('');
+
+  function submitSteer(e: SubmitEvent): void {
+    e.preventDefault();
+    const text = steerDraft.trim();
+    if (!text || !streamSessionId || !onsendmessage) return;
+    onsendmessage(streamSessionId, text);
+    steerDraft = '';
+  }
 
   $effect(() => {
     const sid = streamSessionId;
@@ -449,6 +461,20 @@
               {/each}
             {/if}
           </div>
+          {#if streamSessionId && onsendmessage && canControl}
+            <form class="insp-steer" onsubmit={submitSteer}>
+              <input
+                class="input sm insp-steer-input"
+                type="text"
+                bind:value={steerDraft}
+                placeholder={isWorking ? 'Steer this subagent mid-run…' : 'Send a follow-up message to this subagent…'}
+                aria-label="Message subagent"
+              />
+              <button type="submit" class="btn sm primary" disabled={!steerDraft.trim()}>
+                <Send size={11} aria-hidden="true" />{isWorking ? 'Steer' : 'Send'}
+              </button>
+            </form>
+          {/if}
         </section>
       {/if}
 
@@ -738,6 +764,15 @@
   }
   .live-box {
     max-height: 340px;
+  }
+  .insp-steer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .insp-steer-input {
+    flex: 1;
+    min-width: 0;
   }
   .activity-box {
     max-height: 280px;

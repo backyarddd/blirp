@@ -409,6 +409,7 @@
     canControl={app.control && !stream.readonly}
     onclose={() => (inspectedSubagentId = null)}
     oncancel={(sid) => stream.cancelSubagent(sid)}
+    onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
     onjump={(callId) => {
       inspectedSubagentId = null;
       void streamRef?.focusToolCall(callId);
