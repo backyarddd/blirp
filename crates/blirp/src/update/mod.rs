@@ -458,6 +458,20 @@ pub fn updater_args(version: &Version) -> Vec<String> {
     ]
 }
 
+/// The updater's arguments for a local pre-release build.
+pub fn updater_local_args(path: &Path) -> Vec<String> {
+    vec![
+        "update".to_string(),
+        "--from-local".to_string(),
+        path.display().to_string(),
+    ]
+}
+
+/// The updater's arguments for rolling back to the saved previous binary.
+pub fn updater_rollback_args() -> Vec<String> {
+    vec!["update".to_string(), "--rollback".to_string()]
+}
+
 /// `systemd-run --user` arguments that run `cli args` in a transient unit
 /// of its own. Stopping the daemon's service kills everything in the
 /// service's cgroup, the updater included; `KillMode=process` keeps a

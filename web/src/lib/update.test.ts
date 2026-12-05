@@ -9,6 +9,7 @@ import {
   compareVersions,
   desktopVersion,
   loadPending,
+  localBannerSha,
   readDismissed,
   restartStep,
   savePending,
@@ -28,6 +29,7 @@ function status(over: Partial<UpdateStatus> = {}): UpdateStatus {
     checked_at: 1,
     error: null,
     last_update: null,
+    local_build: null,
     ...over,
   };
 }
@@ -191,5 +193,29 @@ describe('an update across the reload', () => {
     expect(restartStep({ kind: 'status', status: status({ last_update: { ...failed, ok: true, installed: true, error: null } }) }, false, 5)).toBe(
       'reload',
     );
+  });
+});
+
+describe('local dev build banner', () => {
+  it('shows when ready and hides once that SHA is dismissed until rebuilt', () => {
+    const local = {
+      configured_path: 'C:/repo',
+      binary_path: 'C:/repo/target/release/blirp.exe',
+      exists: true,
+      version: '0.5.6',
+      modified_at: 100,
+      sha256: 'aaaaaaa1111111',
+      running_sha256: 'bbbbbbb2222222',
+      ready: true,
+      can_rollback: false,
+      rollback_version: null,
+      rollback_at: null,
+    };
+    expect(localBannerSha(status({ local_build: local }), null)).toBe('aaaaaaa1111111');
+    expect(localBannerSha(status({ local_build: local }), 'aaaaaaa1111111')).toBeNull();
+    expect(localBannerSha(status({ local_build: { ...local, sha256: 'ccccccc3333333' } }), 'aaaaaaa1111111')).toBe(
+      'ccccccc3333333',
+    );
+    expect(localBannerSha(status({ local_build: { ...local, ready: false } }), null)).toBeNull();
   });
 });

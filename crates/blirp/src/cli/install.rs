@@ -14,6 +14,8 @@ pub async fn update(
     paths: &Paths,
     check: bool,
     version: Option<String>,
+    from_local: Option<PathBuf>,
+    rollback: bool,
 ) -> anyhow::Result<ExitCode> {
     if check {
         return check_update(version).await;
@@ -22,10 +24,16 @@ pub async fn update(
     // last one, and the UI's Update now waits for it (it runs without a
     // terminal).
     let mut progress = Progress::default();
-    let result = run_update(paths, version, &mut progress).await;
+    let result = if rollback {
+        run_rollback(paths, &mut progress).await
+    } else if let Some(local_path) = from_local {
+        run_local_update(paths, &local_path, &mut progress).await
+    } else {
+        run_update(paths, version, &mut progress).await
+    };
     let outcome = blirp_core::model::UpdateOutcome {
         from: update::CURRENT.to_string(),
-        to: progress.target.map(|t| t.to_string()),
+        to: progress.target,
         installed: progress.installed,
         ok: result.is_ok(),
         error: result.as_ref().err().map(|e| format!("{e:#}")),
@@ -40,8 +48,8 @@ pub async fn update(
 /// How far an update got, for its [`blirp_core::model::UpdateOutcome`].
 #[derive(Default)]
 struct Progress {
-    /// The release it aims for, once known.
-    target: Option<semver::Version>,
+    /// The release or local build it aims for, once known.
+    target: Option<String>,
     /// The files were replaced.
     installed: bool,
 }
@@ -76,7 +84,7 @@ async fn run_update(
     let client = update::http()?;
     let release = update::fetch_release(&client, wanted.as_ref()).await?;
     let target = release.version()?;
-    progress.target = Some(target.clone());
+    progress.target = Some(target.to_string());
     if target == current {
         println!("blirp {current} is already installed");
         return Ok(());
@@ -107,6 +115,169 @@ async fn run_update(
         &mut progress.installed,
     )
     .await
+}
+
+/// Install a locally built blirp binary over the script-installed binary,
+/// validating it first and saving a verified rollback backup.
+async fn run_local_update(
+    paths: &Paths,
+    source_path: &Path,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    let candidate = install::resolve_local_candidate(source_path);
+    let candidate_ver = install::validate_candidate_binary(&candidate)?;
+    let candidate_sha = install::file_sha256(&candidate)?;
+    let short_sha = &candidate_sha[..candidate_sha.len().min(7)];
+    let target_label = format!("{candidate_ver} (local {short_sha})");
+    progress.target = Some(target_label.clone());
+
+    let Some(mut inst) = install::find_installed_for_local()? else {
+        bail!(
+            "no script-installed blirp receipt was found; install blirp with the install script first (see docs/install.md)"
+        );
+    };
+    let installed_bin = inst.dir.join(install::CLI_FILES[0]);
+    if let (Ok(a), Ok(b)) = (
+        dunce::canonicalize(&candidate),
+        dunce::canonicalize(&installed_bin),
+    ) && a == b
+    {
+        bail!("candidate path points to the already-installed binary itself");
+    }
+
+    // Stage a copy inside `inst.dir` so `replace_all` performs a same-filesystem atomic rename.
+    let stage = tempfile::Builder::new()
+        .prefix(".blirp-local-update-")
+        .tempdir_in(&inst.dir)
+        .with_context(|| format!("create a staging folder in {}", inst.dir.display()))?;
+    let staged_bin = stage.path().join(install::CLI_FILES[0]);
+    std::fs::copy(&candidate, &staged_bin)
+        .with_context(|| format!("copy {} to {}", candidate.display(), staged_bin.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    // Back up the currently installed binary before touching the running daemon.
+    let backup = install::save_rollback_backup(&inst)?;
+    println!(
+        "Backed up current blirp {} ({}) for rollback.",
+        backup.version,
+        &backup.sha256[..backup.sha256.len().min(7)]
+    );
+
+    let was_running = crate::daemon::running_daemon(paths).await.is_some();
+    if was_running {
+        super::lifecycle::stop(paths).await?;
+    }
+    let moves = vec![(staged_bin, installed_bin.clone())];
+    let replaced = install::replace_all(&moves, || {
+        inst.receipt.version = candidate_ver.clone();
+        inst.save()
+    });
+    let restarted = if was_running {
+        super::lifecycle::start_daemon(paths, &installed_bin)
+            .await
+            .map(|(info, by_service)| {
+                println!(
+                    "Daemon started again (pid {}{}).",
+                    info.pid,
+                    if by_service {
+                        ", by the autostart service"
+                    } else {
+                        ""
+                    }
+                );
+            })
+    } else {
+        Ok(())
+    };
+    if let Err(e) = replaced {
+        if let Err(r) = restarted {
+            eprintln!("blirp: the daemon did not start again: {r:#}");
+        }
+        return Err(e.context(format!(
+            "installing local build {target_label} failed; previous binary stayed installed"
+        )));
+    }
+    progress.installed = true;
+    println!("Installed local build {target_label}");
+    super::skills::refresh_after_update(&installed_bin);
+    restarted.map_err(|e| {
+        e.context(format!(
+            "local build {target_label} is installed, but the daemon did not start again \
+             (start it with `blirp start`)"
+        ))
+    })
+}
+
+/// Restore the verified previous binary saved before the last local install.
+async fn run_rollback(paths: &Paths, progress: &mut Progress) -> anyhow::Result<()> {
+    let Some(mut inst) = install::find_installed_for_local()? else {
+        bail!("no script-installed blirp receipt was found");
+    };
+    let (backup_bin, meta) = install::verify_rollback_backup(&inst.dir)?;
+    let target_label = format!("{} (rollback)", meta.version);
+    progress.target = Some(target_label.clone());
+
+    let installed_bin = inst.dir.join(install::CLI_FILES[0]);
+    let stage = tempfile::Builder::new()
+        .prefix(".blirp-rollback-")
+        .tempdir_in(&inst.dir)
+        .with_context(|| format!("create a staging folder in {}", inst.dir.display()))?;
+    let staged_bin = stage.path().join(install::CLI_FILES[0]);
+    std::fs::copy(&backup_bin, &staged_bin)
+        .with_context(|| format!("copy {} to {}", backup_bin.display(), staged_bin.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let was_running = crate::daemon::running_daemon(paths).await.is_some();
+    if was_running {
+        super::lifecycle::stop(paths).await?;
+    }
+    let moves = vec![(staged_bin, installed_bin.clone())];
+    let replaced = install::replace_all(&moves, || {
+        inst.receipt.version = meta.version.clone();
+        inst.save()
+    });
+    let restarted = if was_running {
+        super::lifecycle::start_daemon(paths, &installed_bin)
+            .await
+            .map(|(info, by_service)| {
+                println!(
+                    "Daemon started again (pid {}{}).",
+                    info.pid,
+                    if by_service {
+                        ", by the autostart service"
+                    } else {
+                        ""
+                    }
+                );
+            })
+    } else {
+        Ok(())
+    };
+    if let Err(e) = replaced {
+        if let Err(r) = restarted {
+            eprintln!("blirp: the daemon did not start again: {r:#}");
+        }
+        return Err(e.context(format!(
+            "rolling back to {target_label} failed; current binary stayed installed"
+        )));
+    }
+    progress.installed = true;
+    println!("Rolled back blirp to {target_label}");
+    super::skills::refresh_after_update(&installed_bin);
+    restarted.map_err(|e| {
+        e.context(format!(
+            "rolled back to {target_label}, but the daemon did not start again \
+             (start it with `blirp start`)"
+        ))
+    })
 }
 
 /// Download, verify and install `release` (`target`) over this

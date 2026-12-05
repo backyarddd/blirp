@@ -146,11 +146,18 @@ enum Command {
     /// Update blirp (and the desktop app installed with it) to the latest release.
     Update {
         /// Only check: exit 0 when up to date, 10 when an update is available.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["from_local", "rollback"])]
         check: bool,
         /// Install this version instead of the latest (allows downgrades).
-        #[arg(long, value_name = "X.Y.Z")]
+        #[arg(long, value_name = "X.Y.Z", conflicts_with_all = ["from_local", "rollback"])]
         version: Option<String>,
+        /// Install a locally built blirp binary (path to repo root, target/release, or binary)
+        /// after pre-flight validation and backing up the current binary for rollback.
+        #[arg(long, value_name = "PATH", conflicts_with = "rollback")]
+        from_local: Option<std::path::PathBuf>,
+        /// Roll back to the previous binary saved before the last local install.
+        #[arg(long)]
+        rollback: bool,
     },
     /// Remove blirp: stops the daemon, removes autostart, agent hooks, blirp's
     /// skills and the installed files. Your data in ~/.blirp stays unless --purge.
@@ -328,7 +335,12 @@ async fn run(cmd: Command, paths: Paths) -> anyhow::Result<ExitCode> {
         Command::Service { cmd } => service::run(&cmd, &paths).await,
         Command::Worktrees(worktrees::WorktreesCommand::Prune) => worktrees::prune(&paths).await,
         Command::App => install::launch(&paths).await,
-        Command::Update { check, version } => install::update(&paths, check, version).await,
+        Command::Update {
+            check,
+            version,
+            from_local,
+            rollback,
+        } => install::update(&paths, check, version, from_local, rollback).await,
         Command::Uninstall { purge, yes } => install::uninstall(&paths, purge, yes).await,
         // Dispatched synchronously in `main` before the runtime starts.
         Command::Hook { .. }

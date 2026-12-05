@@ -658,6 +658,44 @@ pub struct UpdateStatus {
     /// The last `blirp update` that tried to install a release on this
     /// machine (from the Update now button or a terminal).
     pub last_update: Option<UpdateOutcome>,
+    /// Optional local dev build status when `[update] local_path` is set or a
+    /// local rollback backup exists (loopback-only).
+    #[serde(default)]
+    pub local_build: Option<LocalBuildStatus>,
+}
+
+/// Status of a local build configured for safe pre-release testing and rollback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LocalBuildStatus {
+    /// Configured path in `[update] local_path`, if any.
+    pub configured_path: Option<String>,
+    /// Resolved candidate binary path (`target/release/blirp[.exe]` or file path).
+    pub binary_path: Option<String>,
+    /// Whether the resolved candidate binary exists on disk.
+    pub exists: bool,
+    /// Version reported by the candidate binary (`--version`), if readable.
+    pub version: Option<String>,
+    /// File modified timestamp of the candidate binary (unix ms).
+    pub modified_at: Option<i64>,
+    /// SHA-256 hex digest of the candidate binary.
+    pub sha256: Option<String>,
+    /// SHA-256 hex digest of the currently installed/running binary.
+    pub running_sha256: Option<String>,
+    /// True when the candidate exists and its SHA-256 differs from the running binary.
+    pub ready: bool,
+    /// Whether a verified backup exists to roll back to.
+    pub can_rollback: bool,
+    /// Version recorded in the rollback backup, if any.
+    pub rollback_version: Option<String>,
+    /// Timestamp when the rollback backup was captured (unix ms).
+    pub rollback_at: Option<i64>,
+}
+
+/// `POST /api/update/local-path`: configure or clear `[update] local_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SetLocalBuildPathRequest {
+    pub path: Option<String>,
 }
 
 /// One run of `blirp update` (not `--check`), a line of `logs/update.log`.
@@ -2617,7 +2655,7 @@ mod tests {
             MemoryPart, IntegrationState, InjectMode, CloneState,
             Machine, MachineInfo, Project, ProjectPath, Session, Event, Record, Brief, WikiPage, Suggestion,
             BriefProposal, RecordProposal, WikiProposal, Resource, Device,
-            ErrorBody, ErrorDetail, Health, UpdateStatus, UpdateOutcome, ProjectPathInfo, ProjectSummary, CreateProject,
+            ErrorBody, ErrorDetail, Health, UpdateStatus, UpdateOutcome, LocalBuildStatus, SetLocalBuildPathRequest, ProjectPathInfo, ProjectSummary, CreateProject,
             PatchProject, MergeProject, AddProjectFolder, RemoveProjectFolder, MoveSession, ProjectMemory, PutBrief, RevertBrief, CreateRecord,
             PatchRecord, CreateWikiPage, PutWikiPage, RenameWikiPage, CreateResource, PatchResource,
             GitStatusEntry, GitStatus, GitDiff, FileEntry, DirListing, FileContent, SessionsPage, SessionDetail,

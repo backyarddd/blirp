@@ -3,6 +3,8 @@ import type { UpdateStatus } from './api/types.gen';
 
 /** localStorage key: the release whose banner this browser dismissed. */
 export const DISMISSED_KEY = 'blirp.update.dismissed';
+/** localStorage key: the local build SHA whose banner this browser dismissed. */
+export const LOCAL_DISMISSED_KEY = 'blirp.update.local_dismissed';
 
 /**
  * The release the banner offers: an available one this browser has not dismissed. Dismissing
@@ -11,6 +13,32 @@ export const DISMISSED_KEY = 'blirp.update.dismissed';
 export function bannerVersion(status: UpdateStatus | null, dismissed: string | null): string | null {
   if (!status?.available || !status.latest) return null;
   return status.latest === dismissed ? null : status.latest;
+}
+
+/**
+ * Short SHA-256 of a ready local dev build when it differs from the running binary and has not
+ * been dismissed. Rebuilding produces a new SHA, which surfaces the banner again automatically.
+ */
+export function localBannerSha(status: UpdateStatus | null, dismissedSha: string | null): string | null {
+  const lb = status?.local_build;
+  if (!lb || !lb.ready || !lb.sha256) return null;
+  return lb.sha256 === dismissedSha ? null : lb.sha256;
+}
+
+export function readLocalDismissed(storage: () => Storage | null = () => localStorage): string | null {
+  try {
+    return storage()?.getItem(LOCAL_DISMISSED_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalDismissed(sha: string, storage: () => Storage | null = () => localStorage): void {
+  try {
+    storage()?.setItem(LOCAL_DISMISSED_KEY, sha);
+  } catch (e) {
+    console.warn('blirp: could not remember the dismissed local build', e);
+  }
 }
 
 /** Storage can be unavailable (private mode, blocked site data): then nothing was dismissed. */

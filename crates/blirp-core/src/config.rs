@@ -223,11 +223,18 @@ impl Default for PortalConfig {
 pub struct UpdateConfig {
     /// Ask GitHub once a day whether a newer release exists (`GET /api/update`).
     pub check: bool,
+    /// Optional local source checkout, release folder, or binary path for testing
+    /// local builds before releasing on GitHub (loopback-only).
+    #[serde(default)]
+    pub local_path: Option<String>,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { check: true }
+        Self {
+            check: true,
+            local_path: None,
+        }
     }
 }
 

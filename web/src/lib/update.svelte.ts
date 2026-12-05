@@ -11,11 +11,14 @@ import {
   clearPending,
   desktopVersion,
   loadPending,
+  localBannerSha,
   readDismissed,
+  readLocalDismissed,
   savePending,
   restartStep,
   staleNotice,
   writeDismissed,
+  writeLocalDismissed,
   type Probe,
 } from './update';
 
@@ -44,7 +47,9 @@ class UpdateState {
   /** The release being installed. */
   target: string | null = $state(null);
   #dismissed: string | null = $state(readDismissed());
+  #localDismissed: string | null = $state(readLocalDismissed());
   banner: string | null = $derived(bannerVersion(this.status, this.#dismissed));
+  localBanner: string | null = $derived(localBannerSha(this.status, this.#localDismissed));
   /**
    * The daemon was updated past what shows it: relaunch the desktop app, or reload this page.
    * Recomputed when health changes (sessionStorage is read then, after main.ts filled it).
@@ -100,6 +105,25 @@ class UpdateState {
     writeDismissed(v);
   }
 
+  dismissLocal(): void {
+    const sha = this.status?.local_build?.sha256;
+    if (!sha) return;
+    this.#localDismissed = sha;
+    writeLocalDismissed(sha);
+  }
+
+  async setLocalPath(path: string | null): Promise<boolean> {
+    try {
+      this.status = await api.updateSetLocalPath({ path });
+      this.loadError = null;
+      return true;
+    } catch (e) {
+      app.noteForbidden(e);
+      app.toast(`Could not save local build path: ${errorMessage(e)}`);
+      return false;
+    }
+  }
+
   /** "Update now" (local clients of a script install), after a confirmation. */
   async updateNow(): Promise<void> {
     const version = this.status?.latest;
@@ -110,10 +134,43 @@ class UpdateState {
       confirm: 'Update now',
     });
     if (!ok) return;
+    await this.#beginApply(version, () => api.updateApply());
+  }
+
+  /** "Install local build": validates, backs up current binary, installs local build and restarts. */
+  async applyLocal(): Promise<void> {
+    const lb = this.status?.local_build;
+    if (!lb?.exists || this.starting || this.phase === 'updating') return;
+    const shortSha = lb.sha256 ? lb.sha256.slice(0, 7) : 'local';
+    const label = lb.version ? `${lb.version} (${shortSha})` : `local build (${shortSha})`;
+    const ok = await dialogs.confirm({
+      title: `Install local build ${label}?`,
+      body: 'Your current blirp binary will be backed up for one-click rollback. The daemon restarts, so running sessions end (you can resume them).',
+      confirm: 'Install local build',
+    });
+    if (!ok) return;
+    await this.#beginApply(label, () => api.updateApplyLocal());
+  }
+
+  /** "Roll back": restores the verified backup saved before the last local install. */
+  async rollback(): Promise<void> {
+    const lb = this.status?.local_build;
+    if (!lb?.can_rollback || this.starting || this.phase === 'updating') return;
+    const label = lb.rollback_version ? `${lb.rollback_version} (rollback)` : 'previous build';
+    const ok = await dialogs.confirm({
+      title: `Roll back blirp to ${lb.rollback_version ?? 'previous version'}?`,
+      body: 'Verifies the saved backup checksum, restores the previous binary, and restarts the daemon.',
+      confirm: 'Roll back',
+    });
+    if (!ok) return;
+    await this.#beginApply(label, () => api.updateRollback());
+  }
+
+  async #beginApply(target: string, trigger: () => Promise<void>): Promise<void> {
     const before = this.status?.last_update?.finished_at ?? null;
     this.starting = true;
     try {
-      await api.updateApply();
+      await trigger();
     } catch (e) {
       app.noteForbidden(e);
       app.toast(`Could not start the update: ${errorMessage(e)}`);
@@ -122,9 +179,9 @@ class UpdateState {
       this.starting = false;
     }
     this.failure = null;
-    this.target = version;
+    this.target = target;
     this.phase = 'updating';
-    savePending({ before, target: version, startedAt: Date.now() }, windowStorage);
+    savePending({ before, target, startedAt: Date.now() }, windowStorage);
     void this.#waitForRestart(before);
   }
 

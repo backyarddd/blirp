@@ -57,6 +57,27 @@
       <X size={14} />
     </button>
   </div>
+{:else if updates.localBanner && status?.local_build && status.self_update && app.local}
+  <div class="update-banner local" role="status" data-testid="local-update-banner">
+    <span>
+      <strong>Local build ready</strong>
+      <span class="mono">({status.local_build.version ?? status.current} · {updates.localBanner.slice(0, 7)})</span>
+    </span>
+    <button type="button" class="btn sm primary" onclick={() => updates.applyLocal()} disabled={updates.starting}>
+      {updates.starting ? 'Starting…' : 'Install local build'}
+    </button>
+    <a class="btn sm ghost" href={href.settings('about')}>Details</a>
+    <span class="spacer"></span>
+    <button
+      type="button"
+      class="icon-btn sm"
+      aria-label="Dismiss"
+      title="Hide until you rebuild"
+      onclick={() => updates.dismissLocal()}
+    >
+      <X size={14} />
+    </button>
+  </div>
 {/if}
 
 <style>
@@ -72,6 +93,9 @@
   }
   .update-banner.bad {
     background: var(--waiting-bg);
+  }
+  .update-banner.local {
+    background: var(--working-bg);
   }
   @media (max-width: 720px) {
     .update-banner {

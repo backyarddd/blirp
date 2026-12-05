@@ -71,6 +71,7 @@ import type {
   SessionMcpOverview,
   SessionStatus,
   SessionsPage,
+  SetLocalBuildPathRequest,
   SetProviderSecret,
   SettingsPatch,
   SettingsView,
@@ -229,6 +230,13 @@ export const api = {
   updateCheck: () => request<UpdateStatus>('POST', '/api/update/check'),
   /** 202: the updater runs and restarts the daemon; loopback listener only (404 on the portal). */
   updateApply: () => request<void>('POST', '/api/update/apply'),
+  /** Configure or clear `[update] local_path` (loopback-only, admin). */
+  updateSetLocalPath: (body: SetLocalBuildPathRequest) =>
+    request<UpdateStatus>('POST', '/api/update/local-path', body),
+  /** 202: validate, back up current binary, install local build and restart daemon (loopback-only). */
+  updateApplyLocal: () => request<void>('POST', '/api/update/apply-local'),
+  /** 202: verify saved backup, restore previous binary and restart daemon (loopback-only). */
+  updateRollback: () => request<void>('POST', '/api/update/rollback'),
   machines: {
     list: () => request<MachineInfo[]>('GET', '/api/machines'),
     revoke: (id: string) => request<void>('DELETE', `/api/machines/${enc(id)}`),

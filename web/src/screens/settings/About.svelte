@@ -1,5 +1,7 @@
 <script lang="ts">
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Wrench from '@lucide/svelte/icons/wrench';
   import { api } from '../../lib/api/client';
   import { app } from '../../lib/app.svelte';
   import { dialogs } from '../../lib/dialogs.svelte';
@@ -7,13 +9,38 @@
   import { formatDateTime, formatRelative } from '../../lib/time';
 
   let stopping = $state(false);
+  let savingLocalPath = $state(false);
+  let localPathDraft = $state('');
+  let localPathInitialized = $state(false);
   const update = $derived(updates.status);
   const last = $derived(update?.last_update ?? null);
+  const localBuild = $derived(update?.local_build ?? null);
 
   // Fresh when the page opens; the daemon answers from its cache.
   $effect(() => {
     void updates.refresh();
   });
+
+  $effect(() => {
+    if (!localPathInitialized && update) {
+      localPathDraft = update.local_build?.configured_path ?? '';
+      localPathInitialized = true;
+    }
+  });
+
+  async function saveLocalPath(): Promise<void> {
+    if (savingLocalPath) return;
+    savingLocalPath = true;
+    try {
+      const trimmed = localPathDraft.trim();
+      const ok = await updates.setLocalPath(trimmed ? trimmed : null);
+      if (ok) {
+        app.toast(trimmed ? 'Local build path saved' : 'Local build path cleared', 'info');
+      }
+    } finally {
+      savingLocalPath = false;
+    }
+  }
 
   async function shutdown(): Promise<void> {
     const confirmed = await dialogs.confirm({
@@ -154,6 +181,111 @@
   </div>
 </section>
 
+{#if app.local && app.admin}
+  <section class="card panel-pad" data-testid="about-local-build">
+    <div class="card-head">
+      <div class="row wrap">
+        <Wrench size={14} class="faint" aria-hidden="true" />
+        <h2 class="h">Local dev build</h2>
+        {#if localBuild?.ready}
+          <span class="badge accent">Ready to install</span>
+        {:else if localBuild?.exists}
+          <span class="badge ok">Matches installed</span>
+        {:else if localBuild?.configured_path}
+          <span class="badge">Not built yet</span>
+        {/if}
+      </div>
+      <button type="button" class="btn sm" onclick={() => updates.refresh()} disabled={updates.checking}>
+        <RefreshCw size={12} aria-hidden="true" />Refresh
+      </button>
+    </div>
+
+    <div class="update-body">
+      <p class="hint m0">
+        Point to your local blirp checkout or <code>target/release/blirp</code> binary to safely install pre-release builds with automatic backup and one-click rollback. Run <code>scripts/local-stage.ps1 -Sandbox</code> to preview in isolation first.
+      </p>
+
+      <form
+        class="local-path-row"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void saveLocalPath();
+        }}
+      >
+        <input
+          type="text"
+          class="input sm mono"
+          bind:value={localPathDraft}
+          placeholder="C:\Users\you\blirp (repo root or binary path)"
+          aria-label="Local build path"
+          spellcheck="false"
+        />
+        <button type="submit" class="btn sm" disabled={savingLocalPath}>
+          {savingLocalPath ? 'Saving…' : 'Save'}
+        </button>
+      </form>
+
+      {#if localBuild?.binary_path}
+        <div class="facts-grid local-facts">
+          <div class="fact-tile">
+            <span class="fact-k">Candidate binary</span>
+            <span class="fact-v mono small-v">{localBuild.binary_path}</span>
+          </div>
+          <div class="fact-tile">
+            <span class="fact-k">Candidate build</span>
+            <span class="fact-v mono small-v">
+              {#if localBuild.exists}
+                {localBuild.version ?? 'unverified'} · {localBuild.sha256 ? localBuild.sha256.slice(0, 7) : '?'}
+                {#if localBuild.modified_at}
+                  <span class="faint"> ({formatRelative(localBuild.modified_at)})</span>
+                {/if}
+              {:else}
+                Not found — run <code>scripts/local-stage.ps1</code>
+              {/if}
+            </span>
+          </div>
+        </div>
+      {/if}
+
+      <div class="row wrap">
+        {#if update?.self_update && localBuild?.exists}
+          <button
+            type="button"
+            class="btn primary"
+            onclick={() => updates.applyLocal()}
+            disabled={updates.starting || updates.phase === 'updating'}
+          >
+            {updates.phase === 'updating'
+              ? 'Installing…'
+              : localBuild.ready
+                ? 'Install local build'
+                : 'Reinstall local build'}
+          </button>
+        {/if}
+
+        {#if update?.self_update && localBuild?.can_rollback}
+          <button
+            type="button"
+            class="btn"
+            onclick={() => updates.rollback()}
+            disabled={updates.starting || updates.phase === 'updating'}
+            title={localBuild.rollback_at ? `Backup from ${formatDateTime(localBuild.rollback_at)}` : 'Restore previous binary'}
+          >
+            <RotateCcw size={13} aria-hidden="true" />
+            Roll back to {localBuild.rollback_version ?? 'previous'}
+          </button>
+        {/if}
+      </div>
+
+      {#if localBuild?.can_rollback && localBuild.rollback_at}
+        <p class="hint m0">
+          Verified rollback backup: <strong>{localBuild.rollback_version ?? 'previous'}</strong> (saved {formatDateTime(localBuild.rollback_at)}).
+        </p>
+      {/if}
+    </div>
+  </section>
+{/if}
+
 {#if app.local}
   <section class="card panel-pad danger-card">
     <div class="daemon-row">
@@ -229,6 +361,21 @@
   .badge.ok {
     background: var(--completed-bg);
     color: var(--completed);
+  }
+  .local-path-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .local-path-row input {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .local-facts {
+    margin: 4px 0;
+  }
+  .small-v {
+    font-size: 12px;
   }
   .danger-card {
     border-color: color-mix(in srgb, var(--danger) 35%, var(--border));

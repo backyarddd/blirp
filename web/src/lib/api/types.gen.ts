@@ -275,7 +275,12 @@ error: string | null,
  * The last `blirp update` that tried to install a release on this
  * machine (from the Update now button or a terminal).
  */
-last_update: UpdateOutcome | null, };
+last_update: UpdateOutcome | null, 
+/**
+ * Optional local dev build status when `[update] local_path` is set or a
+ * local rollback backup exists (loopback-only).
+ */
+local_build: LocalBuildStatus | null, };
 
 /**
  * One run of `blirp update` (not `--check`), a line of `logs/update.log`.
@@ -306,6 +311,60 @@ error: string | null,
  * Unix ms.
  */
 finished_at: number, };
+
+/**
+ * Status of a local build configured for safe pre-release testing and rollback.
+ */
+export type LocalBuildStatus = { 
+/**
+ * Configured path in `[update] local_path`, if any.
+ */
+configured_path: string | null, 
+/**
+ * Resolved candidate binary path (`target/release/blirp[.exe]` or file path).
+ */
+binary_path: string | null, 
+/**
+ * Whether the resolved candidate binary exists on disk.
+ */
+exists: boolean, 
+/**
+ * Version reported by the candidate binary (`--version`), if readable.
+ */
+version: string | null, 
+/**
+ * File modified timestamp of the candidate binary (unix ms).
+ */
+modified_at: number | null, 
+/**
+ * SHA-256 hex digest of the candidate binary.
+ */
+sha256: string | null, 
+/**
+ * SHA-256 hex digest of the currently installed/running binary.
+ */
+running_sha256: string | null, 
+/**
+ * True when the candidate exists and its SHA-256 differs from the running binary.
+ */
+ready: boolean, 
+/**
+ * Whether a verified backup exists to roll back to.
+ */
+can_rollback: boolean, 
+/**
+ * Version recorded in the rollback backup, if any.
+ */
+rollback_version: string | null, 
+/**
+ * Timestamp when the rollback backup was captured (unix ms).
+ */
+rollback_at: number | null, };
+
+/**
+ * `POST /api/update/local-path`: configure or clear `[update] local_path`.
+ */
+export type SetLocalBuildPathRequest = { path: string | null, };
 
 export type ProjectPathInfo = { machine_id: string, path: string, git_remote: string | null, 
 /**
@@ -1791,7 +1850,12 @@ export type UpdateConfig = {
 /**
  * Ask GitHub once a day whether a newer release exists (`GET /api/update`).
  */
-check: boolean, };
+check: boolean, 
+/**
+ * Optional local source checkout, release folder, or binary path for testing
+ * local builds before releasing on GitHub (loopback-only).
+ */
+local_path: string | null, };
 
 /**
  * Project file sync through the hub (docs/project-files.md).

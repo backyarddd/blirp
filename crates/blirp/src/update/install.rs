@@ -17,7 +17,17 @@
 //!   `${XDG_DATA_HOME:-~/.local/share}/blirp/install.json`.
 
 use anyhow::{Context as _, bail};
+use sha2::{Digest as _, Sha256};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+pub const BACKUP_DIR: &str = "backups";
+pub const ROLLBACK_META: &str = "rollback.json";
+pub const ROLLBACK_BIN: &str = if cfg!(windows) {
+    "blirp.prev.exe"
+} else {
+    "blirp.prev"
+};
 
 pub const RECEIPT: &str = "install.json";
 /// Lines the install script adds to a shell startup file end with this.
@@ -129,6 +139,244 @@ pub fn installed() -> anyhow::Result<Option<Installed>> {
         receipt_path,
         dir: dir.to_path_buf(),
     }))
+}
+
+/// Locate the script-installed blirp even when invoked from a dev checkout binary
+/// (e.g. `target/release/blirp update --from-local target/release/blirp`).
+pub fn find_installed_for_local() -> anyhow::Result<Option<Installed>> {
+    if let Some(inst) = installed()? {
+        return Ok(Some(inst));
+    }
+    let fallback_dir = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("blirp"))
+    } else {
+        data_home().map(|d| d.join("blirp"))
+    };
+    let Some(dir) = fallback_dir else {
+        return Ok(None);
+    };
+    let Some((receipt, receipt_path)) = read_receipt(&dir)? else {
+        return Ok(None);
+    };
+    let Ok(canon_dir) = dunce::canonicalize(&receipt.install_dir) else {
+        return Ok(None);
+    };
+    if !canon_dir.join(CLI_FILES[0]).is_file() {
+        return Ok(None);
+    }
+    Ok(Some(Installed {
+        receipt,
+        receipt_path,
+        dir: canon_dir,
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RollbackMeta {
+    pub version: String,
+    pub sha256: String,
+    pub backed_up_at: i64,
+}
+
+/// Resolve a configured local path (repo root, `target/release` directory, or
+/// direct binary file) to the candidate `blirp[.exe]` path.
+pub fn resolve_local_candidate(input: &Path) -> PathBuf {
+    let bin_name = CLI_FILES[0];
+    if input.is_file() {
+        return input.to_path_buf();
+    }
+    let direct = input.join(bin_name);
+    if direct.is_file() {
+        return direct;
+    }
+    let release = input.join("target").join("release").join(bin_name);
+    if release.is_file() {
+        return release;
+    }
+    // If the input already ends with `release` or `debug`, point directly at its binary;
+    // otherwise assume repo root and point at `target/release/blirp[.exe]`.
+    let tail = input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if matches!(tail, "release" | "debug") {
+        direct
+    } else {
+        release
+    }
+}
+
+/// Compute lowercase hex SHA-256 of a file using streaming reads.
+pub fn file_sha256(path: &Path) -> anyhow::Result<String> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify that `candidate` is an executable blirp binary by running `--version`.
+/// Returns the reported version string (e.g. `"0.5.6"`).
+pub fn validate_candidate_binary(candidate: &Path) -> anyhow::Result<String> {
+    if !candidate.is_file() {
+        bail!("candidate binary not found at {}", candidate.display());
+    }
+    let out = blirp_core::process::command(candidate)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("execute {} --version", candidate.display()))?;
+    if !out.status.success() {
+        bail!(
+            "{} --version exited with {}: {}",
+            candidate.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().next().unwrap_or("").trim();
+    let ver = line
+        .strip_prefix("blirp ")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .with_context(|| {
+            format!(
+                "unexpected --version output from {}: {line:?}",
+                candidate.display()
+            )
+        })?;
+    Ok(ver.to_string())
+}
+
+/// Snapshot the currently installed `blirp[.exe]` into `<install_dir>/backups/`
+/// so a local dev build can be rolled back atomically in one click.
+pub fn save_rollback_backup(inst: &Installed) -> anyhow::Result<RollbackMeta> {
+    let current_bin = inst.dir.join(CLI_FILES[0]);
+    if !current_bin.is_file() {
+        bail!("installed binary missing at {}", current_bin.display());
+    }
+    let backups = inst.dir.join(BACKUP_DIR);
+    std::fs::create_dir_all(&backups).with_context(|| format!("create {}", backups.display()))?;
+    let dst_bin = backups.join(ROLLBACK_BIN);
+    let tmp_bin = backups.join(format!("{ROLLBACK_BIN}.tmp"));
+    std::fs::copy(&current_bin, &tmp_bin)
+        .with_context(|| format!("copy {} to {}", current_bin.display(), tmp_bin.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp_bin, &dst_bin)
+        .with_context(|| format!("move {} to {}", tmp_bin.display(), dst_bin.display()))?;
+    let sha256 = file_sha256(&dst_bin)?;
+    let version =
+        validate_candidate_binary(&dst_bin).unwrap_or_else(|_| inst.receipt.version.clone());
+    let meta = RollbackMeta {
+        version,
+        sha256,
+        backed_up_at: blirp_core::now_ms(),
+    };
+    let meta_path = backups.join(ROLLBACK_META);
+    let tmp_meta = backups.join(format!("{ROLLBACK_META}.tmp"));
+    let text = serde_json::to_string_pretty(&meta)?;
+    std::fs::write(&tmp_meta, text + "\n")
+        .and_then(|()| std::fs::rename(&tmp_meta, &meta_path))
+        .with_context(|| format!("write {}", meta_path.display()))?;
+    Ok(meta)
+}
+
+pub fn read_rollback_meta(install_dir: &Path) -> Option<RollbackMeta> {
+    let backups = install_dir.join(BACKUP_DIR);
+    let bin = backups.join(ROLLBACK_BIN);
+    if !bin.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(backups.join(ROLLBACK_META)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Verify backup integrity (SHA-256 + `--version`) before restoring it.
+pub fn verify_rollback_backup(install_dir: &Path) -> anyhow::Result<(PathBuf, RollbackMeta)> {
+    let backups = install_dir.join(BACKUP_DIR);
+    let bin = backups.join(ROLLBACK_BIN);
+    let meta_path = backups.join(ROLLBACK_META);
+    if !bin.is_file() || !meta_path.is_file() {
+        bail!("no local rollback backup found in {}", backups.display());
+    }
+    let text = std::fs::read_to_string(&meta_path)
+        .with_context(|| format!("read {}", meta_path.display()))?;
+    let meta: RollbackMeta =
+        serde_json::from_str(&text).with_context(|| format!("parse {}", meta_path.display()))?;
+    let actual_sha = file_sha256(&bin)?;
+    if !actual_sha.eq_ignore_ascii_case(&meta.sha256) {
+        bail!(
+            "rollback backup checksum mismatch (expected {}, got {})",
+            meta.sha256,
+            actual_sha
+        );
+    }
+    let _ = validate_candidate_binary(&bin)?;
+    Ok((bin, meta))
+}
+
+/// Inspect the configured local dev build and rollback backup state for `GET /api/update`.
+pub fn inspect_local_build(
+    configured: Option<&str>,
+    running_exe: &Path,
+    install_dir: Option<&Path>,
+) -> Option<blirp_core::model::LocalBuildStatus> {
+    let configured_trimmed = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let rollback = install_dir.and_then(read_rollback_meta);
+    if configured_trimmed.is_none() && rollback.is_none() {
+        return None;
+    }
+    let running_sha256 = file_sha256(running_exe).ok();
+    let candidate = configured_trimmed
+        .as_deref()
+        .map(|p| resolve_local_candidate(Path::new(p)));
+    let exists = candidate.as_ref().is_some_and(|p| p.is_file());
+    let modified_at = candidate
+        .as_ref()
+        .filter(|_| exists)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let sha256 = candidate
+        .as_ref()
+        .filter(|_| exists)
+        .and_then(|p| file_sha256(p).ok());
+    let version = candidate
+        .as_ref()
+        .filter(|_| exists)
+        .and_then(|p| validate_candidate_binary(p).ok());
+    let ready = exists && sha256.is_some() && running_sha256.as_ref() != sha256.as_ref();
+
+    Some(blirp_core::model::LocalBuildStatus {
+        configured_path: configured_trimmed,
+        binary_path: candidate.map(|p| p.display().to_string()),
+        exists,
+        version,
+        modified_at,
+        sha256,
+        running_sha256,
+        ready,
+        can_rollback: rollback.is_some(),
+        rollback_version: rollback.as_ref().map(|r| r.version.clone()),
+        rollback_at: rollback.as_ref().map(|r| r.backed_up_at),
+    })
 }
 
 /// Whether `blirp update` (run from the installed CLI) replaces the running
@@ -785,5 +1033,51 @@ mod tests {
             "bin"
         );
         assert!(extract(&root.path().join("missing.tar.gz"), &out).is_err());
+    }
+
+    #[test]
+    fn resolve_local_candidate_handles_repo_release_and_file() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = CLI_FILES[0];
+        let release_dir = root.path().join("target").join("release");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        let built = release_dir.join(bin);
+
+        // Before the file exists: repo root resolves to target/release/blirp[.exe]
+        assert_eq!(resolve_local_candidate(root.path()), built);
+        assert_eq!(resolve_local_candidate(&release_dir), built);
+
+        // Once built: repo root, release dir, and direct file all resolve to built
+        std::fs::write(&built, "fake-binary").unwrap();
+        assert_eq!(resolve_local_candidate(root.path()), built);
+        assert_eq!(resolve_local_candidate(&release_dir), built);
+        assert_eq!(resolve_local_candidate(&built), built);
+    }
+
+    #[test]
+    fn rollback_backup_verifies_sha_and_rejects_tampering() {
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join(BACKUP_DIR);
+        std::fs::create_dir_all(&backups).unwrap();
+        let bin = backups.join(ROLLBACK_BIN);
+        std::fs::write(&bin, "binary-bytes").unwrap();
+        let sha = file_sha256(&bin).unwrap();
+        let meta = RollbackMeta {
+            version: "0.5.6".to_string(),
+            sha256: sha,
+            backed_up_at: 1_700_000_000_000,
+        };
+        std::fs::write(
+            backups.join(ROLLBACK_META),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(read_rollback_meta(root.path()), Some(meta));
+
+        // Tamper with the backup binary -> verify_rollback_backup rejects on checksum mismatch.
+        std::fs::write(&bin, "tampered").unwrap();
+        let err = verify_rollback_backup(root.path()).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err:#}");
     }
 }
