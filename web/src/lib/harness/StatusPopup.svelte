@@ -8,13 +8,7 @@
   import Plug from '@lucide/svelte/icons/plug';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Sparkles from '@lucide/svelte/icons/sparkles';
-  import { api, errorMessage } from '../api/client';
-  import type {
-    ProviderQuota,
-    ProvidersOverview,
-    Session,
-    UsageSummary,
-  } from '../api/types.gen';
+  import type { ProvidersOverview, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
   import { copyText } from '../manage';
   import {
@@ -24,6 +18,13 @@
     permissionLabel,
     type HarnessStreamStore,
   } from './stream.svelte';
+  import {
+    clampQuotaPct,
+    formatQuotaReset,
+    quotaMaxPct,
+    quotaTone,
+    usageStore,
+  } from './usage.svelte';
 
   interface Props {
     session: Session;
@@ -50,10 +51,11 @@
   }: Props = $props();
 
   let tab: 'overview' | 'cost' = $state('overview');
-  let usage: UsageSummary | null = $state.raw(null);
-  let loadingUsage = $state(false);
-  let usageError: string | null = $state(null);
   let rootEl: HTMLDivElement | undefined = $state();
+
+  const usage = $derived(usageStore.summary);
+  const loadingUsage = $derived(usageStore.loading);
+  const usageError = $derived(usageStore.error);
 
   $effect(() => {
     tab = initialTab;
@@ -63,31 +65,32 @@
     rootEl?.focus();
   });
 
-  async function loadUsage(): Promise<void> {
-    if (loadingUsage) return;
-    loadingUsage = true;
-    usageError = null;
-    try {
-      usage = await api.usage();
-    } catch (e) {
-      usageError = errorMessage(e);
-    } finally {
-      loadingUsage = false;
-    }
-  }
-
   $effect(() => {
-    void loadUsage();
+    void usageStore.refresh(false);
   });
 
   const activeProviderId = $derived(stream.providerId || session.provider_id || '');
   const activeModelId = $derived(stream.modelId || session.model_id || '');
   const activeProvider = $derived(overview?.providers.find((p) => p.id === activeProviderId) ?? null);
   const activeModel = $derived(activeProvider?.models.find((m) => m.model_id === activeModelId) ?? null);
+  const effectiveContextLimit = $derived(stream.contextLimit || activeModel?.context_limit || 0);
+
+  const activeQuotaProviderId = $derived(
+    usageStore.quotaForProvider(activeProviderId)?.provider_id ?? null,
+  );
+  const orderedQuotas = $derived.by(() => {
+    const list = usageStore.quotas;
+    if (!activeQuotaProviderId) return list;
+    return [...list].sort((a, b) => {
+      if (a.provider_id === activeQuotaProviderId) return -1;
+      if (b.provider_id === activeQuotaProviderId) return 1;
+      return 0;
+    });
+  });
 
   const contextPct = $derived.by(() => {
-    if (stream.contextLimit <= 0) return 0;
-    return clampPercent((stream.contextUsed / stream.contextLimit) * 100);
+    if (effectiveContextLimit <= 0) return 0;
+    return clampQuotaPct((stream.contextUsed / effectiveContextLimit) * 100);
   });
 
   const contextTone: 'ok' | 'warn' | 'crit' = $derived(
@@ -100,40 +103,6 @@
     return Math.round((stream.cacheRead / denom) * 100);
   });
 
-  function clampPercent(pct: number): number {
-    if (!Number.isFinite(pct)) return 0;
-    return Math.min(100, Math.max(0, pct));
-  }
-
-  function formatReset(resetsAt: number | null): string {
-    if (resetsAt === null || !Number.isFinite(resetsAt)) return '';
-    const diffMs = resetsAt - Date.now();
-    if (diffMs <= 0) return 'resetting';
-    const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
-    const days = Math.floor(totalMins / 1440);
-    const hours = Math.floor((totalMins % 1440) / 60);
-    const mins = totalMins % 60;
-    if (days > 0) return `resets in ${days}d ${hours}h`;
-    if (hours > 0) return `resets in ${hours}h ${mins}m`;
-    return `resets in ${mins}m`;
-  }
-
-  function quotaTone(status: string, maxPct: number): 'ok' | 'warn' | 'crit' {
-    const s = status.toLowerCase();
-    if (s === 'rejected' || s === 'limited' || maxPct >= 95) return 'crit';
-    if (s.includes('warn') || maxPct >= 80) return 'warn';
-    return 'ok';
-  }
-
-  function quotaMaxPercent(q: ProviderQuota): number {
-    let max = 0;
-    for (const w of q.windows ?? []) {
-      const pct = clampPercent(w.used_percent);
-      if (pct > max) max = pct;
-    }
-    return max;
-  }
-
   function quotaStatusLabel(status: string): string {
     const s = status.toLowerCase();
     if (s === 'allowed_warning') return 'warning';
@@ -145,8 +114,8 @@
   }
 
   async function refreshNow(): Promise<void> {
-    await loadUsage();
-    if (!usageError) app.toast('Usage & quotas refreshed', 'info');
+    await usageStore.refresh(true);
+    if (!usageStore.error) app.toast('Usage & quotas refreshed', 'info');
   }
 
   function onKeydown(e: KeyboardEvent): void {
@@ -371,8 +340,8 @@
           <div class="row">
             <span class="mono num small">
               {formatTokens(stream.contextUsed)}
-              {#if stream.contextLimit > 0}
-                <span class="faint">/ {formatTokens(stream.contextLimit)} ({Math.round(contextPct)}%)</span>
+              {#if effectiveContextLimit > 0}
+                <span class="faint">/ {formatTokens(effectiveContextLimit)} ({Math.round(contextPct)}%)</span>
               {/if}
             </span>
             {#if oncompact}
@@ -447,106 +416,138 @@
               </div>
             {/if}
           </div>
+        {/if}
 
-          {#if (usage.quotas ?? []).length > 0}
-            <div class="sub-block">
-              <div class="sec-hdr">CLI &amp; API Quotas</div>
-              <div class="quota-list">
-                {#each usage.quotas ?? [] as q (q.provider_id)}
-                  {@const tone = quotaTone(q.status, quotaMaxPercent(q))}
-                  <div class="quota-card">
-                    <div class="quota-head">
-                      <span class="row-v">
-                        <strong class="small">{q.display_name || providerDisplayName(q.provider_id)}</strong>
-                        {#if q.plan_type}
-                          <span class="pill">{q.plan_type}</span>
-                        {/if}
-                      </span>
-                      <span class="status-pill {tone}">{quotaStatusLabel(q.status)}</span>
-                    </div>
-                    {#if (q.windows ?? []).length > 0}
-                      <div class="win-list">
-                        {#each q.windows ?? [] as w, i (`${w.label}:${i}`)}
-                          {@const pct = clampPercent(w.used_percent)}
-                          {@const wTone = quotaTone(
-                            q.status.toLowerCase() === 'rejected' || q.status.toLowerCase() === 'limited'
-                              ? q.status
-                              : '',
-                            pct,
-                          )}
-                          {@const resetText = formatReset(w.resets_at)}
-                          <div class="win-row">
-                            <div class="win-meta">
-                              <span class="tiny">{w.label}</span>
-                              <span class="mono num tiny">
-                                <span class="pct-{wTone}">{Math.round(pct)}%</span>
-                                {#if resetText}
-                                  <span class="faint">· {resetText}</span>
-                                {/if}
-                              </span>
-                            </div>
-                            <div
-                              class="bar-track sm"
-                              role="progressbar"
-                              aria-label={`${q.display_name || q.provider_id} ${w.label}`}
-                              aria-valuenow={Math.round(pct)}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                            >
-                              <div
-                                class="bar-fill"
-                                data-tone={wTone}
-                                style={`width: ${pct.toFixed(1)}%`}
-                              ></div>
-                            </div>
+        <div class="sub-block">
+          <div class="sec-head-row">
+            <span class="sec-hdr m0">CLI &amp; API Quotas</span>
+            <button
+              type="button"
+              class="btn sm ghost"
+              disabled={loadingUsage}
+              onclick={() => void refreshNow()}
+            >
+              <RefreshCw size={11} class={loadingUsage ? 'spin' : ''} aria-hidden="true" />
+              {loadingUsage ? 'Refreshing…' : 'Refresh'}
+            </button>
+          </div>
+          {#if orderedQuotas.length > 0}
+            <div class="quota-list">
+              {#each orderedQuotas as q (q.provider_id)}
+                {@const isActive = q.provider_id === activeQuotaProviderId}
+                {@const tone = quotaTone(q.status, quotaMaxPct(q))}
+                <div class="quota-card" class:active={isActive}>
+                  <div class="quota-head">
+                    <span class="row-v">
+                      <strong class="small">{q.display_name || providerDisplayName(q.provider_id)}</strong>
+                      {#if isActive}
+                        <span class="pill active-pill">Active</span>
+                      {/if}
+                      {#if q.plan_type}
+                        <span class="pill">{q.plan_type}</span>
+                      {/if}
+                    </span>
+                    <span class="status-pill {tone}">{quotaStatusLabel(q.status)}</span>
+                  </div>
+                  {#if (q.windows ?? []).length > 0}
+                    <div class="win-list">
+                      {#each q.windows ?? [] as w, i (`${w.label}:${i}`)}
+                        {@const pct = clampQuotaPct(w.used_percent)}
+                        {@const wTone = quotaTone(
+                          q.status.toLowerCase() === 'rejected' || q.status.toLowerCase() === 'limited'
+                            ? q.status
+                            : '',
+                          pct,
+                        )}
+                        {@const resetText = formatQuotaReset(w.resets_at)}
+                        <div class="win-row">
+                          <div class="win-meta">
+                            <span class="tiny">{w.label}</span>
+                            <span class="mono num tiny">
+                              <span class="pct-{wTone}">{Math.round(pct)}%</span>
+                              {#if resetText}
+                                <span class="faint">· {resetText}</span>
+                              {/if}
+                            </span>
                           </div>
-                        {/each}
-                      </div>
-                    {/if}
-                    {#if q.balance_usd !== null || q.limit_usd !== null || q.usage_daily_usd !== null || q.usage_weekly_usd !== null}
-                      <div class="quota-nums mono num tiny faint">
-                        {#if q.balance_usd !== null}
-                          <span>Balance {formatCost(q.balance_usd)}{q.limit_usd !== null ? ` / ${formatCost(q.limit_usd)}` : ''}</span>
-                        {:else if q.limit_usd !== null}
-                          <span>Limit {formatCost(q.limit_usd)}</span>
-                        {/if}
-                        {#if q.usage_daily_usd !== null}
-                          <span>Today {formatCost(q.usage_daily_usd)}</span>
-                        {/if}
-                        {#if q.usage_weekly_usd !== null}
-                          <span>Week {formatCost(q.usage_weekly_usd)}</span>
-                        {/if}
-                      </div>
-                    {/if}
-                    {#if q.detail}
-                      <p class="faint tiny m0">{q.detail}</p>
-                    {/if}
-                  </div>
-                {/each}
+                          <div
+                            class="bar-track sm"
+                            role="progressbar"
+                            aria-label={`${q.display_name || q.provider_id} ${w.label}`}
+                            aria-valuenow={Math.round(pct)}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                          >
+                            <div
+                              class="bar-fill"
+                              data-tone={wTone}
+                              style={`width: ${pct.toFixed(1)}%`}
+                            ></div>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if q.balance_usd !== null || q.limit_usd !== null || q.usage_daily_usd !== null || q.usage_weekly_usd !== null}
+                    <div class="quota-nums mono num tiny faint">
+                      {#if q.balance_usd !== null}
+                        <span>Balance {formatCost(q.balance_usd)}{q.limit_usd !== null ? ` / ${formatCost(q.limit_usd)}` : ''}</span>
+                      {:else if q.limit_usd !== null}
+                        <span>Limit {formatCost(q.limit_usd)}</span>
+                      {/if}
+                      {#if q.usage_daily_usd !== null}
+                        <span>Today {formatCost(q.usage_daily_usd)}</span>
+                      {/if}
+                      {#if q.usage_weekly_usd !== null}
+                        <span>Week {formatCost(q.usage_weekly_usd)}</span>
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if q.detail}
+                    <p class="faint tiny m0">{q.detail}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <div class="quota-card quota-empty">
+              <p class="faint small m0">
+                No CLI rate-limit data yet. Antigravity &amp; Codex probe automatically; Claude Code reports limits on its first turn; OpenRouter reports when an API key is set.
+              </p>
+              <div>
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={loadingUsage}
+                  onclick={() => void refreshNow()}
+                >
+                  <RefreshCw size={11} class={loadingUsage ? 'spin' : ''} aria-hidden="true" />
+                  {loadingUsage ? 'Refreshing…' : 'Refresh limits'}
+                </button>
               </div>
             </div>
           {/if}
+        </div>
 
-          {#if (usage.providers ?? []).length > 0}
-            <div class="sub-block">
-              <div class="sec-hdr">Per-provider spend</div>
-              <div class="prov-list">
-                {#each usage.providers ?? [] as p (`${p.provider_id}:${p.engine_kind}`)}
-                  <div class="prov-row">
-                    <span class="prov-left ellipsis">
-                      <span class="small ellipsis">{providerDisplayName(p.provider_id)}</span>
-                      <span class="pill mono">{p.engine_kind}</span>
-                    </span>
-                    <span class="prov-right mono num tiny">
-                      <span>{formatCost(p.today_usd)}</span>
-                      <span class="faint">/ {formatCost(p.total_usd)}</span>
-                      <span class="faint">· {formatTokens(p.tokens_in + p.tokens_out)} tok</span>
-                    </span>
-                  </div>
-                {/each}
-              </div>
+        {#if usage && (usage.providers ?? []).length > 0}
+          <div class="sub-block">
+            <div class="sec-hdr">Per-provider spend</div>
+            <div class="prov-list">
+              {#each usage.providers ?? [] as p (`${p.provider_id}:${p.engine_kind}`)}
+                <div class="prov-row">
+                  <span class="prov-left ellipsis">
+                    <span class="small ellipsis">{providerDisplayName(p.provider_id)}</span>
+                    <span class="pill mono">{p.engine_kind}</span>
+                  </span>
+                  <span class="prov-right mono num tiny">
+                    <span>{formatCost(p.today_usd)}</span>
+                    <span class="faint">/ {formatCost(p.total_usd)}</span>
+                    <span class="faint">· {formatTokens(p.tokens_in + p.tokens_out)} tok</span>
+                  </span>
+                </div>
+              {/each}
             </div>
-          {/if}
+          </div>
         {/if}
       </div>
     {/if}
@@ -699,6 +700,12 @@
     color: var(--text-2);
     white-space: nowrap;
   }
+  .active-pill {
+    background: var(--selected);
+    border-color: var(--focus);
+    color: var(--text);
+    font-weight: 600;
+  }
   .conn-dot {
     width: 7px;
     height: 7px;
@@ -784,6 +791,12 @@
     background: var(--panel-2);
     display: grid;
     gap: 6px;
+  }
+  .quota-card.active {
+    border-color: color-mix(in srgb, var(--focus) 45%, var(--border));
+  }
+  .quota-empty {
+    gap: 8px;
   }
   .quota-head {
     display: flex;

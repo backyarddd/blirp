@@ -754,7 +754,7 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
         Change::DeleteSession { id } => {
             // The session and its ingested subagents (§8).
             const DOOMED: &str = "SELECT id FROM sessions WHERE id = ?1
-                 OR (parent_session_id = ?1 AND origin = 'external')";
+                 OR (parent_session_id = ?1 AND (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%'))";
             // Tombstones first: nothing may bring these rows back.
             tx.execute(
                 &format!(
@@ -789,7 +789,7 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
             }
             tx.execute(
                 "UPDATE sessions SET parent_session_id = NULL
-                 WHERE parent_session_id = ?1 AND origin <> 'external'",
+                 WHERE parent_session_id = ?1 AND NOT (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%')",
                 params![id],
             )?;
             tx.execute(
@@ -799,7 +799,7 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                 params![id],
             )?;
             tx.execute(
-                "DELETE FROM sessions WHERE id = ?1 OR (parent_session_id = ?1 AND origin = 'external')",
+                "DELETE FROM sessions WHERE id = ?1 OR (parent_session_id = ?1 AND (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%'))",
                 params![id],
             )?
         }

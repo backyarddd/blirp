@@ -24,6 +24,7 @@
   import Markdown from '../components/Markdown.svelte';
   import { dialogs } from '../dialogs.svelte';
   import { formatJsonHighlighted, highlightCode, highlightLine, langFromPath } from '../highlight';
+  import { sessionOps } from '../manage';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
@@ -533,14 +534,23 @@
           {#each stream.subagents as sub (sub.id)}
             {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
             {@const status = resolveSubagentStatus(sub.status, known?.status)}
+            {@const lastAct = sub.activity?.[sub.activity.length - 1]}
+            {@const actLabel = lastAct
+              ? (lastAct.toolName ??
+                (lastAct.kind === 'thinking'
+                  ? 'thinking'
+                  : lastAct.text.trim().slice(0, 28) || 'working'))
+              : null}
+            {@const modelHint = sub.model ?? known?.model_id ?? null}
+            {@const baseTitle = oninspectsubagent
+              ? `Inspect subagent: ${known?.title ?? sub.role}`
+              : sub.kind === 'tool'
+                ? `Jump to subagent call: ${sub.role}`
+                : `Open subagent session: ${known?.title ?? sub.role}`}
             <button
               type="button"
               class="agent-chip"
-              title={oninspectsubagent
-                ? `Inspect subagent: ${known?.title ?? sub.role}`
-                : sub.kind === 'tool'
-                  ? `Jump to subagent call: ${sub.role}`
-                  : `Open subagent session: ${known?.title ?? sub.role}`}
+              title={modelHint ? `${baseTitle} (${modelHint})` : baseTitle}
               onclick={() => {
                 if (oninspectsubagent) {
                   oninspectsubagent(sub.id);
@@ -553,6 +563,9 @@
             >
               <span class="sub-dot st-{status}"></span>
               <span class="ellipsis">{known?.title ?? sub.role}</span>
+              {#if status === 'working' && actLabel}
+                <span class="sub-act faint mono ellipsis">· {actLabel}</span>
+              {/if}
             </button>
           {/each}
         {/if}
@@ -1006,6 +1019,17 @@
             {/if}
             <button
               type="button"
+              class="btn sm ghost"
+              onclick={() => {
+                const target = app.sessionById.get(sub.childSessionId);
+                if (target) sessionOps.split(target);
+                else navigate(href.sessions(sub.childSessionId));
+              }}
+            >
+              Open in split
+            </button>
+            <button
+              type="button"
               class="btn sm"
               onclick={() => navigate(href.sessions(sub.childSessionId))}
             >
@@ -1179,7 +1203,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    max-width: 220px;
+    max-width: 300px;
     height: 22px;
     padding: 0 8px;
     border: 1px solid var(--border-strong);
@@ -1188,6 +1212,11 @@
     color: var(--text);
     font-size: 11.5px;
     cursor: pointer;
+  }
+  .sub-act {
+    font-size: 10.5px;
+    max-width: 110px;
+    flex-shrink: 1;
   }
   .agent-chip:hover {
     border-color: var(--focus);

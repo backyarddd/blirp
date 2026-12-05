@@ -30,15 +30,16 @@ use crate::tools::{SubagentRequest, SubagentSpawner, ToolRegistry};
 use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CrossModelReviewResponse,
-    DiffLineKind, EffortLevel, EngineKind, EventKind, HarnessClientMessage, HarnessEvent,
+    DiffLineKind, EffortLevel, EngineKind, Event, EventKind, HarnessClientMessage, HarnessEvent,
     HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProviderQuota,
     ProvidersOverview, RevertCheckpointResponse, RewindRequest, RewindResponse,
     SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile, SessionMcpOverview,
     SessionOrigin, SessionStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
+use blirp_core::redact::redact;
 use blirp_core::secrets::resolve_provider_secret;
-use blirp_core::store::{SessionFilter, Store, StoreError};
+use blirp_core::store::{SessionFilter, Store, StoreError, StoredTurn};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -81,6 +82,8 @@ pub struct StartHarnessSession {
 pub struct StartHarnessResult {
     pub session: Session,
 }
+
+type DispatchedRuntimeSteer = (String, String, String, Vec<String>);
 
 #[derive(Debug, Clone)]
 struct QueuedPrompt {
@@ -138,14 +141,56 @@ impl Drop for ActiveSubagentGuard {
     }
 }
 
+struct ManagedChildGuard {
+    sessions: Arc<RwLock<HashMap<String, Arc<LiveHarnessSession>>>>,
+    child_id: String,
+    completed: bool,
+    store: Arc<Store>,
+    parent: Arc<LiveHarnessSession>,
+    role_label: String,
+    call_id: String,
+    server_events: Option<broadcast::Sender<ServerEvent>>,
+}
+
+impl Drop for ManagedChildGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .sessions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.remove(&self.child_id);
+        }
+        if !self.completed {
+            let end_now = blirp_core::now_ms();
+            if let Ok(updated) = self.store.modify_session(&self.child_id, |s| {
+                s.status = SessionStatus::Detached;
+                s.ended_at = Some(end_now);
+                s.last_activity_at = end_now;
+            }) && let Some(ref tx) = self.server_events
+            {
+                let _ = tx.send(ServerEvent::SessionUpdated { session: updated });
+            }
+            self.parent.emit(HarnessEvent::SubagentSpawned {
+                child_session_id: self.child_id.clone(),
+                role: self.role_label.clone(),
+                status: SessionStatus::Detached,
+                call_id: Some(self.call_id.clone()),
+            });
+        }
+    }
+}
+
 /// Active in-memory harness session coordinating WebSocket snapshot/replay,
 /// turn queue, approvals, cancellation, and live model/effort/mode switches.
 pub struct LiveHarnessSession {
     pub session_id: String,
     pub project_id: String,
     pub cwd: PathBuf,
+    managed_by_parent: bool,
     state: Mutex<SessionRuntimeState>,
     steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
+    runtime_steer: crate::runtimes::RuntimeSteerQueue,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
     wake: Notify,
@@ -376,6 +421,7 @@ impl LiveHarnessSession {
             session_id: session.id.clone(),
             project_id: session.project_id.clone(),
             cwd,
+            managed_by_parent: false,
             state: Mutex::new(SessionRuntimeState {
                 engine_kind,
                 provider_id,
@@ -388,17 +434,80 @@ impl LiveHarnessSession {
                 running_turn: false,
                 active_turn_cancel: None,
                 queued: VecDeque::new(),
-                subagent_ids: Vec::new(),
+                subagent_ids: store
+                    .list_child_session_ids(&session.id)
+                    .unwrap_or_default(),
                 active_subagents: 0,
                 next_seq,
                 snapshot_events,
                 ring,
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
+            runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
             wake: Notify::new(),
             session_cancel: CancellationToken::new(),
+        }
+    }
+
+    fn new_managed_child(
+        store: &Store,
+        session: &Session,
+        cwd: PathBuf,
+        cancel: CancellationToken,
+        gate: Arc<ApprovalGate>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let provider_id = session
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| "anthropic".into());
+        let model_id = session
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "claude-sonnet-4-6".into());
+        let engine_kind = match session.engine_kind {
+            EngineKind::Pty => EngineKind::Native,
+            other => other,
+        };
+        let history = reconstruct_events_from_turns(store, &session.id);
+        let next_seq = history.last().map_or(1, |e| e.seq.saturating_add(1));
+        let mut snapshot_events = VecDeque::with_capacity(RING_BUFFER_CAPACITY);
+        snapshot_events.extend(history.iter().cloned());
+        let mut ring = VecDeque::with_capacity(REPLAY_RING_CAPACITY);
+        ring.extend(history);
+        Self {
+            session_id: session.id.clone(),
+            project_id: session.project_id.clone(),
+            cwd,
+            managed_by_parent: true,
+            state: Mutex::new(SessionRuntimeState {
+                engine_kind,
+                provider_id,
+                model_id,
+                effort: session.effort.unwrap_or_default(),
+                permission_mode: session.permission_mode.unwrap_or_default(),
+                inject_memory: false,
+                pending_handoff: None,
+                external_session_id: session.agent_session_id.clone(),
+                running_turn: true,
+                active_turn_cancel: Some(cancel.clone()),
+                queued: VecDeque::new(),
+                subagent_ids: store
+                    .list_child_session_ids(&session.id)
+                    .unwrap_or_default(),
+                active_subagents: 0,
+                next_seq,
+                snapshot_events,
+                ring,
+            }),
+            steering_queue: Arc::new(Mutex::new(Vec::new())),
+            runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
+            gate,
+            events_tx,
+            wake: Notify::new(),
+            session_cancel: cancel,
         }
     }
 
@@ -560,6 +669,15 @@ impl LiveHarnessSession {
 
     /// Queue a user prompt (or steer an active turn if `mode == Steer`).
     pub fn enqueue_prompt(&self, text: String, attachments: Vec<String>, mode: PromptQueueMode) {
+        let _ = self.enqueue_prompt_checked(text, attachments, mode);
+    }
+
+    fn enqueue_prompt_checked(
+        &self,
+        text: String,
+        attachments: Vec<String>,
+        mode: PromptQueueMode,
+    ) -> Option<DispatchedRuntimeSteer> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if mode == PromptQueueMode::Steer && st.running_turn {
             if st.engine_kind == EngineKind::Native {
@@ -582,24 +700,26 @@ impl LiveHarnessSession {
                     },
                 );
                 drop(st);
-                return;
+                return None;
             }
-            st.queued.push_front(QueuedPrompt { text, attachments });
-            let labels = queued_prompt_labels(&st.queued);
+            let provider_id = st.provider_id.clone();
+            let model_id = st.model_id.clone();
+            self.runtime_steer
+                .push(crate::runtimes::RuntimeSteerMessage {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                });
             self.emit_locked(
                 &mut st,
-                HarnessEvent::QueueUpdated {
-                    queued_prompts: labels,
+                HarnessEvent::UserMessage {
+                    turn_id: blirp_core::new_id(),
+                    turn_seq: None,
+                    text: text.clone(),
+                    attachments: attachments.clone(),
                 },
             );
-            let cancel_tok = st.active_turn_cancel.clone();
             drop(st);
-            if let Some(t) = cancel_tok {
-                t.cancel();
-            }
-            self.gate.cancel_all();
-            self.wake.notify_one();
-            return;
+            return Some((provider_id, model_id, text, attachments));
         }
         st.queued.push_back(QueuedPrompt { text, attachments });
         let labels = queued_prompt_labels(&st.queued);
@@ -611,6 +731,7 @@ impl LiveHarnessSession {
         );
         drop(st);
         self.wake.notify_one();
+        None
     }
 
     /// Remove a queued prompt at `index` and broadcast the updated queue.
@@ -632,9 +753,17 @@ impl LiveHarnessSession {
 
     /// Atomically pop the queued prompt at `index` and steer it immediately.
     pub fn steer_queued_prompt(&self, index: usize) -> bool {
+        self.steer_queued_prompt_inner(index).0
+    }
+
+    fn steer_queued_prompt_checked(&self, index: usize) -> Option<DispatchedRuntimeSteer> {
+        self.steer_queued_prompt_inner(index).1
+    }
+
+    fn steer_queued_prompt_inner(&self, index: usize) -> (bool, Option<DispatchedRuntimeSteer>) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(item) = st.queued.remove(index) else {
-            return false;
+            return (false, None);
         };
         if st.running_turn && st.engine_kind == EngineKind::Native {
             let mut steer = self
@@ -663,10 +792,16 @@ impl LiveHarnessSession {
                 },
             );
             drop(st);
-            return true;
+            return (true, None);
         }
         if st.running_turn {
-            st.queued.push_front(item);
+            let provider_id = st.provider_id.clone();
+            let model_id = st.model_id.clone();
+            self.runtime_steer
+                .push(crate::runtimes::RuntimeSteerMessage {
+                    text: item.text.clone(),
+                    attachments: item.attachments.clone(),
+                });
             let labels = queued_prompt_labels(&st.queued);
             self.emit_locked(
                 &mut st,
@@ -674,14 +809,20 @@ impl LiveHarnessSession {
                     queued_prompts: labels,
                 },
             );
-            let cancel_tok = st.active_turn_cancel.clone();
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::UserMessage {
+                    turn_id: blirp_core::new_id(),
+                    turn_seq: None,
+                    text: item.text.clone(),
+                    attachments: item.attachments.clone(),
+                },
+            );
             drop(st);
-            if let Some(t) = cancel_tok {
-                t.cancel();
-            }
-            self.gate.cancel_all();
-            self.wake.notify_one();
-            return true;
+            return (
+                true,
+                Some((provider_id, model_id, item.text, item.attachments)),
+            );
         }
         st.queued.push_front(item);
         let labels = queued_prompt_labels(&st.queued);
@@ -693,7 +834,40 @@ impl LiveHarnessSession {
         );
         drop(st);
         self.wake.notify_one();
-        true
+        (true, None)
+    }
+
+    fn finish_turn(&self) {
+        let had_leftovers = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.running_turn = false;
+            st.active_turn_cancel = None;
+            let mut leftovers = Vec::new();
+            while let Some(m) = self.runtime_steer.try_pop() {
+                leftovers.push(m);
+            }
+            if leftovers.is_empty() {
+                false
+            } else {
+                for m in leftovers.into_iter().rev() {
+                    st.queued.push_front(QueuedPrompt {
+                        text: m.text,
+                        attachments: m.attachments,
+                    });
+                }
+                let labels = queued_prompt_labels(&st.queued);
+                self.emit_locked(
+                    &mut st,
+                    HarnessEvent::QueueUpdated {
+                        queued_prompts: labels,
+                    },
+                );
+                true
+            }
+        };
+        if had_leftovers {
+            self.wake.notify_one();
+        }
     }
 
     /// Cancel the currently running turn (leaving the session alive & idle).
@@ -705,7 +879,9 @@ impl LiveHarnessSession {
         if let Some(t) = tok {
             t.cancel();
         }
-        self.gate.cancel_all();
+        if !self.managed_by_parent {
+            self.gate.cancel_all();
+        }
     }
 
     /// Resolve an interactive approval request.
@@ -757,7 +933,7 @@ impl LiveHarnessSession {
     }
 }
 
-type CodexQuotaCache = Arc<tokio::sync::Mutex<Option<(Instant, Option<ProviderQuota>)>>>;
+type QuotaProbeCache = Arc<tokio::sync::Mutex<Option<(Instant, Option<ProviderQuota>)>>>;
 
 /// Top-level coordinator owning all live native/runtime harness sessions,
 /// HTTP client, MCP client pool, and OAuth PKCE state.
@@ -770,7 +946,8 @@ pub struct HarnessManager {
     mcp: McpManager,
     oauth: Arc<OAuthFlowStore>,
     quota: QuotaTracker,
-    codex_quota_cache: CodexQuotaCache,
+    codex_quota_cache: QuotaProbeCache,
+    agy_quota_cache: QuotaProbeCache,
     sessions: Arc<RwLock<HashMap<String, Arc<LiveHarnessSession>>>>,
     server_events: Option<broadcast::Sender<ServerEvent>>,
 }
@@ -783,6 +960,7 @@ impl HarnessManager {
         server_events: Option<broadcast::Sender<ServerEvent>>,
     ) -> Result<Self, AgentError> {
         let http = providers::build_http_client()?;
+        let quota_cache = paths.home().join("cache").join("quotas.json");
         Ok(Self {
             paths,
             store,
@@ -790,8 +968,9 @@ impl HarnessManager {
             http,
             mcp: McpManager::new(),
             oauth: Arc::new(OAuthFlowStore::new()),
-            quota: QuotaTracker::new(),
+            quota: QuotaTracker::with_cache_path(quota_cache),
             codex_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            agy_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             server_events,
         })
@@ -983,7 +1162,10 @@ impl HarnessManager {
                 events,
                 last_seq,
                 queued_prompts: Vec::new(),
-                subagent_ids: Vec::new(),
+                subagent_ids: self
+                    .store
+                    .list_child_session_ids(session_id)
+                    .unwrap_or_default(),
             },
             status,
         ))
@@ -1005,7 +1187,17 @@ impl HarnessManager {
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err(AgentError::Invalid("prompt text is empty".into()));
                 }
-                live.enqueue_prompt(text, attachments, mode);
+                if let Some((provider_id, model_id, steer_text, steer_attachments)) =
+                    live.enqueue_prompt_checked(text, attachments, mode)
+                {
+                    self.persist_runtime_steer(
+                        session_id,
+                        &provider_id,
+                        &model_id,
+                        &steer_text,
+                        &steer_attachments,
+                    );
+                }
                 Ok(())
             }
             HarnessClientMessage::CancelTurn => {
@@ -1049,9 +1241,71 @@ impl HarnessManager {
                 Ok(())
             }
             HarnessClientMessage::SteerQueuedPrompt { index } => {
-                let _ = live.steer_queued_prompt(index);
+                if let Some((provider_id, model_id, steer_text, steer_attachments)) =
+                    live.steer_queued_prompt_checked(index)
+                {
+                    self.persist_runtime_steer(
+                        session_id,
+                        &provider_id,
+                        &model_id,
+                        &steer_text,
+                        &steer_attachments,
+                    );
+                }
                 Ok(())
             }
+            HarnessClientMessage::CancelSubagent { subagent_id } => {
+                if let Ok(Some(child_session)) = self.store.get_session(&subagent_id)
+                    && child_session.parent_session_id.as_deref() == Some(session_id)
+                    && (child_session.origin == SessionOrigin::External
+                        || child_session.agent.starts_with("subagent:")
+                        || child_session.agent.starts_with("review:"))
+                    && let Some(child) = self.get_live(&subagent_id)
+                    && child.managed_by_parent
+                {
+                    child.stop();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn persist_runtime_steer(
+        &self,
+        session_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        text: &str,
+        attachments: &[String],
+    ) {
+        let segment_id = blirp_core::new_id();
+        let canonical_json = serde_json::to_string(&CanonicalMessage::user_text(text))
+            .unwrap_or_else(|_| "{}".into());
+        let turn = StoredTurn {
+            session_id: session_id.to_string(),
+            turn_seq: -1,
+            segment_id,
+            engine_kind: "runtime".into(),
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            role: "user".into(),
+            canonical_json,
+            created_at: blirp_core::now_ms(),
+        };
+        let user_turn_seq = self.store.append_harness_turn(&turn).unwrap_or(0);
+        if let Ok(seq) = self.store.next_event_seq(session_id) {
+            let _ = self.store.insert_event(Event {
+                session_id: session_id.to_string(),
+                seq,
+                ts: blirp_core::now_ms(),
+                kind: EventKind::User,
+                text: redact(text).into_owned(),
+                meta: Some(serde_json::json!({
+                    "turn_seq": user_turn_seq,
+                    "attachments": attachments,
+                    "steer": true,
+                })),
+            });
         }
     }
 
@@ -1111,7 +1365,10 @@ impl HarnessManager {
             }
         }
 
-        let new_limit = lookup_model(to_provider, to_model).map_or(0, |m| m.context_limit);
+        let new_limit = lookup_model(to_provider, to_model).map_or_else(
+            || crate::catalog::infer_context_limit(to_provider, to_model),
+            |m| m.context_limit,
+        );
         let updated = self.store.modify_session(session_id, |s| {
             s.engine_kind = target_engine;
             s.provider_id = Some(to_provider.to_string());
@@ -1131,6 +1388,7 @@ impl HarnessManager {
             to_provider: to_provider.to_string(),
             to_model: to_model.to_string(),
             mode,
+            to_context_limit: new_limit,
         });
         self.notify_session_updated(&updated);
         Ok(mode)
@@ -1297,6 +1555,9 @@ impl HarnessManager {
         let mut items = Vec::new();
 
         for live in live_sessions {
+            if live.managed_by_parent {
+                continue;
+            }
             let pending = live.gate.pending_approvals();
             let stored = self.store.get_session(&live.session_id).ok().flatten();
             let is_waiting = stored
@@ -1751,6 +2012,7 @@ impl HarnessManager {
                             extra_env: Vec::new(),
                             attachments: Vec::new(),
                             blirp_home: self.paths.home().to_path_buf(),
+                            steer: None,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -1861,46 +2123,103 @@ impl HarnessManager {
     }
 
     /// Aggregate live provider quota/rate-limit snapshots across tracked CLI runtimes
-    /// (Claude Code, Codex), on-demand cached Codex probe (60s TTL), and OpenRouter `/auth/key`.
+    /// (Claude Code, Codex, Antigravity), parallel on-demand probes (60s positive / 15s negative TTL),
+    /// and OpenRouter `/auth/key`.
     pub async fn usage_quotas(&self) -> Vec<ProviderQuota> {
-        const CODEX_QUOTA_TTL: Duration = Duration::from_secs(60);
+        const POSITIVE_TTL: Duration = Duration::from_secs(60);
+        const NEGATIVE_TTL: Duration = Duration::from_secs(15);
 
         let mut quotas = self.quota.list();
-
-        if let (_, Some(or_quota)) = self.openrouter_key_details().await {
-            quotas.retain(|q| q.provider_id != "openrouter");
-            quotas.push(or_quota);
-        }
-
         let now_ms = blirp_core::now_ms();
         let has_fresh_codex = self
             .quota
             .get("codex")
             .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
-        if !has_fresh_codex {
-            let codex_quota = {
-                let mut guard = self.codex_quota_cache.lock().await;
-                if let Some((_, q)) = guard
-                    .as_ref()
-                    .filter(|(at, _)| at.elapsed() < CODEX_QUOTA_TTL)
-                {
-                    q.clone()
-                } else {
-                    let cfg = self.current_config();
-                    let probed = crate::quota::probe_codex_rate_limits(&cfg).await;
-                    *guard = Some((Instant::now(), probed.clone()));
-                    probed
-                }
-            };
-            if let Some(q) = codex_quota {
-                self.quota.record(q.clone());
-                quotas.retain(|existing| existing.provider_id != "codex");
-                quotas.push(q);
+        let has_fresh_agy = self
+            .quota
+            .get("antigravity")
+            .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
+
+        let cfg = self.current_config();
+
+        let or_fut = self.openrouter_key_details();
+        let codex_fut = async {
+            if has_fresh_codex {
+                return None;
             }
+            let mut guard = self.codex_quota_cache.lock().await;
+            if let Some((_, q)) = guard.as_ref().filter(|(at, q)| {
+                let ttl = if q.is_some() {
+                    POSITIVE_TTL
+                } else {
+                    NEGATIVE_TTL
+                };
+                at.elapsed() < ttl
+            }) {
+                return q.clone();
+            }
+            let probed = crate::quota::probe_codex_rate_limits(&cfg).await;
+            *guard = Some((Instant::now(), probed.clone()));
+            probed
+        };
+        let agy_fut = async {
+            if has_fresh_agy {
+                return None;
+            }
+            let mut guard = self.agy_quota_cache.lock().await;
+            if let Some((_, q)) = guard.as_ref().filter(|(at, q)| {
+                let ttl = if q.is_some() {
+                    POSITIVE_TTL
+                } else {
+                    NEGATIVE_TTL
+                };
+                at.elapsed() < ttl
+            }) {
+                return q.clone();
+            }
+            let probed = crate::quota::probe_agy_rate_limits(&cfg).await;
+            *guard = Some((Instant::now(), probed.clone()));
+            probed
+        };
+
+        let ((_, or_quota), codex_quota, agy_quota) = tokio::join!(or_fut, codex_fut, agy_fut);
+
+        if let Some(or_quota) = or_quota {
+            quotas.retain(|q| q.provider_id != "openrouter");
+            quotas.push(or_quota);
+        }
+
+        for probed in [codex_quota, agy_quota].into_iter().flatten() {
+            let pid = probed.provider_id.clone();
+            self.quota.record(probed.clone());
+            self.broadcast_quota_updated(&probed);
+            quotas.retain(|existing| existing.provider_id != pid);
+            quotas.push(probed);
         }
 
         quotas.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
         quotas
+    }
+
+    fn broadcast_quota_updated(&self, quota: &ProviderQuota) {
+        let live_sessions: Vec<Arc<LiveHarnessSession>> = self
+            .sessions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for live in live_sessions {
+            let matches_provider = {
+                let st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.provider_id == quota.provider_id
+            };
+            if matches_provider {
+                live.emit(HarnessEvent::QuotaUpdated {
+                    quota: quota.clone(),
+                });
+            }
+        }
     }
 
     /// Stop a live harness session, cancelling any running turn and marking it completed.
@@ -2173,6 +2492,7 @@ impl HarnessManager {
                                     extra_env: Vec::new(),
                                     attachments: queued.attachments,
                                     blirp_home: mgr.paths.home().to_path_buf(),
+                                    steer: Some(live.runtime_steer.clone()),
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -2188,11 +2508,7 @@ impl HarnessManager {
 
                 let _ = fwd_task.await;
 
-                {
-                    let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    st.running_turn = false;
-                    st.active_turn_cancel = None;
-                }
+                live.finish_turn();
 
                 if !live.session_cancel.is_cancelled()
                     && let Ok(updated) = mgr.store.modify_session(&live.session_id, |s| {
@@ -2234,6 +2550,7 @@ impl HarnessManager {
                     model_id: req_model,
                     isolated_worktree,
                     permission_mode: req_mode,
+                    call_id,
                 } = req;
                 let cfg = mgr.current_config();
                 let max_sub = cfg.harness.max_subagents as usize;
@@ -2283,8 +2600,10 @@ impl HarnessManager {
                 } else {
                     EngineKind::Runtime
                 };
-                let child_ctx_limit =
-                    lookup_model(&provider, &model).map_or(0, |m| m.context_limit);
+                let child_ctx_limit = lookup_model(&provider, &model).map_or_else(
+                    || crate::catalog::infer_context_limit(&provider, &model),
+                    |m| m.context_limit,
+                );
 
                 let parent_session = mgr
                     .store
@@ -2380,22 +2699,56 @@ impl HarnessManager {
                     .map_err(|e| e.to_string())?;
                 mgr.notify_session_updated(&child_session);
 
+                let child_cancel = turn_cancel.child_token();
+                let child_turn_id = blirp_core::new_id();
+                let child_live = Arc::new(LiveHarnessSession::new_managed_child(
+                    &mgr.store,
+                    &child_session,
+                    child_cwd.clone(),
+                    child_cancel.clone(),
+                    parent.gate.clone(),
+                ));
+                {
+                    let mut map = mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
+                    map.insert(child_id.clone(), child_live.clone());
+                }
+                let role_label = format!("{role} ({provider}/{model})");
+                let mut managed_child_guard = ManagedChildGuard {
+                    sessions: mgr.sessions.clone(),
+                    child_id: child_id.clone(),
+                    completed: false,
+                    store: mgr.store.clone(),
+                    parent: parent.clone(),
+                    role_label: role_label.clone(),
+                    call_id: call_id.clone(),
+                    server_events: mgr.server_events.clone(),
+                };
+                child_live.emit(HarnessEvent::UserMessage {
+                    turn_id: child_turn_id.clone(),
+                    turn_seq: Some(0),
+                    text: prompt.clone(),
+                    attachments: Vec::new(),
+                });
+
                 {
                     let mut st = parent.state.lock().unwrap_or_else(PoisonError::into_inner);
                     st.subagent_ids.push(child_id.clone());
                 }
                 parent.emit(HarnessEvent::SubagentSpawned {
                     child_session_id: child_id.clone(),
-                    role: format!("{role} ({provider}/{model})"),
+                    role: role_label.clone(),
                     status: SessionStatus::Working,
+                    call_id: Some(call_id.clone()),
                 });
 
-                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (tx, mut rx) = mpsc::unbounded_channel::<HarnessEvent>();
                 let parent_fwd = parent.clone();
+                let child_fwd = child_live.clone();
                 let mgr_fwd = mgr.clone();
                 let child_id_fwd = child_id.clone();
                 let fwd_task = tokio::spawn(async move {
                     while let Some(ev) = rx.recv().await {
+                        let _ = child_fwd.emit(ev.clone());
                         match &ev {
                             HarnessEvent::ApprovalRequested { .. } => {
                                 // Never leave the child session row in `Waiting` when its
@@ -2452,7 +2805,7 @@ impl HarnessManager {
                                 NativeTurnParams {
                                     session_id: child_id.clone(),
                                     project_id: parent.project_id.clone(),
-                                    turn_id: blirp_core::new_id(),
+                                    turn_id: child_turn_id,
                                     cwd: child_cwd.clone(),
                                     provider_id: provider.clone(),
                                     model_id: model.clone(),
@@ -2467,7 +2820,7 @@ impl HarnessManager {
                                 },
                                 parent.gate.clone(),
                                 tx,
-                                turn_cancel.child_token(),
+                                child_cancel.clone(),
                             )
                             .await;
                         (res.final_text, res.stop_reason)
@@ -2479,7 +2832,7 @@ impl HarnessManager {
                                 &cfg,
                                 RuntimeTurnParams {
                                     session_id: child_id.clone(),
-                                    turn_id: blirp_core::new_id(),
+                                    turn_id: child_turn_id,
                                     cwd: child_cwd.clone(),
                                     provider_id: provider.clone(),
                                     model_id: model.clone(),
@@ -2498,10 +2851,11 @@ impl HarnessManager {
                                     extra_env: Vec::new(),
                                     attachments: Vec::new(),
                                     blirp_home: mgr.paths.home().to_path_buf(),
+                                    steer: None,
                                 },
                                 parent.gate.clone(),
                                 tx,
-                                turn_cancel.child_token(),
+                                child_cancel.clone(),
                             )
                             .await;
                         (res.final_text, res.stop_reason)
@@ -2524,9 +2878,12 @@ impl HarnessManager {
                 }
                 parent.emit(HarnessEvent::SubagentSpawned {
                     child_session_id: child_id,
-                    role: format!("{role} ({provider}/{model})"),
+                    role: role_label,
                     status: final_status,
+                    call_id: Some(call_id),
                 });
+                managed_child_guard.completed = true;
+                drop(managed_child_guard);
                 match stop_reason {
                     StopReason::Error => Err(if final_text.trim().is_empty() {
                         format!("subagent `{role}` failed")
@@ -2603,7 +2960,7 @@ fn render_session_diff_for_review(diff: &SessionDiff) -> String {
 mod tests {
     use super::*;
     use blirp_core::model::{PendingApproval, RiskLevel};
-    use blirp_core::store::{StoredCheckpoint, StoredTurn};
+    use blirp_core::store::StoredCheckpoint;
 
     fn make_manager() -> (
         tempfile::TempDir,
@@ -2916,6 +3273,7 @@ mod tests {
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
             permission_mode: Some(PermissionMode::Bypass),
+            call_id: "call-sub-1".into(),
         })
         .await;
         assert!(
@@ -2942,6 +3300,7 @@ mod tests {
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
             permission_mode: Some(PermissionMode::Plan),
+            call_id: "call-sub-2".into(),
         })
         .await;
         assert_eq!(
@@ -2956,6 +3315,7 @@ mod tests {
             model_id: Some("claude-sonnet-4-6".into()),
             isolated_worktree: false,
             permission_mode: Some(PermissionMode::Plan),
+            call_id: "call-sub-3".into(),
         })
         .await;
         assert_eq!(live.state.lock().unwrap().active_subagents, 0);
@@ -3317,7 +3677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_queued_prompt_runtime_promotes_to_front_and_cancels_active_turn() {
+    async fn steer_queued_prompt_runtime_pushes_to_steer_queue_without_cancelling_turn() {
         let (_dir, _paths, store, work, _mgr) = make_manager();
         let project = store.register_project("m1", &work, Some("Demo")).unwrap();
         let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
@@ -3334,7 +3694,11 @@ mod tests {
             st.active_turn_cancel = Some(cancel_tok.clone());
         }
         live.enqueue_prompt("first".into(), Vec::new(), PromptQueueMode::Queue);
-        live.enqueue_prompt("second".into(), Vec::new(), PromptQueueMode::Queue);
+        live.enqueue_prompt(
+            "second".into(),
+            vec!["uploads/doc.txt".into()],
+            PromptQueueMode::Queue,
+        );
 
         let mut rx = live.subscribe();
         assert!(live.steer_queued_prompt(1));
@@ -3342,21 +3706,38 @@ mod tests {
         {
             let st = live.state.lock().unwrap();
             let queued: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
-            assert_eq!(queued, vec!["second".to_string(), "first".to_string()]);
+            assert_eq!(queued, vec!["first".to_string()]);
         }
-        assert!(cancel_tok.is_cancelled());
+        assert!(!cancel_tok.is_cancelled());
+        assert_eq!(
+            live.runtime_steer.try_pop(),
+            Some(crate::runtimes::RuntimeSteerMessage {
+                text: "second".to_string(),
+                attachments: vec!["uploads/doc.txt".to_string()],
+            })
+        );
 
         let ev_q = rx.try_recv().unwrap();
         assert_eq!(
             ev_q.event,
             HarnessEvent::QueueUpdated {
-                queued_prompts: vec!["second".to_string(), "first".to_string()],
+                queued_prompts: vec!["first".to_string()],
             }
         );
+        let ev_u = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev_u.event,
+            HarnessEvent::UserMessage {
+                ref text,
+                ref attachments,
+                turn_seq: None,
+                ..
+            } if text == "second" && attachments == &vec!["uploads/doc.txt".to_string()]
+        ));
     }
 
     #[tokio::test]
-    async fn enqueue_prompt_steer_runtime_promotes_to_front_and_cancels_active_turn() {
+    async fn runtime_steer_pushes_to_steer_queue_without_cancelling_turn() {
         let (_dir, _paths, store, work, _mgr) = make_manager();
         let project = store.register_project("m1", &work, Some("Demo")).unwrap();
         let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
@@ -3375,21 +3756,447 @@ mod tests {
         live.enqueue_prompt("queued".into(), Vec::new(), PromptQueueMode::Queue);
 
         let mut rx = live.subscribe();
-        live.enqueue_prompt("urgent".into(), Vec::new(), PromptQueueMode::Steer);
+        live.enqueue_prompt(
+            "urgent".into(),
+            vec!["uploads/spec.md".into()],
+            PromptQueueMode::Steer,
+        );
 
         {
             let st = live.state.lock().unwrap();
             let queued: Vec<String> = st.queued.iter().map(|q| q.text.clone()).collect();
-            assert_eq!(queued, vec!["urgent".to_string(), "queued".to_string()]);
+            assert_eq!(queued, vec!["queued".to_string()]);
         }
-        assert!(cancel_tok.is_cancelled());
-
-        let ev_q = rx.try_recv().unwrap();
+        assert!(!cancel_tok.is_cancelled());
         assert_eq!(
-            ev_q.event,
-            HarnessEvent::QueueUpdated {
-                queued_prompts: vec!["urgent".to_string(), "queued".to_string()],
+            live.runtime_steer.try_pop(),
+            Some(crate::runtimes::RuntimeSteerMessage {
+                text: "urgent".to_string(),
+                attachments: vec!["uploads/spec.md".to_string()],
+            })
+        );
+
+        let ev_u = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev_u.event,
+            HarnessEvent::UserMessage {
+                ref text,
+                ref attachments,
+                turn_seq: None,
+                ..
+            } if text == "urgent" && attachments == &vec!["uploads/spec.md".to_string()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn switch_model_updates_context_limit_for_runtime_models() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        let mut rx = live.subscribe();
+
+        let mode = mgr
+            .switch_model(&session.id, "antigravity", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(mode, SwitchMode::HandoffBridge);
+
+        let updated = store.get_session(&session.id).unwrap().unwrap();
+        assert_eq!(updated.context_limit, 1_000_000);
+
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev.event,
+            HarnessEvent::ModelSwitched {
+                ref to_provider,
+                ref to_model,
+                to_context_limit: 1_000_000,
+                ..
+            } if to_provider == "antigravity" && to_model == "gemini-4-neon-high"
+        ));
+    }
+
+    #[tokio::test]
+    async fn historical_snapshot_hydrates_subagent_ids_from_store() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.status = SessionStatus::Completed;
+        parent.ended_at = Some(blirp_core::now_ms());
+        store.insert_session(&parent).unwrap();
+
+        let mut child_a = make_session(&project.id, &work, PermissionMode::Plan);
+        child_a.agent = "subagent:worker".into();
+        child_a.parent_session_id = Some(parent.id.clone());
+        child_a.started_at = parent.started_at + 10;
+        store.insert_session(&child_a).unwrap();
+
+        let mut child_b = make_session(&project.id, &work, PermissionMode::Plan);
+        child_b.agent = "subagent:reviewer".into();
+        child_b.parent_session_id = Some(parent.id.clone());
+        child_b.started_at = parent.started_at + 20;
+        store.insert_session(&child_b).unwrap();
+
+        let (snap, status) = mgr.historical_snapshot(&parent.id).unwrap();
+        assert_eq!(status, SessionStatus::Completed);
+        let HarnessServerMessage::Snapshot { subagent_ids, .. } = snap else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(subagent_ids, vec![child_a.id.clone(), child_b.id.clone()]);
+
+        let live = LiveHarnessSession::new(&store, &parent, work.clone(), false, None);
+        let live_snap = live.snapshot(&store).unwrap();
+        let HarnessServerMessage::Snapshot {
+            subagent_ids: live_subagents,
+            ..
+        } = live_snap
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(live_subagents, vec![child_a.id, child_b.id]);
+    }
+
+    #[tokio::test]
+    async fn cancel_subagent_ignores_continue_from_and_stops_managed_child() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&parent).unwrap();
+        let _parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+
+        // A live continue_from / fork session has parent_session_id == Some(parent.id),
+        // origin = Blirp, agent = "claude_code", and managed_by_parent = false.
+        let mut fork = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        fork.agent = "claude_code".into();
+        fork.origin = SessionOrigin::Blirp;
+        fork.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&fork).unwrap();
+        let fork_live = mgr.ensure_live_session(&fork.id).unwrap();
+        assert!(!fork_live.managed_by_parent);
+
+        mgr.handle_client_message(
+            &parent.id,
+            HarnessClientMessage::CancelSubagent {
+                subagent_id: fork.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !fork_live.session_cancel.is_cancelled(),
+            "CancelSubagent must not stop a live continue_from/fork session"
+        );
+
+        // An unmanaged session with agent = "subagent:worker" must also not be stopped.
+        let mut unmanaged_sub = make_session(&project.id, &work, PermissionMode::Plan);
+        unmanaged_sub.agent = "subagent:worker".into();
+        unmanaged_sub.origin = SessionOrigin::Blirp;
+        unmanaged_sub.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&unmanaged_sub).unwrap();
+        let unmanaged_live = mgr.ensure_live_session(&unmanaged_sub.id).unwrap();
+        assert!(!unmanaged_live.managed_by_parent);
+
+        mgr.handle_client_message(
+            &parent.id,
+            HarnessClientMessage::CancelSubagent {
+                subagent_id: unmanaged_sub.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !unmanaged_live.session_cancel.is_cancelled(),
+            "CancelSubagent must require managed_by_parent == true"
+        );
+
+        // A managed subagent child IS stopped.
+        let mut managed_sub = make_session(&project.id, &work, PermissionMode::Plan);
+        managed_sub.agent = "subagent:worker".into();
+        managed_sub.origin = SessionOrigin::Blirp;
+        managed_sub.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&managed_sub).unwrap();
+        let child_cancel = CancellationToken::new();
+        let managed_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &managed_sub,
+            work.clone(),
+            child_cancel.clone(),
+            Arc::new(ApprovalGate::new()),
+        ));
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(managed_sub.id.clone(), managed_live.clone());
+
+        mgr.handle_client_message(
+            &parent.id,
+            HarnessClientMessage::CancelSubagent {
+                subagent_id: managed_sub.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            child_cancel.is_cancelled(),
+            "CancelSubagent must stop a managed subagent child"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_child_guard_drop_finalizes_on_abort_and_skips_when_completed() {
+        let (_dir, paths, store, work, _mgr) = make_manager();
+        let (server_tx, mut server_rx) = broadcast::channel::<ServerEvent>(16);
+        let mgr =
+            HarnessManager::new(paths, store.clone(), Config::default(), Some(server_tx)).unwrap();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&parent).unwrap();
+        let parent_live = Arc::new(LiveHarnessSession::new(
+            &store,
+            &parent,
+            work.clone(),
+            false,
+            None,
+        ));
+        let mut parent_rx = parent_live.subscribe();
+
+        // 1. Aborted guard (completed = false) marks DB row Detached, notifies ServerEvent,
+        //    emits terminal SubagentSpawned, and removes child from live sessions.
+        let mut child_aborted = make_session(&project.id, &work, PermissionMode::Plan);
+        child_aborted.agent = "subagent:worker".into();
+        child_aborted.status = SessionStatus::Working;
+        child_aborted.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&child_aborted).unwrap();
+        let aborted_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &child_aborted,
+            work.clone(),
+            CancellationToken::new(),
+            parent_live.gate.clone(),
+        ));
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(child_aborted.id.clone(), aborted_live);
+
+        {
+            let _guard = ManagedChildGuard {
+                sessions: mgr.sessions.clone(),
+                child_id: child_aborted.id.clone(),
+                completed: false,
+                store: store.clone(),
+                parent: parent_live.clone(),
+                role_label: "worker (anthropic/claude-sonnet-4-6)".into(),
+                call_id: "call-abort-1".into(),
+                server_events: mgr.server_events.clone(),
+            };
+        }
+
+        assert!(mgr.get_live(&child_aborted.id).is_none());
+        let stored_aborted = store.get_session(&child_aborted.id).unwrap().unwrap();
+        assert_eq!(stored_aborted.status, SessionStatus::Detached);
+        assert!(stored_aborted.ended_at.is_some());
+
+        let srv_ev = server_rx.try_recv().unwrap();
+        assert!(matches!(
+            srv_ev,
+            ServerEvent::SessionUpdated { ref session }
+                if session.id == child_aborted.id && session.status == SessionStatus::Detached
+        ));
+
+        let parent_ev = parent_rx.try_recv().unwrap();
+        assert_eq!(
+            parent_ev.event,
+            HarnessEvent::SubagentSpawned {
+                child_session_id: child_aborted.id.clone(),
+                role: "worker (anthropic/claude-sonnet-4-6)".into(),
+                status: SessionStatus::Detached,
+                call_id: Some("call-abort-1".into()),
             }
+        );
+
+        // 2. Normal completion (completed = true) removes child from live sessions without
+        //    overwriting Completed status or emitting a duplicate SubagentSpawned event.
+        let mut child_done = make_session(&project.id, &work, PermissionMode::Plan);
+        child_done.agent = "subagent:worker".into();
+        child_done.status = SessionStatus::Completed;
+        child_done.ended_at = Some(blirp_core::now_ms());
+        child_done.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&child_done).unwrap();
+        let done_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &child_done,
+            work.clone(),
+            CancellationToken::new(),
+            parent_live.gate.clone(),
+        ));
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(child_done.id.clone(), done_live);
+
+        {
+            let mut guard = ManagedChildGuard {
+                sessions: mgr.sessions.clone(),
+                child_id: child_done.id.clone(),
+                completed: false,
+                store: store.clone(),
+                parent: parent_live.clone(),
+                role_label: "worker (anthropic/claude-sonnet-4-6)".into(),
+                call_id: "call-done-1".into(),
+                server_events: mgr.server_events.clone(),
+            };
+            guard.completed = true;
+        }
+
+        assert!(mgr.get_live(&child_done.id).is_none());
+        let stored_done = store.get_session(&child_done.id).unwrap().unwrap();
+        assert_eq!(stored_done.status, SessionStatus::Completed);
+        assert!(server_rx.try_recv().is_err());
+        assert!(parent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn finish_turn_requeues_leftover_runtime_steers_in_fifo_order() {
+        let (_dir, _paths, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        session.engine_kind = EngineKind::Runtime;
+        session.provider_id = Some("codex".into());
+        store.insert_session(&session).unwrap();
+        let live = LiveHarnessSession::new(&store, &session, work.clone(), false, None);
+
+        {
+            let mut st = live.state.lock().unwrap();
+            st.running_turn = true;
+            st.engine_kind = EngineKind::Runtime;
+            st.active_turn_cancel = Some(CancellationToken::new());
+        }
+        live.enqueue_prompt("existing".into(), Vec::new(), PromptQueueMode::Queue);
+        live.enqueue_prompt("first".into(), vec!["a.png".into()], PromptQueueMode::Steer);
+        live.enqueue_prompt(
+            "second".into(),
+            vec!["b.png".into()],
+            PromptQueueMode::Steer,
+        );
+
+        let mut rx = live.subscribe();
+        live.finish_turn();
+
+        {
+            let st = live.state.lock().unwrap();
+            assert!(!st.running_turn);
+            assert!(st.active_turn_cancel.is_none());
+            let items: Vec<(String, Vec<String>)> = st
+                .queued
+                .iter()
+                .map(|q| (q.text.clone(), q.attachments.clone()))
+                .collect();
+            assert_eq!(
+                items,
+                vec![
+                    ("first".to_string(), vec!["a.png".to_string()]),
+                    ("second".to_string(), vec!["b.png".to_string()]),
+                    ("existing".to_string(), Vec::new()),
+                ]
+            );
+        }
+        assert!(live.runtime_steer.try_pop().is_none());
+
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(
+            ev.event,
+            HarnessEvent::QueueUpdated {
+                queued_prompts: vec![
+                    "first".to_string(),
+                    "second".to_string(),
+                    "existing".to_string(),
+                ],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_steer_via_handle_client_message_persists_user_turn_and_event() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        session.engine_kind = EngineKind::Runtime;
+        session.provider_id = Some("codex".into());
+        session.model_id = Some("gpt-5.4".into());
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+
+        {
+            let mut st = live.state.lock().unwrap();
+            st.running_turn = true;
+            st.engine_kind = EngineKind::Runtime;
+            st.provider_id = "codex".into();
+            st.model_id = "gpt-5.4".into();
+        }
+
+        // 1. Direct runtime steer via SendPrompt { mode: Steer }.
+        mgr.handle_client_message(
+            &session.id,
+            HarnessClientMessage::SendPrompt {
+                text: "steer directly".into(),
+                attachments: vec!["uploads/a.png".into()],
+                mode: PromptQueueMode::Steer,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Steer a queued prompt via SteerQueuedPrompt.
+        live.enqueue_prompt(
+            "queued to steer".into(),
+            vec!["uploads/b.png".into()],
+            PromptQueueMode::Queue,
+        );
+        mgr.handle_client_message(
+            &session.id,
+            HarnessClientMessage::SteerQueuedPrompt { index: 0 },
+        )
+        .await
+        .unwrap();
+
+        let turns = store.list_harness_turns(&session.id).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(turns[0].provider_id, "codex");
+        assert_eq!(turns[0].model_id, "gpt-5.4");
+        let msg0: CanonicalMessage = serde_json::from_str(&turns[0].canonical_json).unwrap();
+        assert_eq!(msg0.plain_text(), "steer directly");
+
+        assert_eq!(turns[1].role, "user");
+        let msg1: CanonicalMessage = serde_json::from_str(&turns[1].canonical_json).unwrap();
+        assert_eq!(msg1.plain_text(), "queued to steer");
+
+        let (events, _) = store.events_page(&session.id, -1, 50).unwrap();
+        let user_events: Vec<_> = events
+            .into_iter()
+            .filter(|e| e.kind == EventKind::User)
+            .collect();
+        assert_eq!(user_events.len(), 2);
+        assert_eq!(user_events[0].text, "steer directly");
+        assert_eq!(
+            user_events[0].meta.as_ref().unwrap()["attachments"],
+            serde_json::json!(["uploads/a.png"])
+        );
+        assert_eq!(
+            user_events[0].meta.as_ref().unwrap()["turn_seq"],
+            serde_json::json!(turns[0].turn_seq)
+        );
+        assert_eq!(user_events[1].text, "queued to steer");
+        assert_eq!(
+            user_events[1].meta.as_ref().unwrap()["attachments"],
+            serde_json::json!(["uploads/b.png"])
+        );
+        assert_eq!(
+            user_events[1].meta.as_ref().unwrap()["turn_seq"],
+            serde_json::json!(turns[1].turn_seq)
         );
     }
 }

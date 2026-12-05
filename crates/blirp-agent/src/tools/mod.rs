@@ -32,6 +32,7 @@ pub struct SubagentRequest {
     pub model_id: Option<String>,
     pub isolated_worktree: bool,
     pub permission_mode: Option<PermissionMode>,
+    pub call_id: String,
 }
 
 /// Callback invoked by the `spawn_subagent` tool to launch a child session on
@@ -298,6 +299,7 @@ impl ToolRegistry {
                     model_id,
                     isolated_worktree,
                     permission_mode,
+                    call_id: ctx.call_id.clone(),
                 })
                 .await
                 {

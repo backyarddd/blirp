@@ -327,7 +327,7 @@ impl Store {
         let sql = format!(
             "SELECT s.* FROM sessions s
              WHERE s.machine_id = ?1 AND s.last_activity_at >= ?3 AND s.last_activity_at <= ?2
-               AND NOT (s.origin = 'external' AND s.parent_session_id IS NOT NULL)
+               AND NOT (s.parent_session_id IS NOT NULL AND (s.origin = 'external' OR s.agent LIKE 'subagent:%' OR s.agent LIKE 'review:%'))
                AND s.status IN ('idle','completed','failed','detached')
                AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id
                                  AND p.deleted = 1 AND p.merged_into IS NULL)

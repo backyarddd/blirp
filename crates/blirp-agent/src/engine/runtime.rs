@@ -35,6 +35,7 @@ pub struct RuntimeTurnParams {
     pub extra_env: Vec<(String, String)>,
     pub attachments: Vec<String>,
     pub blirp_home: PathBuf,
+    pub steer: Option<crate::runtimes::RuntimeSteerQueue>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +149,7 @@ impl RuntimeEngine {
             attachments: params.attachments,
             blirp_home: params.blirp_home,
             quota: Some(self.quota.clone()),
+            steer: params.steer,
         };
 
         let (
@@ -194,6 +196,8 @@ impl RuntimeEngine {
             let mut turn_cost: f64 = 0.0;
             let mut prev_ctx_used: i64 = init_ctx_used;
             let mut prev_ctx_limit: i64 = init_ctx_limit;
+            let mut tool_names: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
 
             while let Some(ev) = rt_rx.recv().await {
                 match ev {
@@ -265,6 +269,66 @@ impl RuntimeEngine {
                             cost_usd: cum_cost,
                         });
                     }
+                    HarnessEvent::ToolCallStarted {
+                        ref turn_id,
+                        ref call_id,
+                        ref name,
+                        ref input_preview,
+                        ..
+                    } => {
+                        tool_names.insert(call_id.clone(), name.clone());
+                        if let Ok(seq) = fwd_store.next_event_seq(&fwd_sid) {
+                            let preview: String =
+                                input_preview.to_string().chars().take(1000).collect();
+                            let _ = fwd_store.insert_event(Event {
+                                session_id: fwd_sid.clone(),
+                                seq,
+                                ts: blirp_core::now_ms(),
+                                kind: EventKind::ToolCall,
+                                text: redact(&format!("{name}({preview})")).into_owned(),
+                                meta: Some(json!({
+                                    "turn_id": turn_id,
+                                    "call_id": call_id,
+                                    "tool": name,
+                                    "arguments": input_preview,
+                                })),
+                            });
+                        }
+                        let _ = fwd_tx.send(ev);
+                    }
+                    HarnessEvent::ToolCallFinished {
+                        ref turn_id,
+                        ref call_id,
+                        ok,
+                        duration_ms,
+                        ref summary,
+                    } => {
+                        let tool_name = tool_names.remove(call_id).unwrap_or_default();
+                        if let Ok(seq) = fwd_store.next_event_seq(&fwd_sid) {
+                            let clipped: String = summary.chars().take(4000).collect();
+                            let text = if tool_name.is_empty() {
+                                clipped
+                            } else {
+                                format!("{tool_name}: {clipped}")
+                            };
+                            let _ = fwd_store.insert_event(Event {
+                                session_id: fwd_sid.clone(),
+                                seq,
+                                ts: blirp_core::now_ms(),
+                                kind: EventKind::ToolResult,
+                                text: redact(&text).into_owned(),
+                                meta: Some(json!({
+                                    "turn_id": turn_id,
+                                    "call_id": call_id,
+                                    "tool": tool_name,
+                                    "ok": ok,
+                                    "duration_ms": duration_ms,
+                                    "summary": summary,
+                                })),
+                            });
+                        }
+                        let _ = fwd_tx.send(ev);
+                    }
                     other => {
                         let _ = fwd_tx.send(other);
                     }
@@ -282,7 +346,8 @@ impl RuntimeEngine {
         match result {
             Ok(rt) => {
                 for quota in rt.quota_updates {
-                    self.quota.record(quota);
+                    self.quota.record(quota.clone());
+                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota });
                 }
                 if let Some(ref ext_id) = rt.external_session_id {
                     let _ = self.store.modify_session(&params.session_id, |s| {

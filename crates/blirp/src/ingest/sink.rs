@@ -117,7 +117,20 @@ impl<'e> StoreSink<'e> {
             }
             let existing = store.session_by_agent_id(agent, &asid)?;
             let parent = match &p.meta.parent {
-                Some(pa) => store.session_by_agent_id(agent, pa)?,
+                Some(pa) => match store.session_by_agent_id(agent, pa)? {
+                    Some(found) => Some(found),
+                    None => {
+                        let alias = match agent {
+                            "claude" => Some("claude_code"),
+                            "gemini" => Some("gemini_cli"),
+                            _ => None,
+                        };
+                        match alias {
+                            Some(a) => store.session_by_agent_id(a, pa)?,
+                            None => None,
+                        }
+                    }
+                },
                 None => None,
             };
             let foreign =

@@ -23,6 +23,7 @@ import { app } from '../app.svelte';
 import { isLive } from '../status';
 import { backoffDelay } from '../terminal/protocol';
 import { stripAnsi } from './ansi';
+import { usageStore } from './usage.svelte';
 
 export type HarnessConnState = 'connecting' | 'open' | 'reconnecting' | 'exited' | 'closed';
 
@@ -216,6 +217,15 @@ export interface AuditEntry {
   callId?: string;
 }
 
+export interface SubagentActivityItem {
+  id: string;
+  ts: number;
+  kind: string;
+  text: string;
+  toolName?: string;
+  ok?: boolean | null;
+}
+
 export interface SubagentEntry {
   id: string;
   role: string;
@@ -229,6 +239,7 @@ export interface SubagentEntry {
   summary?: string;
   durationMs?: number | null;
   turnSeq?: number;
+  activity?: SubagentActivityItem[];
 }
 
 const SUBAGENT_TOOL_NAME_RE = /^(?:invoke_subagent|spawn_subagent|task|agent)$/i;
@@ -425,7 +436,19 @@ export class HarnessStreamStore {
   #turnCounter = 0;
   #turnSeqById = new Map<string, number>();
   #pendingUserSeq = 0;
+  #subagentActivitySeq = 0;
   #sawQueueUpdated = false;
+
+  #findSubagentByCallId(callId: string): SubagentEntry | undefined {
+    const byTool = this.#subagentById.get(`tool:${callId}`);
+    if (byTool) return byTool;
+    const direct = this.#subagentById.get(callId);
+    if (direct) return direct;
+    for (const sub of this.#subagentById.values()) {
+      if (sub.toolCallId === callId) return sub;
+    }
+    return undefined;
+  }
 
   #finalizeWorkingToolSubagents(finalStatus: SessionStatus): boolean {
     let changed = false;
@@ -598,16 +621,92 @@ export class HarnessStreamStore {
         this.#rebuildFromEvents(parsed.events);
         this.#lastSeq = parsed.last_seq;
         const sessionLive = isLive(parsed.session.status);
+        const linkedCallIds = new Set<string>();
+        for (const sub of this.#subagentById.values()) {
+          if (sub.toolCallId) linkedCallIds.add(sub.toolCallId);
+        }
+        const unlinkedSpawnTools = this.items.filter(
+          (it): it is Extract<StreamItem, { kind: 'tool' }> =>
+            it.kind === 'tool' && it.name === 'spawn_subagent' && !linkedCallIds.has(it.callId),
+        );
+        const takeSpawnTool = (
+          childId: string,
+          roleHint?: string,
+        ): Extract<StreamItem, { kind: 'tool' }> | undefined => {
+          let idx = unlinkedSpawnTools.findIndex(
+            (it) =>
+              it.output.includes(childId) || (it.summary !== null && it.summary.includes(childId)),
+          );
+          if (idx === -1 && roleHint) {
+            idx = unlinkedSpawnTools.findIndex(
+              (it) => extractSubagentRole(it.name, it.inputPreview) === roleHint,
+            );
+          }
+          if (idx === -1 && unlinkedSpawnTools.length > 0) {
+            idx = 0;
+          }
+          if (idx === -1) return undefined;
+          const [matched] = unlinkedSpawnTools.splice(idx, 1);
+          return matched;
+        };
         for (const id of parsed.subagent_ids) {
-          if (!this.#subagentById.has(id)) {
+          const existing = this.#subagentById.get(id);
+          if (!existing) {
             const known = app.sessionById.get(id);
+            const matchedTool = takeSpawnTool(id, known?.title ?? undefined);
+            const prompt = matchedTool
+              ? extractSubagentPrompt(matchedTool.inputPreview)
+              : undefined;
+            const model = matchedTool ? extractSubagentModel(matchedTool.inputPreview) : undefined;
             this.#subagentById.set(id, {
               id,
-              role: known?.title ?? 'Subagent',
+              role:
+                known?.title ??
+                (matchedTool
+                  ? extractSubagentRole(matchedTool.name, matchedTool.inputPreview)
+                  : 'Subagent'),
               status: known?.status ?? (sessionLive ? 'working' : 'completed'),
-              ts: known?.started_at ?? Date.now(),
+              ts: known?.started_at ?? matchedTool?.ts ?? Date.now(),
               kind: 'session',
+              ...(matchedTool ? { toolCallId: matchedTool.callId } : {}),
+              ...(prompt !== undefined ? { prompt } : {}),
+              ...(model !== undefined ? { model } : {}),
+              ...(matchedTool && matchedTool.output ? { output: matchedTool.output } : {}),
+              ...(matchedTool && matchedTool.summary !== null
+                ? { summary: matchedTool.summary }
+                : {}),
+              ...(matchedTool && matchedTool.durationMs !== null
+                ? { durationMs: matchedTool.durationMs }
+                : {}),
+              ...(matchedTool ? { turnSeq: matchedTool.turnSeq } : {}),
             });
+          } else if (existing.kind === 'session' && !existing.toolCallId) {
+            const matchedTool = takeSpawnTool(id, existing.role || undefined);
+            if (matchedTool) {
+              const prompt =
+                existing.prompt ?? extractSubagentPrompt(matchedTool.inputPreview);
+              const model = existing.model ?? extractSubagentModel(matchedTool.inputPreview);
+              const output =
+                existing.output ?? (matchedTool.output ? matchedTool.output : undefined);
+              const summary =
+                existing.summary ?? (matchedTool.summary !== null ? matchedTool.summary : undefined);
+              const durationMs =
+                existing.durationMs !== undefined
+                  ? existing.durationMs
+                  : matchedTool.durationMs !== null
+                    ? matchedTool.durationMs
+                    : undefined;
+              this.#subagentById.set(id, {
+                ...existing,
+                toolCallId: matchedTool.callId,
+                ...(prompt !== undefined ? { prompt } : {}),
+                ...(model !== undefined ? { model } : {}),
+                ...(output !== undefined ? { output } : {}),
+                ...(summary !== undefined ? { summary } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                ...(existing.turnSeq === undefined ? { turnSeq: matchedTool.turnSeq } : {}),
+              });
+            }
           }
         }
         if (!sessionLive) {
@@ -985,18 +1084,20 @@ export class HarnessStreamStore {
           ev.name !== 'spawn_subagent'
         ) {
           const subId = `tool:${ev.call_id}`;
+          const existingSub = this.#subagentById.get(subId);
           const prompt = extractSubagentPrompt(ev.input_preview);
           const model = extractSubagentModel(ev.input_preview);
           this.#subagentById.set(subId, {
             id: subId,
             role: extractSubagentRole(ev.name, ev.input_preview),
-            status: 'working',
-            ts,
+            status: existingSub?.status ?? 'working',
+            ts: existingSub ? existingSub.ts : ts,
             kind: 'tool',
             toolCallId: ev.call_id,
             turnSeq,
             ...(prompt !== undefined ? { prompt } : {}),
             ...(model !== undefined ? { model } : {}),
+            ...(existingSub?.activity !== undefined ? { activity: existingSub.activity } : {}),
           });
           subagentChanged = true;
         }
@@ -1014,10 +1115,9 @@ export class HarnessStreamStore {
             };
           }
         }
-        const toolSubId = `tool:${ev.call_id}`;
-        const existingSub = this.#subagentById.get(toolSubId);
+        const existingSub = this.#findSubagentByCallId(ev.call_id);
         if (existingSub) {
-          this.#subagentById.set(toolSubId, {
+          this.#subagentById.set(existingSub.id, {
             ...existingSub,
             output: (existingSub.output ?? '') + ev.chunk,
           });
@@ -1078,12 +1178,12 @@ export class HarnessStreamStore {
             };
           }
         }
-        const toolSubId = `tool:${ev.call_id}`;
-        const existingSub = this.#subagentById.get(toolSubId);
+        const existingSub = this.#findSubagentByCallId(ev.call_id);
         if (existingSub) {
-          this.#subagentById.set(toolSubId, {
+          this.#subagentById.set(existingSub.id, {
             ...existingSub,
-            status: ev.ok ? 'completed' : 'failed',
+            status:
+              existingSub.kind === 'tool' ? (ev.ok ? 'completed' : 'failed') : existingSub.status,
             summary: ev.summary,
             durationMs: ev.duration_ms,
           });
@@ -1169,12 +1269,52 @@ export class HarnessStreamStore {
           });
         }
         const existingSub = this.#subagentById.get(ev.child_session_id);
+        const callId = ev.call_id ?? existingSub?.toolCallId;
+        const placeholderSub = callId ? this.#subagentById.get(`tool:${callId}`) : undefined;
+        if (placeholderSub && callId) {
+          this.#subagentById.delete(`tool:${callId}`);
+        }
+        const toolIdx = callId ? this.#toolIndexByCall.get(callId) : undefined;
+        const toolItem = toolIdx !== undefined ? items[toolIdx] : undefined;
+        const linkedTool = toolItem && toolItem.kind === 'tool' ? toolItem : undefined;
+        const prompt =
+          existingSub?.prompt ??
+          (linkedTool ? extractSubagentPrompt(linkedTool.inputPreview) : undefined);
+        const model =
+          existingSub?.model ??
+          (linkedTool ? extractSubagentModel(linkedTool.inputPreview) : undefined);
+        const output =
+          existingSub?.output ||
+          (linkedTool && linkedTool.output ? linkedTool.output : undefined) ||
+          placeholderSub?.output;
+        const summary =
+          existingSub?.summary ??
+          (linkedTool && linkedTool.summary !== null ? linkedTool.summary : undefined) ??
+          placeholderSub?.summary;
+        const durationMs =
+          existingSub?.durationMs !== undefined
+            ? existingSub.durationMs
+            : linkedTool && linkedTool.durationMs !== null
+              ? linkedTool.durationMs
+              : placeholderSub?.durationMs;
+        const turnSeq =
+          existingSub?.turnSeq ?? linkedTool?.turnSeq ?? placeholderSub?.turnSeq;
+        const activity = existingSub?.activity ?? placeholderSub?.activity;
+
         this.#subagentById.set(ev.child_session_id, {
           id: ev.child_session_id,
           role: ev.role || existingSub?.role || '',
           status: ev.status,
           ts: existingSub ? existingSub.ts : ts,
           kind: 'session',
+          ...(callId ? { toolCallId: callId } : {}),
+          ...(prompt !== undefined ? { prompt } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(output !== undefined ? { output } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(turnSeq !== undefined ? { turnSeq } : {}),
+          ...(activity !== undefined ? { activity } : {}),
         });
         if (!this.subagentIds.includes(ev.child_session_id)) {
           this.subagentIds = [...this.subagentIds, ev.child_session_id];
@@ -1182,9 +1322,64 @@ export class HarnessStreamStore {
         subagentChanged = true;
         break;
       }
+      case 'subagent_event': {
+        let target = this.#findSubagentByCallId(ev.call_id);
+        if (!target) {
+          target = {
+            id: `tool:${ev.call_id}`,
+            role: ev.tool_name || 'Subagent',
+            status: 'working',
+            ts,
+            kind: 'tool',
+            toolCallId: ev.call_id,
+            activity: [],
+          };
+        }
+        const prevActivity = target.activity ?? [];
+        const last = prevActivity[prevActivity.length - 1];
+        let nextActivity: SubagentActivityItem[];
+        if (
+          (ev.kind === 'text' || ev.kind === 'thinking') &&
+          last &&
+          last.kind === ev.kind &&
+          last.text.length + ev.text.length <= 16_000
+        ) {
+          nextActivity = [
+            ...prevActivity.slice(0, -1),
+            {
+              ...last,
+              text: last.text + ev.text,
+            },
+          ];
+        } else {
+          const nextItem: SubagentActivityItem = {
+            id: `sa-${seq}-${++this.#subagentActivitySeq}`,
+            ts,
+            kind: ev.kind,
+            text: ev.text,
+            ...(ev.tool_name ? { toolName: ev.tool_name } : {}),
+            ...(ev.ok !== null && ev.ok !== undefined ? { ok: ev.ok } : {}),
+          };
+          nextActivity = [...prevActivity, nextItem];
+          if (nextActivity.length > 200) {
+            nextActivity = nextActivity.slice(nextActivity.length - 200);
+          }
+        }
+        this.#subagentById.set(target.id, {
+          ...target,
+          activity: nextActivity,
+        });
+        subagentChanged = true;
+        break;
+      }
+      case 'quota_updated': {
+        usageStore.recordQuota(ev.quota);
+        break;
+      }
       case 'model_switched': {
         this.providerId = ev.to_provider;
         this.modelId = ev.to_model;
+        this.contextLimit = ev.to_context_limit > 0 ? ev.to_context_limit : 0;
         items.push({
           kind: 'model_switch',
           id: `ms-${seq}`,
@@ -1385,10 +1580,6 @@ export class HarnessStreamStore {
             sentAfterSeq: this.#lastSeq,
           },
         ];
-      } else if (mode === 'steer' && this.session.engine_kind === 'runtime') {
-        const label =
-          trimmed || (attachments.length > 0 ? `[${attachments.length} attachment(s)]` : '');
-        this.queuedPrompts = [label, ...this.queuedPrompts];
       } else if (mode === 'queue') {
         const label =
           trimmed || (attachments.length > 0 ? `[${attachments.length} attachment(s)]` : '');
@@ -1409,21 +1600,17 @@ export class HarnessStreamStore {
   steerQueuedPrompt(index: number): boolean {
     const sent = this.#send({ type: 'steer_queued_prompt', index });
     if (sent) {
-      if (this.session.engine_kind === 'runtime') {
-        const target = this.queuedPrompts[index];
-        if (target !== undefined) {
-          const rest = this.queuedPrompts.filter((_, i) => i !== index);
-          this.queuedPrompts = [target, ...rest];
-        }
-      } else {
-        this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
-      }
+      this.queuedPrompts = this.queuedPrompts.filter((_, i) => i !== index);
     }
     return sent;
   }
 
   cancelTurn(): boolean {
     return this.#send({ type: 'cancel_turn' });
+  }
+
+  cancelSubagent(subagentId: string): boolean {
+    return this.#send({ type: 'cancel_subagent', subagent_id: subagentId });
   }
 
   approve(requestId: string, decision: ApprovalDecision, message: string | null = null): boolean {

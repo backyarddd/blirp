@@ -609,6 +609,42 @@ pub fn builtin_models_for_provider(provider_id: &str) -> Vec<ModelSpec> {
         "gemini" => vec![
             ModelSpec {
                 provider_id: "gemini".into(),
+                model_id: "gemini-4-neon".into(),
+                display_name: "Gemini 4 Neon".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 65_536,
+                pricing: ModelPricing {
+                    input_per_million: 1.25,
+                    output_per_million: 10.0,
+                    cache_read_per_million: 0.3125,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "gemini".into(),
+                model_id: "gemini-4-hydrogen".into(),
+                display_name: "Gemini 4 Hydrogen".into(),
+                engine_kind: EngineKind::Native,
+                context_limit: 1_000_000,
+                max_output_tokens: 65_536,
+                pricing: ModelPricing {
+                    input_per_million: 1.25,
+                    output_per_million: 10.0,
+                    cache_read_per_million: 0.3125,
+                    cache_write_per_million: 0.0,
+                },
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                effort_levels: all_efforts(),
+            },
+            ModelSpec {
+                provider_id: "gemini".into(),
                 model_id: "gemini-4-carbon".into(),
                 display_name: "Gemini 4 Carbon".into(),
                 engine_kind: EngineKind::Native,
@@ -735,6 +771,107 @@ pub fn lookup_model(provider_id: &str, model_id: &str) -> Option<ModelSpec> {
     builtin_models_for_provider(provider_id)
         .into_iter()
         .find(|m| m.model_id == model_id)
+}
+
+fn strip_effort_suffix(model_id: &str) -> &str {
+    for suffix in ["-xhigh", "-medium", "-high", "-low", "-max"] {
+        if model_id.len() > suffix.len() {
+            let cut = model_id.len() - suffix.len();
+            if model_id.is_char_boundary(cut) && model_id[cut..].eq_ignore_ascii_case(suffix) {
+                return &model_id[..cut];
+            }
+        }
+    }
+    model_id
+}
+
+fn lookup_builtin_inferred(provider_id: &str, model_id: &str) -> Option<ModelSpec> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = lookup_model(provider_id, trimmed) {
+        return Some(exact);
+    }
+    let stripped = strip_effort_suffix(trimmed);
+    let unprefixed = stripped.rsplit_once('/').map_or(stripped, |(_, tail)| tail);
+    for builtin_provider in ["anthropic", "openai", "deepseek", "gemini", "openrouter"] {
+        for spec in builtin_models_for_provider(builtin_provider) {
+            if spec.model_id.eq_ignore_ascii_case(stripped)
+                || spec.model_id.eq_ignore_ascii_case(unprefixed)
+                || spec
+                    .model_id
+                    .rsplit_once('/')
+                    .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(unprefixed))
+            {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn infer_model_limits_heuristic(model_id: &str) -> (i64, i64) {
+    let stripped = strip_effort_suffix(model_id.trim());
+    let unprefixed = stripped.rsplit_once('/').map_or(stripped, |(_, tail)| tail);
+    let lower = unprefixed.to_ascii_lowercase();
+
+    if lower.contains("gemini-") || lower.contains("gemini_") {
+        return (1_000_000, 65_536);
+    }
+    if lower.contains("claude-opus-4-6")
+        || lower.contains("claude-opus-4-7")
+        || lower.contains("claude-opus-5")
+        || lower.contains("claude-sonnet-4-6")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-fable-5")
+        || lower.contains("[1m]")
+    {
+        return (1_000_000, 64_000);
+    }
+    if lower.contains("claude-") {
+        let max_out = if lower.contains("haiku") {
+            8_192
+        } else {
+            16_384
+        };
+        return (200_000, max_out);
+    }
+    if lower.contains("gpt-6") {
+        return (1_050_000, 128_000);
+    }
+    if lower.contains("gpt-5") {
+        return (400_000, 128_000);
+    }
+    if lower == "o3"
+        || lower.starts_with("o3-")
+        || lower.starts_with("o3_")
+        || lower == "o4"
+        || lower.starts_with("o4-")
+        || lower.starts_with("o4_")
+    {
+        return (200_000, 100_000);
+    }
+    if lower.contains("deepseek") {
+        return (128_000, 32_768);
+    }
+    (200_000, 32_000)
+}
+
+/// Infer a model's context window token limit from builtins or model-ID heuristics.
+pub fn infer_context_limit(provider_id: &str, model_id: &str) -> i64 {
+    if let Some(spec) = lookup_builtin_inferred(provider_id, model_id) {
+        return spec.context_limit;
+    }
+    infer_model_limits_heuristic(model_id).0
+}
+
+/// Infer a model's max output token limit from builtins or model-ID heuristics.
+pub fn infer_max_output_tokens(provider_id: &str, model_id: &str) -> i64 {
+    if let Some(spec) = lookup_builtin_inferred(provider_id, model_id) {
+        return spec.max_output_tokens;
+    }
+    infer_model_limits_heuristic(model_id).1
 }
 
 /// Compute USD cost from a [`ModelSpec`] and [`UsageReport`].
@@ -1593,5 +1730,77 @@ mod tests {
             );
         }
         assert!((parse_openrouter_price(Some("0.000003")) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn infer_context_and_max_output_limits_cover_builtins_and_heuristics() {
+        assert!(lookup_model("gemini", "gemini-4-neon").is_some());
+        assert!(lookup_model("gemini", "gemini-4-hydrogen").is_some());
+
+        assert_eq!(
+            infer_context_limit("antigravity", "gemini-4-neon-high"),
+            1_000_000
+        );
+        assert_eq!(
+            infer_max_output_tokens("antigravity", "gemini-4-neon-high"),
+            65_536
+        );
+
+        assert_eq!(
+            infer_context_limit("antigravity", "gemini-pro-orchestrator-neon"),
+            1_000_000
+        );
+        assert_eq!(
+            infer_max_output_tokens("antigravity", "gemini-pro-orchestrator-neon"),
+            65_536
+        );
+
+        assert_eq!(
+            infer_context_limit("opencode", "google/gemini-4-neon"),
+            1_000_000
+        );
+        assert_eq!(
+            infer_max_output_tokens("opencode", "google/gemini-4-neon"),
+            65_536
+        );
+
+        assert_eq!(
+            infer_context_limit("antigravity", "claude-opus-5-5-high"),
+            1_000_000
+        );
+        assert_eq!(
+            infer_max_output_tokens("antigravity", "claude-opus-5-5-high"),
+            64_000
+        );
+
+        assert_eq!(
+            infer_context_limit("anthropic", "claude-haiku-4-5"),
+            200_000
+        );
+        assert_eq!(
+            infer_max_output_tokens("anthropic", "claude-haiku-4-5"),
+            8_192
+        );
+
+        assert_eq!(infer_context_limit("openai", "gpt-6.2-sol"), 1_050_000);
+        assert_eq!(infer_max_output_tokens("openai", "gpt-6.2-sol"), 128_000);
+
+        assert_eq!(infer_context_limit("openai", "gpt-5.4"), 1_000_000);
+        assert_eq!(infer_context_limit("codex", "gpt-5.3-codex"), 400_000);
+        assert_eq!(infer_max_output_tokens("codex", "gpt-5.3-codex"), 128_000);
+
+        assert_eq!(infer_context_limit("openai", "o3"), 200_000);
+        assert_eq!(infer_context_limit("codex", "o3-pro"), 200_000);
+        assert_eq!(infer_max_output_tokens("codex", "o3-pro"), 100_000);
+
+        assert_eq!(infer_context_limit("deepseek", "deepseek-chat"), 128_000);
+        assert_eq!(infer_context_limit("custom", "deepseek-v3-custom"), 128_000);
+        assert_eq!(
+            infer_max_output_tokens("custom", "deepseek-v3-custom"),
+            32_768
+        );
+
+        assert_eq!(infer_context_limit("custom", "unknown-model"), 200_000);
+        assert_eq!(infer_max_output_tokens("custom", "unknown-model"), 32_000);
     }
 }

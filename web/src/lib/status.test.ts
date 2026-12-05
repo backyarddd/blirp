@@ -125,11 +125,17 @@ describe('groupSessions', () => {
     expect(sessionStatusInfo({ status: 'completed', stopped_by_user: false }).label).toBe('Completed');
     expect(sessionStatusInfo({ status: 'idle', stopped_by_user: true }).label).toBe('Idle');
   });
-  it('treats only ingested children as subagents', () => {
-    const sub = { ...mk('c1', 'a'), origin: 'external' as const, parent_session_id: 'p' };
-    const fork = { ...mk('c2', 'a'), parent_session_id: 'p' };
-    expect(isSubagent(sub)).toBe(true);
+  it('treats external, subagent:*, and review:* children as subagents, not continue_from forks', () => {
+    const extSub = { ...mk('c1', 'a'), origin: 'external' as const, parent_session_id: 'p1', agent: 'claude' };
+    const blirpSub = { ...mk('c2', 'a'), origin: 'blirp' as const, parent_session_id: 'p1', agent: 'subagent:worker' };
+    const reviewSub = { ...mk('c3', 'a'), origin: 'blirp' as const, parent_session_id: 'p1', agent: 'review:codex' };
+    const fork = { ...mk('c4', 'a'), origin: 'blirp' as const, parent_session_id: 'p1', agent: 'claude_code' };
+    const topLevel = { ...mk('c5', 'a'), origin: 'blirp' as const, parent_session_id: null, agent: 'subagent:worker' };
+    expect(isSubagent(extSub)).toBe(true);
+    expect(isSubagent(blirpSub)).toBe(true);
+    expect(isSubagent(reviewSub)).toBe(true);
     expect(isSubagent(fork)).toBe(false);
+    expect(isSubagent(topLevel)).toBe(false);
   });
   it('groups by project in first-seen order', () => {
     const groups = groupSessions([mk('1', 'b'), mk('2', 'a'), mk('3', 'b')], new Map([['a', alpha]]));

@@ -104,9 +104,10 @@ pub struct SessionFilter {
 /// pinned (and reads as live in the UI) without a replicated update.
 pub const REMOTE_LIVE_MS: i64 = 30 * 60_000;
 
-/// SQL condition for "is an ingested subagent session" (§8): continue/fork
-/// sessions also carry a parent but are the user's own (origin `blirp`).
-const IS_CHILD: &str = "(origin = 'external' AND parent_session_id IS NOT NULL)";
+/// SQL condition for "is a child subagent/review session" (§8): continue/fork
+/// sessions also carry a parent but are the user's own (origin `blirp` with a
+/// regular agent id).
+pub(crate) const IS_CHILD: &str = "((origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%') AND parent_session_id IS NOT NULL)";
 
 /// 1 when the session sorts as live (see [`SessionFilter::local_machine`]):
 /// `?1` the local machine id (or NULL), `?2` the activity cutoff for
@@ -384,16 +385,12 @@ impl Store {
     /// Newest sessions of a project, without ingested subagent children
     /// (their parent's session covers them, §8).
     pub fn recent_sessions(&self, project_id: &str, limit: i64) -> Result<Vec<Session>> {
-        self.read(|c| {
-            all(
-                c,
-                "SELECT * FROM sessions WHERE project_id = ?1
-                   AND NOT (origin = 'external' AND parent_session_id IS NOT NULL)
-                 ORDER BY started_at DESC, id DESC LIMIT ?2",
-                params![project_id, limit],
-                session_row,
-            )
-        })
+        let sql = format!(
+            "SELECT * FROM sessions WHERE project_id = ?1
+               AND NOT {IS_CHILD}
+             ORDER BY started_at DESC, id DESC LIMIT ?2"
+        );
+        self.read(|c| all(c, &sql, params![project_id, limit], session_row))
     }
 
     /// Live sessions first (a process is attached, so the user can act on
@@ -533,6 +530,14 @@ impl Store {
                 |r| r.get(0),
             )?)
         })
+    }
+
+    /// Child session IDs recorded under `parent_id`, ordered oldest first.
+    pub fn list_child_session_ids(&self, parent_id: &str) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT id FROM sessions WHERE {IS_CHILD} AND parent_session_id = ?1 ORDER BY started_at ASC, id ASC"
+        );
+        self.read(|c| all(c, &sql, params![parent_id], |r| r.get(0)))
     }
 
     pub fn insert_event(&self, e: Event) -> Result<bool> {
@@ -1274,5 +1279,100 @@ pub(super) mod tests {
                 .iter()
                 .any(|h| h.record_id.as_deref() == Some("r1"))
         );
+    }
+
+    #[test]
+    fn child_session_predicate_distinguishes_subagent_and_review_from_continue_from() {
+        let (_d, store) = temp_store();
+        let mut parent = session("parent", "p", 100);
+        parent.status = SessionStatus::Completed;
+        store.insert_session(&parent).unwrap();
+
+        let mut ext_child = session("ext_child", "p", 101);
+        ext_child.origin = SessionOrigin::External;
+        ext_child.agent = "claude_code".into();
+        ext_child.parent_session_id = Some("parent".into());
+        store.insert_session(&ext_child).unwrap();
+
+        let mut native_sub = session("native_sub", "p", 102);
+        native_sub.origin = SessionOrigin::Blirp;
+        native_sub.agent = "subagent:researcher".into();
+        native_sub.parent_session_id = Some("parent".into());
+        store.insert_session(&native_sub).unwrap();
+
+        let mut review_sub = session("review_sub", "p", 103);
+        review_sub.origin = SessionOrigin::Blirp;
+        review_sub.agent = "review:anthropic".into();
+        review_sub.parent_session_id = Some("parent".into());
+        store.insert_session(&review_sub).unwrap();
+
+        let mut fork = session("fork", "p", 104);
+        fork.origin = SessionOrigin::Blirp;
+        fork.agent = "claude_code".into();
+        fork.parent_session_id = Some("parent".into());
+        store.insert_session(&fork).unwrap();
+
+        // list_sessions with hide_children=true hides all child sessions but keeps continue_from/fork top-level.
+        let top_ids: Vec<_> = store
+            .list_sessions(&SessionFilter {
+                hide_children: true,
+                limit: 20,
+                ..SessionFilter::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(top_ids.contains(&"parent".to_string()));
+        assert!(top_ids.contains(&"fork".to_string()));
+        assert!(!top_ids.contains(&"ext_child".to_string()));
+        assert!(!top_ids.contains(&"native_sub".to_string()));
+        assert!(!top_ids.contains(&"review_sub".to_string()));
+
+        // recent_sessions hides child sessions too.
+        let recent_ids: Vec<_> = store
+            .recent_sessions("p", 10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(recent_ids.contains(&"parent".to_string()));
+        assert!(recent_ids.contains(&"fork".to_string()));
+        assert!(!recent_ids.contains(&"native_sub".to_string()));
+        assert!(!recent_ids.contains(&"review_sub".to_string()));
+
+        // parent filter, children_count, and list_child_session_ids include all three children.
+        let child_page_ids: Vec<_> = store
+            .list_sessions(&SessionFilter {
+                parent: Some("parent".into()),
+                limit: 20,
+                ..SessionFilter::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(child_page_ids.len(), 3);
+        assert!(child_page_ids.contains(&"ext_child".to_string()));
+        assert!(child_page_ids.contains(&"native_sub".to_string()));
+        assert!(child_page_ids.contains(&"review_sub".to_string()));
+
+        assert_eq!(store.children_count("parent").unwrap(), 3);
+        assert_eq!(
+            store.list_child_session_ids("parent").unwrap(),
+            vec!["ext_child", "native_sub", "review_sub"]
+        );
+
+        // DeleteSession cascade-deletes external, subagent:*, and review:* children,
+        // while keeping continue_from/fork alive with parent_session_id cleared.
+        store.delete_session("parent").unwrap();
+        assert!(store.get_session("parent").unwrap().is_none());
+        assert!(store.get_session("ext_child").unwrap().is_none());
+        assert!(store.get_session("native_sub").unwrap().is_none());
+        assert!(store.get_session("review_sub").unwrap().is_none());
+        let surviving_fork = store.get_session("fork").unwrap().unwrap();
+        assert_eq!(surviving_fork.parent_session_id, None);
     }
 }

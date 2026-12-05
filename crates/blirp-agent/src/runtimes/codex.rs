@@ -3,7 +3,7 @@
 //! Speaks JSONL-framed JSON-RPC 2.0 over piped stdin/stdout using the user's
 //! local ChatGPT Plus/Pro CLI login with zero PTY allocation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,10 +19,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, format_prompt_with_attachments,
-    resolve_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
-    write_json_line,
+    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
+    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
+    format_prompt_with_attachments, resolve_runtime_image_attachment, spawn_runtime_stdio,
+    spawn_stderr_drain, truncate_summary, write_json_line,
 };
 
 /// Mutable per-turn parser state for streaming Codex notifications.
@@ -33,6 +33,9 @@ pub struct CodexStreamState {
     pub tool_starts: HashMap<String, Instant>,
     pub thinking_started: Option<Instant>,
     pub quota_updates: Vec<ProviderQuota>,
+    pub main_thread_id: Option<String>,
+    pub active_turn_id: Option<String>,
+    pub collab_call_by_thread: HashMap<String, String>,
 }
 
 /// Result of parsing a single Codex JSON-RPC notification.
@@ -41,6 +44,8 @@ pub struct CodexParsedNotification {
     pub events: Vec<HarnessEvent>,
     /// `Some(Ok(()))` when the turn finished normally, `Some(Err(msg))` when it failed.
     pub turn_completed: Option<Result<(), String>>,
+    /// Server-side turn ID associated with `turn/completed` or `turn/failed`, if present.
+    pub completed_turn_id: Option<String>,
 }
 
 /// Map `PermissionMode` to Codex `approvalPolicy` and optional `sandbox` policy.
@@ -252,6 +257,59 @@ pub fn build_codex_approval_response(id: &JsonValue, decision: ApprovalDecision)
     })
 }
 
+fn register_collab_threads_and_states(
+    item: &JsonValue,
+    call_id: &str,
+    state: &mut CodexStreamState,
+    events: &mut Vec<HarnessEvent>,
+) {
+    if let Some(arr) = item.get("receiverThreadIds").and_then(JsonValue::as_array) {
+        for tid in arr
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .collab_call_by_thread
+                .insert(tid.to_string(), call_id.to_string());
+        }
+    }
+    for key in ["receiverThreadId", "agentThreadId", "threadId"] {
+        if let Some(tid) = item
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .collab_call_by_thread
+                .insert(tid.to_string(), call_id.to_string());
+        }
+    }
+    if let Some(states) = item.get("agentsStates").and_then(JsonValue::as_object) {
+        for (tid, st_val) in states {
+            if !tid.is_empty() {
+                state
+                    .collab_call_by_thread
+                    .insert(tid.clone(), call_id.to_string());
+            }
+            if let Some(text) = st_val
+                .get("status")
+                .or_else(|| st_val.get("message"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                events.push(HarnessEvent::SubagentEvent {
+                    call_id: call_id.to_string(),
+                    kind: "progress".to_string(),
+                    text: text.to_string(),
+                    tool_name: None,
+                    ok: None,
+                });
+            }
+        }
+    }
+}
+
 /// Parse a Codex JSON-RPC server notification into normalized `HarnessEvent`s.
 pub fn parse_codex_notification(
     turn_id: &str,
@@ -261,8 +319,157 @@ pub fn parse_codex_notification(
 ) -> CodexParsedNotification {
     let mut events = Vec::new();
     let mut turn_completed = None;
+    let mut completed_turn_id = None;
+
+    let notif_thread_id = params
+        .get("threadId")
+        .or_else(|| params.pointer("/turn/threadId"))
+        .and_then(JsonValue::as_str);
+
+    if let Some(tid) = notif_thread_id
+        && let Some(main) = state.main_thread_id.as_deref()
+        && tid != main
+    {
+        let call_id = state
+            .collab_call_by_thread
+            .get(tid)
+            .cloned()
+            .unwrap_or_else(|| tid.to_string());
+        match method {
+            "item/agentMessage/delta" | "agentMessage/delta" | "agentMessageDelta" => {
+                if let Some(delta) = extract_delta_text(params)
+                    && !delta.is_empty()
+                {
+                    events.push(HarnessEvent::SubagentEvent {
+                        call_id,
+                        kind: "text".to_string(),
+                        text: delta.to_string(),
+                        tool_name: None,
+                        ok: None,
+                    });
+                }
+            }
+            "item/started" => {
+                let item = params.get("item").unwrap_or(params);
+                let item_type = item
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                if matches!(
+                    item_type,
+                    "commandExecution"
+                        | "command_execution"
+                        | "fileChange"
+                        | "file_change"
+                        | "mcpToolCall"
+                        | "mcp_tool_call"
+                        | "webSearch"
+                        | "web_search"
+                        | "collabAgentToolCall"
+                        | "collab_agent_tool_call"
+                ) {
+                    let name = item
+                        .get("tool")
+                        .or_else(|| item.get("name"))
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(item_type)
+                        .to_string();
+                    let text = extract_command_string(item).unwrap_or_default();
+                    events.push(HarnessEvent::SubagentEvent {
+                        call_id,
+                        kind: "tool_start".to_string(),
+                        text,
+                        tool_name: Some(name),
+                        ok: None,
+                    });
+                }
+            }
+            "item/completed" => {
+                let item = params.get("item").unwrap_or(params);
+                let item_type = item
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                match item_type {
+                    "commandExecution"
+                    | "command_execution"
+                    | "fileChange"
+                    | "file_change"
+                    | "mcpToolCall"
+                    | "mcp_tool_call"
+                    | "webSearch"
+                    | "web_search"
+                    | "collabAgentToolCall"
+                    | "collab_agent_tool_call" => {
+                        let status_str = item
+                            .get("status")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("completed");
+                        let exit_code = item.get("exitCode").and_then(JsonValue::as_i64);
+                        let has_error = item.get("error").is_some_and(|e| !e.is_null());
+                        let ok = !has_error
+                            && !matches!(status_str, "failed" | "declined" | "cancelled" | "error")
+                            && exit_code.is_none_or(|code| code == 0);
+                        let summary = item
+                            .get("aggregatedOutput")
+                            .or_else(|| item.get("output"))
+                            .or_else(|| item.get("result"))
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| truncate_summary(s, 240))
+                            .or_else(|| {
+                                item.get("error")
+                                    .and_then(|e| e.get("message").or(Some(e)))
+                                    .and_then(JsonValue::as_str)
+                                    .map(|s| truncate_summary(s, 240))
+                            })
+                            .unwrap_or_else(|| match exit_code {
+                                Some(code) => format!("exit {code}"),
+                                None => status_str.to_string(),
+                            });
+                        events.push(HarnessEvent::SubagentEvent {
+                            call_id,
+                            kind: "tool_end".to_string(),
+                            text: summary,
+                            tool_name: None,
+                            ok: Some(ok),
+                        });
+                    }
+                    "reasoning" => {
+                        if let Some(text) = extract_reasoning_text(item) {
+                            events.push(HarnessEvent::SubagentEvent {
+                                call_id,
+                                kind: "thinking".to_string(),
+                                text,
+                                tool_name: None,
+                                ok: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return CodexParsedNotification {
+            events,
+            turn_completed: None,
+            completed_turn_id: None,
+        };
+    }
 
     match method {
+        "turn/started" => {
+            if let Some(tid) = params
+                .pointer("/turn/id")
+                .or_else(|| params.get("turnId"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state.active_turn_id = Some(tid.to_string());
+            }
+        }
         "item/agentMessage/delta" | "agentMessageDelta" | "delta" => {
             if let Some(delta) = extract_delta_text(params)
                 && !delta.is_empty()
@@ -393,11 +600,12 @@ pub fn parse_codex_notification(
                     state.tool_starts.insert(call_id.clone(), Instant::now());
                     events.push(HarnessEvent::ToolCallStarted {
                         turn_id: turn_id.to_string(),
-                        call_id,
+                        call_id: call_id.clone(),
                         name,
                         category: ToolCategory::Agent,
                         input_preview,
                     });
+                    register_collab_threads_and_states(item, &call_id, state, &mut events);
                 }
                 "reasoning" => {
                     state.thinking_started = Some(Instant::now());
@@ -508,6 +716,7 @@ pub fn parse_codex_notification(
 
                     let collab_output =
                         if matches!(item_type, "collabAgentToolCall" | "collab_agent_tool_call") {
+                            register_collab_threads_and_states(item, &call_id, state, &mut events);
                             item.get("output")
                                 .or_else(|| item.get("result"))
                                 .or_else(|| item.get("aggregatedOutput"))
@@ -570,6 +779,12 @@ pub fn parse_codex_notification(
         }
         "turn/completed" => {
             flush_codex_thinking(turn_id, state, &mut events);
+            completed_turn_id = params
+                .pointer("/turn/id")
+                .or_else(|| params.get("turnId"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let turn = params.get("turn").unwrap_or(params);
             let status = turn
                 .get("status")
@@ -589,6 +804,12 @@ pub fn parse_codex_notification(
         }
         "turn/failed" => {
             flush_codex_thinking(turn_id, state, &mut events);
+            completed_turn_id = params
+                .pointer("/turn/id")
+                .or_else(|| params.get("turnId"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let msg = params
                 .get("error")
                 .and_then(|e| e.get("message").or(Some(e)))
@@ -625,6 +846,7 @@ pub fn parse_codex_notification(
     CodexParsedNotification {
         events,
         turn_completed,
+        completed_turn_id,
     }
 }
 
@@ -635,11 +857,7 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
         .or_else(|| root.get("last"))
         .or_else(|| root.get("usage"))
         .unwrap_or(root);
-    let last_bucket = root
-        .get("last")
-        .or_else(|| root.get("total"))
-        .or_else(|| root.get("usage"))
-        .unwrap_or(root);
+    let last_bucket = root.get("last");
 
     let tokens_in = read_i64(total_bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
     let base_out = read_i64(total_bucket, &["outputTokens", "output_tokens"]).unwrap_or(0);
@@ -664,29 +882,20 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
     )
     .unwrap_or(0);
 
-    let last_in = read_i64(last_bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
-    let last_out = read_i64(last_bucket, &["outputTokens", "output_tokens"]).unwrap_or(0)
-        + read_i64(
-            last_bucket,
-            &["reasoningOutputTokens", "reasoning_output_tokens"],
-        )
-        .unwrap_or(0);
-    let last_cr = read_i64(
-        last_bucket,
-        &[
-            "cachedInputTokens",
-            "cached_input_tokens",
-            "cacheReadTokens",
-        ],
-    )
-    .unwrap_or(0);
-    let context_used = read_i64(last_bucket, &["totalTokens", "total_tokens"])
-        .unwrap_or(last_in + last_cr + last_out);
+    let context_used = match last_bucket {
+        Some(lb) => {
+            let last_in = read_i64(lb, &["inputTokens", "input_tokens"]).unwrap_or(0);
+            let last_out = read_i64(lb, &["outputTokens", "output_tokens"]).unwrap_or(0)
+                + read_i64(lb, &["reasoningOutputTokens", "reasoning_output_tokens"]).unwrap_or(0);
+            read_i64(lb, &["totalTokens", "total_tokens"]).unwrap_or(last_in + last_out)
+        }
+        None => 0,
+    };
     let context_limit = read_i64(
         root,
         &["modelContextWindow", "model_context_window", "contextLimit"],
     )
-    .or_else(|| read_i64(last_bucket, &["modelContextWindow", "contextLimit"]))
+    .or_else(|| last_bucket.and_then(|lb| read_i64(lb, &["modelContextWindow", "contextLimit"])))
     .or_else(|| read_i64(total_bucket, &["modelContextWindow", "contextLimit"]))
     .unwrap_or(0);
 
@@ -738,6 +947,29 @@ fn extract_agent_message_text(item: &JsonValue) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_reasoning_text(item: &JsonValue) -> Option<String> {
+    if let Some(summary) = item.get("summary") {
+        if let Some(s) = summary.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        if let Some(arr) = summary.as_array() {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|p| {
+                    p.as_str()
+                        .or_else(|| p.get("text").and_then(JsonValue::as_str))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join("\n"));
+            }
+        }
+    }
+    extract_agent_message_text(item).filter(|s| !s.trim().is_empty())
 }
 
 fn extract_command_string(val: &JsonValue) -> Option<String> {
@@ -793,15 +1025,124 @@ fn extract_thread_id(result: &JsonValue) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn read_next_line_or_cancel(
+fn extract_turn_id(result: &JsonValue) -> Option<String> {
+    result
+        .pointer("/turn/id")
+        .or_else(|| result.get("turnId"))
+        .or_else(|| result.get("id"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_codex_turn_start_request(
+    rpc_id: u64,
+    thread_id: &str,
+    req: &RuntimeTurnRequest,
+    prompt: &str,
+    attachments: &[String],
+) -> JsonValue {
+    let mut turn_params = serde_json::Map::new();
+    turn_params.insert("threadId".to_string(), json!(thread_id));
+    turn_params.insert(
+        "input".to_string(),
+        build_codex_turn_input(
+            prompt,
+            &req.cwd,
+            &req.blirp_home,
+            &req.session_id,
+            attachments,
+        ),
+    );
+    turn_params.insert("effort".to_string(), json!(req.effort.as_str()));
+    if let Some(model) = req.model_id.as_deref().filter(|m| !m.trim().is_empty()) {
+        turn_params.insert("model".to_string(), json!(model));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "turn/start",
+        "params": JsonValue::Object(turn_params),
+    })
+}
+
+async fn recv_steer(steer: Option<&RuntimeSteerQueue>) -> RuntimeSteerMessage {
+    match steer {
+        Some(s) => s.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cancel_codex_turn(
+    turn_id: &str,
+    thread_id: &str,
+    next_rpc_id: &mut u64,
+    mut stdin: tokio::process::ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    state: &mut CodexStreamState,
+) -> Result<RuntimeTurnResult, RuntimeError> {
+    let rpc_id = *next_rpc_id;
+    *next_rpc_id += 1;
+    let mut params = serde_json::Map::new();
+    params.insert("threadId".to_string(), json!(thread_id));
+    if let Some(ref tid) = state.active_turn_id {
+        params.insert("turnId".to_string(), json!(tid));
+    }
+    let interrupt_req = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "turn/interrupt",
+        "params": JsonValue::Object(params),
+    });
+    let _ = write_json_line(&mut stdin, &interrupt_req).await;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_str::<JsonValue>(trimmed)
+                && let Some(m) = msg.get("method").and_then(JsonValue::as_str)
+            {
+                let params = msg.get("params").unwrap_or(&JsonValue::Null);
+                let parsed = parse_codex_notification(turn_id, m, params, state);
+                if parsed.turn_completed.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(400)).await;
+    if let Some(handle) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+    Ok(RuntimeTurnResult {
+        external_session_id: Some(thread_id.to_string()),
+        final_text: std::mem::take(&mut state.final_text),
+        stop_reason: StopReason::Cancelled,
+        quota_updates: std::mem::take(&mut state.quota_updates),
+    })
+}
+
+async fn read_next_line_or_cancel(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     cancel: &CancellationToken,
 ) -> Result<Option<String>, RuntimeError> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => {
-            child.kill_tree().await;
             Err(RuntimeError::Cancelled)
         }
         res = lines.next_line() => {
@@ -817,7 +1158,6 @@ async fn handle_server_request(
     stdin: &mut tokio::process::ChildStdin,
     tx: &UnboundedSender<HarnessEvent>,
     approve: &Arc<ApprovalResponder>,
-    child: &mut RuntimeChild,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
     let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
@@ -834,7 +1174,6 @@ async fn handle_server_request(
         let (decision, _message) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                child.kill_tree().await;
                 return Err(RuntimeError::Cancelled);
             }
             decision = fut => decision,
@@ -879,7 +1218,7 @@ async fn wait_for_rpc_response(
     let mut early_completion = None;
 
     loop {
-        let Some(line) = read_next_line_or_cancel(lines, child, cancel).await? else {
+        let Some(line) = read_next_line_or_cancel(lines, cancel).await? else {
             let detail = collect_exit_detail(child, stderr_task).await;
             return Err(RuntimeError::Exited(format!(
                 "codex app-server exited before responding to request {expected_id}: {detail}"
@@ -901,7 +1240,7 @@ async fn wait_for_rpc_response(
         let method = msg.get("method").and_then(JsonValue::as_str);
 
         if has_id && let Some(m) = method {
-            handle_server_request(&msg, m, stdin, tx, approve, child, cancel).await?;
+            handle_server_request(&msg, m, stdin, tx, approve, cancel).await?;
             continue;
         }
 
@@ -1022,7 +1361,7 @@ pub async fn run_turn(
         }
     });
     write_json_line(&mut stdin, &init_req).await?;
-    let _ = wait_for_rpc_response(
+    match wait_for_rpc_response(
         1,
         &req.turn_id,
         &mut stdin,
@@ -1035,7 +1374,15 @@ pub async fn run_turn(
         &mut state,
         req.quota.as_ref(),
     )
-    .await?;
+    .await
+    {
+        Ok(_) => {}
+        Err(RuntimeError::Cancelled) => {
+            child.kill_tree().await;
+            return Err(RuntimeError::Cancelled);
+        }
+        Err(e) => return Err(e),
+    }
 
     // 2. initialized notification
     let initialized_notif = json!({
@@ -1078,7 +1425,7 @@ pub async fn run_turn(
         "params": JsonValue::Object(thread_params),
     });
     write_json_line(&mut stdin, &thread_req).await?;
-    let (thread_res, _) = wait_for_rpc_response(
+    let (thread_res, _) = match wait_for_rpc_response(
         2,
         &req.turn_id,
         &mut stdin,
@@ -1091,7 +1438,15 @@ pub async fn run_turn(
         &mut state,
         req.quota.as_ref(),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(RuntimeError::Cancelled) => {
+            child.kill_tree().await;
+            return Err(RuntimeError::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
 
     let thread_id = extract_thread_id(&thread_res)
         .or_else(|| req.external_session_id.clone())
@@ -1100,32 +1455,15 @@ pub async fn run_turn(
                 "codex `{thread_method}` response missing threadId: {thread_res}"
             ))
         })?;
+    state.main_thread_id = Some(thread_id.clone());
+
+    let mut next_rpc_id: u64 = 4;
 
     // 4. turn/start
-    let mut turn_params = serde_json::Map::new();
-    turn_params.insert("threadId".to_string(), json!(thread_id));
-    turn_params.insert(
-        "input".to_string(),
-        build_codex_turn_input(
-            &req.prompt,
-            &req.cwd,
-            &req.blirp_home,
-            &req.session_id,
-            &req.attachments,
-        ),
-    );
-    turn_params.insert("effort".to_string(), json!(req.effort.as_str()));
-    if let Some(model) = req.model_id.as_deref().filter(|m| !m.trim().is_empty()) {
-        turn_params.insert("model".to_string(), json!(model));
-    }
-    let turn_req = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "turn/start",
-        "params": JsonValue::Object(turn_params),
-    });
+    let turn_req =
+        build_codex_turn_start_request(3, &thread_id, &req, &req.prompt, &req.attachments);
     write_json_line(&mut stdin, &turn_req).await?;
-    let (_, mut turn_outcome) = wait_for_rpc_response(
+    let (turn_res, mut turn_outcome) = match wait_for_rpc_response(
         3,
         &req.turn_id,
         &mut stdin,
@@ -1138,11 +1476,106 @@ pub async fn run_turn(
         &mut state,
         req.quota.as_ref(),
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(RuntimeError::Cancelled) => {
+            return cancel_codex_turn(
+                &req.turn_id,
+                &thread_id,
+                &mut next_rpc_id,
+                stdin,
+                &mut lines,
+                &mut child,
+                &mut stderr_task,
+                &mut state,
+            )
+            .await;
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(tid) = extract_turn_id(&turn_res) {
+        state.active_turn_id = Some(tid);
+    }
 
-    // 5. Stream notifications and server-to-client approval requests until turn finishes.
+    let mut pending_steer: Option<(u64, RuntimeSteerMessage)> = None;
+    let mut fallback_steer: Option<RuntimeSteerMessage> = None;
+    let mut fallback_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_fallback_start: Option<u64> = None;
+    let mut ignored_turn_ids: HashSet<String> = HashSet::new();
+
+    // 5. Stream notifications, steering messages, and server-to-client approval requests until turn finishes.
     while turn_outcome.is_none() {
-        let Some(line) = read_next_line_or_cancel(&mut lines, &mut child, &cancel).await? else {
+        let next_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return cancel_codex_turn(
+                    &req.turn_id,
+                    &thread_id,
+                    &mut next_rpc_id,
+                    stdin,
+                    &mut lines,
+                    &mut child,
+                    &mut stderr_task,
+                    &mut state,
+                )
+                .await;
+            }
+            () = sleep_until_opt(fallback_deadline), if fallback_steer.is_some() => {
+                fallback_deadline = None;
+                if let Some(ref tid) = state.active_turn_id {
+                    ignored_turn_ids.insert(tid.clone());
+                }
+                if let Some(steer_msg) = fallback_steer.take() {
+                    let start_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    state.streamed_text = false;
+                    let start_req = build_codex_turn_start_request(
+                        start_id,
+                        &thread_id,
+                        &req,
+                        &steer_msg.text,
+                        &steer_msg.attachments,
+                    );
+                    write_json_line(&mut stdin, &start_req).await?;
+                    pending_fallback_start = Some(start_id);
+                }
+                continue;
+            }
+            steer_msg = recv_steer(req.steer.as_ref()), if pending_steer.is_none() && fallback_steer.is_none() && pending_fallback_start.is_none() => {
+                let steer_id = next_rpc_id;
+                next_rpc_id += 1;
+                let mut params = serde_json::Map::new();
+                params.insert("threadId".to_string(), json!(thread_id));
+                if let Some(ref tid) = state.active_turn_id {
+                    params.insert("expectedTurnId".to_string(), json!(tid));
+                }
+                params.insert(
+                    "input".to_string(),
+                    build_codex_turn_input(
+                        &steer_msg.text,
+                        &req.cwd,
+                        &req.blirp_home,
+                        &req.session_id,
+                        &steer_msg.attachments,
+                    ),
+                );
+                let steer_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": steer_id,
+                    "method": "turn/steer",
+                    "params": JsonValue::Object(params),
+                });
+                write_json_line(&mut stdin, &steer_req).await?;
+                pending_steer = Some((steer_id, steer_msg));
+                continue;
+            }
+            line_res = lines.next_line() => {
+                line_res.map_err(|e| RuntimeError::Protocol(format!("read codex stdout: {e}")))?
+            }
+        };
+
+        let Some(line) = next_line else {
             let detail = collect_exit_detail(&mut child, &mut stderr_task).await;
             return Err(RuntimeError::Exited(format!(
                 "codex app-server exited before turn completion: {detail}"
@@ -1164,7 +1597,24 @@ pub async fn run_turn(
         let method = msg.get("method").and_then(JsonValue::as_str);
 
         if has_id && let Some(m) = method {
-            handle_server_request(&msg, m, &mut stdin, &tx, &approve, &mut child, &cancel).await?;
+            if let Err(err) =
+                handle_server_request(&msg, m, &mut stdin, &tx, &approve, &cancel).await
+            {
+                if matches!(err, RuntimeError::Cancelled) {
+                    return cancel_codex_turn(
+                        &req.turn_id,
+                        &thread_id,
+                        &mut next_rpc_id,
+                        stdin,
+                        &mut lines,
+                        &mut child,
+                        &mut stderr_task,
+                        &mut state,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
             continue;
         }
 
@@ -1181,7 +1631,88 @@ pub async fn run_turn(
                 let _ = tx.send(ev);
             }
             if parsed.turn_completed.is_some() {
-                turn_outcome = parsed.turn_completed;
+                let is_ignored = parsed
+                    .completed_turn_id
+                    .as_deref()
+                    .is_some_and(|tid| ignored_turn_ids.contains(tid));
+                let is_expected_interrupt = fallback_steer.is_some()
+                    && match (
+                        parsed.completed_turn_id.as_deref(),
+                        state.active_turn_id.as_deref(),
+                    ) {
+                        (Some(cid), Some(aid)) => cid == aid,
+                        _ => true,
+                    };
+                let next_steer = if is_expected_interrupt {
+                    fallback_steer.take()
+                } else if is_ignored {
+                    None
+                } else {
+                    pending_steer.take().map(|(_, m)| m)
+                };
+                if let Some(steer_msg) = next_steer {
+                    fallback_deadline = None;
+                    let start_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    state.streamed_text = false;
+                    let start_req = build_codex_turn_start_request(
+                        start_id,
+                        &thread_id,
+                        &req,
+                        &steer_msg.text,
+                        &steer_msg.attachments,
+                    );
+                    write_json_line(&mut stdin, &start_req).await?;
+                    pending_fallback_start = Some(start_id);
+                    turn_outcome = None;
+                } else if !is_ignored {
+                    turn_outcome = parsed.turn_completed;
+                }
+            }
+            continue;
+        }
+
+        if let Some(resp_id) = msg.get("id").and_then(JsonValue::as_u64) {
+            if pending_steer.as_ref().is_some_and(|(id, _)| *id == resp_id) {
+                if let Some((_, steer_msg)) = pending_steer.take() {
+                    if msg.get("error").is_some_and(|e| !e.is_null()) {
+                        let interrupt_id = next_rpc_id;
+                        next_rpc_id += 1;
+                        let mut int_params = serde_json::Map::new();
+                        int_params.insert("threadId".to_string(), json!(thread_id));
+                        if let Some(ref tid) = state.active_turn_id {
+                            int_params.insert("turnId".to_string(), json!(tid));
+                            ignored_turn_ids.insert(tid.clone());
+                        }
+                        let interrupt_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": interrupt_id,
+                            "method": "turn/interrupt",
+                            "params": JsonValue::Object(int_params),
+                        });
+                        write_json_line(&mut stdin, &interrupt_req).await?;
+                        fallback_steer = Some(steer_msg);
+                        fallback_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    } else if let Some(res) = msg.get("result")
+                        && let Some(tid) = extract_turn_id(res)
+                    {
+                        state.active_turn_id = Some(tid);
+                    }
+                }
+            } else if pending_fallback_start == Some(resp_id) {
+                pending_fallback_start = None;
+                if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                    return Err(RuntimeError::Protocol(format!(
+                        "codex fallback turn/start failed: {}",
+                        rpc_error_message(err)
+                    )));
+                }
+                if let Some(res) = msg.get("result")
+                    && let Some(tid) = extract_turn_id(res)
+                {
+                    state.active_turn_id = Some(tid);
+                }
             }
         }
     }
@@ -1689,5 +2220,365 @@ mod tests {
             HarnessEvent::ToolCallFinished { call_id, ok: true, summary, .. }
                 if call_id == "collab_1" && summary == "Looks clean, no regressions."
         ));
+    }
+
+    #[test]
+    fn parse_codex_usage_does_not_spike_on_total_only_or_double_count_cache() {
+        let mut state = CodexStreamState::default();
+
+        // 1. Only `total` present (no `last`): context_used must be 0, never cumulative total.
+        let total_only = parse_codex_notification(
+            "t_u1",
+            "thread/tokenUsage/updated",
+            &json!({
+                "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "total": {
+                        "inputTokens": 120000,
+                        "outputTokens": 4500,
+                        "cachedInputTokens": 90000,
+                        "totalTokens": 124500
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            total_only.events,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t_u1".into(),
+                tokens_in: 120000,
+                tokens_out: 4500,
+                cache_read: 90000,
+                cache_write: 0,
+                context_used: 0,
+                context_limit: 400000,
+                cost_usd: 0.0,
+            }]
+        );
+
+        // 2. `last` without `totalTokens`: must compute inputTokens + outputTokens (51000),
+        //    NEVER double-counting cachedInputTokens (which would be 91000).
+        let no_total_tokens = parse_codex_notification(
+            "t_u2",
+            "thread/tokenUsage/updated",
+            &json!({
+                "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "last": {
+                        "inputTokens": 50000,
+                        "cachedInputTokens": 40000,
+                        "outputTokens": 1000
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            no_total_tokens.events,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t_u2".into(),
+                tokens_in: 50000,
+                tokens_out: 1000,
+                cache_read: 40000,
+                cache_write: 0,
+                context_used: 51000,
+                context_limit: 400000,
+                cost_usd: 0.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn child_thread_notifications_route_to_subagent_event_and_ignore_usage() {
+        let mut state = CodexStreamState {
+            main_thread_id: Some("main-1".into()),
+            ..CodexStreamState::default()
+        };
+
+        // Main thread turn/started captures active_turn_id.
+        let _ = parse_codex_notification(
+            "t_c1",
+            "turn/started",
+            &json!({ "threadId": "main-1", "turn": { "id": "turn_main_7" } }),
+            &mut state,
+        );
+        assert_eq!(state.active_turn_id.as_deref(), Some("turn_main_7"));
+
+        // Main thread collabAgentToolCall registers receiverThreadIds + agentsStates.
+        let collab = parse_codex_notification(
+            "t_c1",
+            "item/started",
+            &json!({
+                "threadId": "main-1",
+                "item": {
+                    "id": "call_collab_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "spawn_agent",
+                    "receiverThreadIds": ["child-thread-2"],
+                    "agentsStates": {
+                        "child-thread-2": { "status": "running" }
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            state
+                .collab_call_by_thread
+                .get("child-thread-2")
+                .map(String::as_str),
+            Some("call_collab_1")
+        );
+        assert!(collab.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::SubagentEvent {
+                call_id,
+                kind,
+                text,
+                tool_name: None,
+                ok: None,
+            } if call_id == "call_collab_1" && kind == "progress" && text == "running"
+        )));
+
+        // Child thread turn/started must NOT overwrite main active_turn_id.
+        let _ = parse_codex_notification(
+            "t_c1",
+            "turn/started",
+            &json!({ "threadId": "child-thread-2", "turn": { "id": "turn_child_99" } }),
+            &mut state,
+        );
+        assert_eq!(state.active_turn_id.as_deref(), Some("turn_main_7"));
+
+        // Child thread tokenUsage must emit NO UsageUpdated.
+        let child_usage = parse_codex_notification(
+            "t_c1",
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "child-thread-2",
+                "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "last": { "inputTokens": 9999, "outputTokens": 500, "totalTokens": 10499 }
+                }
+            }),
+            &mut state,
+        );
+        assert!(child_usage.events.is_empty());
+
+        // Child thread agentMessage delta routes to SubagentEvent and does not touch final_text.
+        let child_text = parse_codex_notification(
+            "t_c1",
+            "item/agentMessage/delta",
+            &json!({ "threadId": "child-thread-2", "delta": "Checking auth layer" }),
+            &mut state,
+        );
+        assert_eq!(state.final_text, "");
+        assert_eq!(
+            child_text.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_collab_1".into(),
+                kind: "text".into(),
+                text: "Checking auth layer".into(),
+                tool_name: None,
+                ok: None,
+            }]
+        );
+
+        // Child thread item/started + item/completed route to SubagentEvent.
+        let child_start = parse_codex_notification(
+            "t_c1",
+            "item/started",
+            &json!({
+                "threadId": "child-thread-2",
+                "item": { "id": "c_cmd", "type": "commandExecution", "command": ["cargo", "check"] }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            child_start.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_collab_1".into(),
+                kind: "tool_start".into(),
+                text: "cargo check".into(),
+                tool_name: Some("commandExecution".into()),
+                ok: None,
+            }]
+        );
+
+        let child_done = parse_codex_notification(
+            "t_c1",
+            "item/completed",
+            &json!({
+                "threadId": "child-thread-2",
+                "item": {
+                    "id": "c_cmd",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": "Finished dev"
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            child_done.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_collab_1".into(),
+                kind: "tool_end".into(),
+                text: "Finished dev".into(),
+                tool_name: None,
+                ok: Some(true),
+            }]
+        );
+
+        // Child thread turn/completed must NOT complete parent turn.
+        let child_turn_done = parse_codex_notification(
+            "t_c1",
+            "turn/completed",
+            &json!({ "threadId": "child-thread-2", "turn": { "status": "completed" } }),
+            &mut state,
+        );
+        assert!(child_turn_done.turn_completed.is_none());
+        assert!(child_turn_done.events.is_empty());
+    }
+
+    #[test]
+    fn child_thread_skips_non_tool_items_for_tool_events() {
+        let mut state = CodexStreamState {
+            main_thread_id: Some("main-1".into()),
+            ..CodexStreamState::default()
+        };
+        state
+            .collab_call_by_thread
+            .insert("child-thread-9".into(), "call_sub_9".into());
+
+        // agentMessage and userMessage start/completed must NOT emit tool_start/tool_end.
+        for item_type in ["agentMessage", "userMessage"] {
+            let started = parse_codex_notification(
+                "t_c2",
+                "item/started",
+                &json!({
+                    "threadId": "child-thread-9",
+                    "item": { "id": "m1", "type": item_type }
+                }),
+                &mut state,
+            );
+            assert!(
+                started.events.is_empty(),
+                "expected no events for child {item_type} item/started"
+            );
+
+            let completed = parse_codex_notification(
+                "t_c2",
+                "item/completed",
+                &json!({
+                    "threadId": "child-thread-9",
+                    "item": { "id": "m1", "type": item_type, "text": "hello" }
+                }),
+                &mut state,
+            );
+            assert!(
+                completed.events.is_empty(),
+                "expected no events for child {item_type} item/completed"
+            );
+        }
+
+        // reasoning on item/started emits nothing; on item/completed emits thinking if non-empty.
+        let r_start = parse_codex_notification(
+            "t_c2",
+            "item/started",
+            &json!({
+                "threadId": "child-thread-9",
+                "item": { "id": "r1", "type": "reasoning" }
+            }),
+            &mut state,
+        );
+        assert!(r_start.events.is_empty());
+
+        let r_done = parse_codex_notification(
+            "t_c2",
+            "item/completed",
+            &json!({
+                "threadId": "child-thread-9",
+                "item": { "id": "r1", "type": "reasoning", "summary": ["Inspecting routes"] }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            r_done.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_sub_9".into(),
+                kind: "thinking".into(),
+                text: "Inspecting routes".into(),
+                tool_name: None,
+                ok: None,
+            }]
+        );
+
+        // commandExecution still emits tool_start and tool_end.
+        let cmd_start = parse_codex_notification(
+            "t_c2",
+            "item/started",
+            &json!({
+                "threadId": "child-thread-9",
+                "item": { "id": "cmd1", "type": "commandExecution", "command": "cargo test" }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            cmd_start.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_sub_9".into(),
+                kind: "tool_start".into(),
+                text: "cargo test".into(),
+                tool_name: Some("commandExecution".into()),
+                ok: None,
+            }]
+        );
+
+        let cmd_done = parse_codex_notification(
+            "t_c2",
+            "item/completed",
+            &json!({
+                "threadId": "child-thread-9",
+                "item": {
+                    "id": "cmd1",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": "ok"
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            cmd_done.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "call_sub_9".into(),
+                kind: "tool_end".into(),
+                text: "ok".into(),
+                tool_name: None,
+                ok: Some(true),
+            }]
+        );
+
+        // Main-thread turn/completed and turn/failed capture completed_turn_id.
+        let main_done = parse_codex_notification(
+            "t_c2",
+            "turn/completed",
+            &json!({ "threadId": "main-1", "turn": { "id": "turn_42", "status": "completed" } }),
+            &mut state,
+        );
+        assert_eq!(main_done.completed_turn_id.as_deref(), Some("turn_42"));
+        assert!(matches!(main_done.turn_completed, Some(Ok(()))));
+
+        let main_fail = parse_codex_notification(
+            "t_c2",
+            "turn/failed",
+            &json!({ "threadId": "main-1", "turnId": "turn_43", "message": "boom" }),
+            &mut state,
+        );
+        assert_eq!(main_fail.completed_turn_id.as_deref(), Some("turn_43"));
+        assert!(matches!(main_fail.turn_completed, Some(Err(_))));
     }
 }

@@ -406,7 +406,9 @@
     subagent={inspectedSubagent}
     toolItem={inspectedToolItem}
     childSession={inspectedChildSession}
+    canControl={app.control && !stream.readonly}
     onclose={() => (inspectedSubagentId = null)}
+    oncancel={(sid) => stream.cancelSubagent(sid)}
     onjump={(callId) => {
       inspectedSubagentId = null;
       void streamRef?.focusToolCall(callId);

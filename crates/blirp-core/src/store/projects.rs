@@ -956,7 +956,8 @@ impl Store {
             let mut changes = vec![Change::Session(s.clone())];
             for mut c in all(
                 tx,
-                "SELECT * FROM sessions WHERE parent_session_id = ?1 AND origin = 'external'
+                "SELECT * FROM sessions WHERE parent_session_id = ?1
+                   AND (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%')
                    AND project_id = ?2",
                 params![session_id, from],
                 super::sessions::session_row,

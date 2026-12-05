@@ -238,11 +238,20 @@ impl NativeEngine {
         let mut active_provider = params.provider_id.clone();
         let mut active_model = params.model_id.clone();
         let mut model_spec = lookup_model(&active_provider, &active_model);
-        let mut context_limit = model_spec.as_ref().map_or(128_000, |m| m.context_limit);
+        let mut context_limit = model_spec.as_ref().map_or_else(
+            || crate::catalog::infer_context_limit(&active_provider, &active_model),
+            |m| m.context_limit,
+        );
         let mut max_output_tokens = model_spec
             .as_ref()
             .and_then(|m| u32::try_from(m.max_output_tokens).ok())
-            .unwrap_or(16_384);
+            .unwrap_or_else(|| {
+                u32::try_from(crate::catalog::infer_max_output_tokens(
+                    &active_provider,
+                    &active_model,
+                ))
+                .unwrap_or(16_384)
+            });
 
         let (mut secret, _, _) = resolve_provider_secret(&self.paths, &active_provider);
         let mut final_text = String::new();
@@ -351,11 +360,20 @@ impl NativeEngine {
                 active_provider = used_provider;
                 active_model = used_model;
                 model_spec = lookup_model(&active_provider, &active_model);
-                context_limit = model_spec.as_ref().map_or(128_000, |m| m.context_limit);
+                context_limit = model_spec.as_ref().map_or_else(
+                    || crate::catalog::infer_context_limit(&active_provider, &active_model),
+                    |m| m.context_limit,
+                );
                 max_output_tokens = model_spec
                     .as_ref()
                     .and_then(|m| u32::try_from(m.max_output_tokens).ok())
-                    .unwrap_or(16_384);
+                    .unwrap_or_else(|| {
+                        u32::try_from(crate::catalog::infer_max_output_tokens(
+                            &active_provider,
+                            &active_model,
+                        ))
+                        .unwrap_or(16_384)
+                    });
                 let (next_secret, _, _) = resolve_provider_secret(&self.paths, &active_provider);
                 secret = next_secret;
             }
@@ -794,6 +812,7 @@ impl NativeEngine {
                     to_provider: fb_provider.to_string(),
                     to_model: fb_model.to_string(),
                     mode: SwitchMode::NativeIr,
+                    to_context_limit: crate::catalog::infer_context_limit(fb_provider, fb_model),
                 });
                 prev_provider = fb_provider.to_string();
                 prev_model = fb_model.to_string();
@@ -1045,6 +1064,8 @@ impl NativeEngine {
                     let joined = tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
+                            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                            while let Ok(Some(_)) = tokio::time::timeout_at(deadline, set.join_next()).await {}
                             set.abort_all();
                             break;
                         }

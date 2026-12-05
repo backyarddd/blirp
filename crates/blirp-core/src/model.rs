@@ -2201,6 +2201,20 @@ pub enum HarnessEvent {
         child_session_id: String,
         role: String,
         status: SessionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+    },
+    SubagentEvent {
+        call_id: String,
+        kind: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+    },
+    QuotaUpdated {
+        quota: ProviderQuota,
     },
     ModelSwitched {
         from_provider: String,
@@ -2208,6 +2222,8 @@ pub enum HarnessEvent {
         to_provider: String,
         to_model: String,
         mode: SwitchMode,
+        #[serde(default)]
+        to_context_limit: i64,
     },
     PermissionModeChanged {
         mode: PermissionMode,
@@ -2310,6 +2326,9 @@ pub enum HarnessClientMessage {
     },
     SteerQueuedPrompt {
         index: usize,
+    },
+    CancelSubagent {
+        subagent_id: String,
     },
 }
 

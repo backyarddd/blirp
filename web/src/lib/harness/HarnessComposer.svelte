@@ -3,15 +3,18 @@
   import AtSign from '@lucide/svelte/icons/at-sign';
   import Bot from '@lucide/svelte/icons/bot';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
+  import CornerDownRight from '@lucide/svelte/icons/corner-down-right';
   import Film from '@lucide/svelte/icons/film';
   import Gauge from '@lucide/svelte/icons/gauge';
   import Mic from '@lucide/svelte/icons/mic';
   import MicOff from '@lucide/svelte/icons/mic-off';
   import Paperclip from '@lucide/svelte/icons/paperclip';
+  import Pencil from '@lucide/svelte/icons/pencil';
   import Play from '@lucide/svelte/icons/play';
   import Shield from '@lucide/svelte/icons/shield';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Square from '@lucide/svelte/icons/square';
+  import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import X from '@lucide/svelte/icons/x';
   import { api, errorMessage } from '../api/client';
   import type {
@@ -21,6 +24,7 @@
     ModelSpec,
     PermissionMode,
     ProvidersOverview,
+    QuotaWindow,
     Session,
   } from '../api/types.gen';
   import { app } from '../app.svelte';
@@ -60,6 +64,14 @@
     permissionLabel,
     type HarnessStreamStore,
   } from './stream.svelte';
+  import {
+    formatCompactQuotaLabel,
+    formatQuotaReset,
+    quotaMaxPct,
+    quotaTone,
+    selectQuotaWindows,
+    usageStore,
+  } from './usage.svelte';
 
   interface Props {
     session: Session;
@@ -222,6 +234,56 @@
   const hasWorkingSubagent = $derived(
     stream.subagents.some((s) => s.status === 'working' || s.status === 'starting'),
   );
+
+  $effect(() => usageStore.subscribe());
+
+  const activeModelId = $derived(stream.modelId || session.model_id || '');
+  const activeQuota = $derived(
+    usageStore.quotaForProvider(stream.providerId || session.provider_id),
+  );
+  const activeQuotaMaxPct = $derived(activeQuota ? quotaMaxPct(activeQuota, activeModelId) : 0);
+  const activeQuotaTone = $derived(
+    activeQuota ? quotaTone(activeQuota.status, activeQuotaMaxPct) : 'ok',
+  );
+  const activeQuotaLabel = $derived(
+    activeQuota ? formatCompactQuotaLabel(activeQuota, activeModelId) : null,
+  );
+  const highestQuotaWindow: QuotaWindow | null = $derived.by(() => {
+    if (!activeQuota) return null;
+    const windows = selectQuotaWindows(activeQuota, activeModelId);
+    if (windows.length === 0) return null;
+    let best: QuotaWindow | null = null;
+    for (const w of windows) {
+      if (!best || w.used_percent > best.used_percent) best = w;
+    }
+    return best;
+  });
+  const showQuotaWarning = $derived.by(() => {
+    if (!live || !activeQuota) return false;
+    const status = activeQuota.status.toLowerCase();
+    return status === 'rejected' || status === 'limited' || activeQuotaMaxPct >= 85;
+  });
+  const quotaWarningText = $derived.by(() => {
+    if (!activeQuota) return '';
+    const name = activeQuota.display_name || activeQuota.provider_id;
+    const pct = Math.round(activeQuotaMaxPct);
+    const reset = highestQuotaWindow ? formatQuotaReset(highestQuotaWindow.resets_at) : '';
+    const status = activeQuota.status.toLowerCase();
+    if (status === 'rejected' || status === 'limited') {
+      const suffix = reset || activeQuota.detail || '';
+      return suffix ? `${name} limit reached · ${suffix}` : `${name} limit reached`;
+    }
+    return reset ? `${name} limit at ${pct}% · ${reset}` : `${name} limit at ${pct}%`;
+  });
+  const activeQuotaTooltip = $derived.by(() => {
+    if (!activeQuota) return 'View CLI usage limits & quotas (/usage)';
+    const name = activeQuota.display_name || activeQuota.provider_id;
+    const reset = highestQuotaWindow ? formatQuotaReset(highestQuotaWindow.resets_at) : '';
+    const label = activeQuotaLabel ?? activeQuota.status;
+    return reset
+      ? `${name}: ${label} (${reset}) · Click for all CLI limits (/usage)`
+      : `${name}: ${label} · Click for all CLI limits (/usage)`;
+  });
 
   let prevAutofocus = false;
   $effect(() => {
@@ -701,6 +763,15 @@
     stream.steerQueuedPrompt(index);
   }
 
+  function editQueued(index: number): void {
+    const text = stream.queuedPrompts[index];
+    if (text === undefined) return;
+    if (!stream.removeQueuedPrompt(index)) return;
+    draft = draft.trim() ? `${draft.trimEnd()}\n${text}` : text;
+    caretPos = draft.length;
+    textareaEl?.focus();
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     if (mentionMatch && mentionItems.length > 0) {
       if (e.key === 'ArrowDown') {
@@ -932,13 +1003,67 @@
   ondrop={onDrop}
 >
   <div class="composer-inner">
-    {#if stream.queuedPrompts.length > 0 && live}
-      <div class="queue-strip" role="status">
-        <span class="mono small queue-tag">Queued ({stream.queuedPrompts.length})</span>
-        <span class="queue-text ellipsis small">{stream.queuedPrompts[0]}</span>
+    {#if showQuotaWarning && activeQuota}
+      <div
+        class="quota-warn-banner tone-{activeQuotaTone === 'crit' ? 'crit' : 'warn'}"
+        role="alert"
+      >
+        <TriangleAlert size={13} class="quota-warn-icon" aria-hidden="true" />
+        <span class="small ellipsis quota-warn-text">{quotaWarningText}</span>
         <span class="spacer"></span>
-        <button type="button" class="btn sm ghost" onclick={() => steerQueued(0)}>Steer now</button>
-        <button type="button" class="btn sm ghost" onclick={() => stream.removeQueuedPrompt(0)}>Remove</button>
+        <button
+          type="button"
+          class="btn sm ghost quota-warn-btn"
+          onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+        >
+          View limits
+        </button>
+      </div>
+    {/if}
+
+    {#if stream.queuedPrompts.length > 0 && live}
+      <div class="queue-list" role="status">
+        <div class="queue-header">
+          <span class="mono small queue-tag">Queued ({stream.queuedPrompts.length})</span>
+        </div>
+        {#each stream.queuedPrompts as text, idx (idx)}
+          <div class="queue-row">
+            <span class="mono small queue-idx">#{idx + 1}</span>
+            <span class="queue-text ellipsis small" title={text}>{text}</span>
+            <div class="queue-actions">
+              <button
+                type="button"
+                class="btn sm ghost queue-act"
+                title="Steer current turn with this prompt"
+                {disabled}
+                onclick={() => steerQueued(idx)}
+              >
+                <CornerDownRight size={11} aria-hidden="true" />
+                <span>Steer</span>
+              </button>
+              <button
+                type="button"
+                class="btn sm ghost queue-act"
+                title="Load into composer to edit"
+                {disabled}
+                onclick={() => editQueued(idx)}
+              >
+                <Pencil size={11} aria-hidden="true" />
+                <span>Edit</span>
+              </button>
+              <button
+                type="button"
+                class="btn sm ghost queue-act"
+                title="Remove from queue"
+                {disabled}
+                onclick={() => stream.removeQueuedPrompt(idx)}
+              >
+                <X size={11} aria-hidden="true" />
+                <span>Remove</span>
+              </button>
+            </div>
+          </div>
+        {/each}
       </div>
     {/if}
 
@@ -1038,6 +1163,17 @@
                 </span>
                 <span class="ctx-num num">{ctxPct}%</span>
               </div>
+            {/if}
+            {#if compact && activeQuotaLabel}
+              <button
+                type="button"
+                class="quota-mini-pill tone-{activeQuotaTone}"
+                title={activeQuotaTooltip}
+                onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+              >
+                <Gauge size={11} aria-hidden="true" />
+                <span class="num">{activeQuotaLabel}</span>
+              </button>
             {/if}
             {#if app.control && canResume(session)}
               <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
@@ -1255,6 +1391,18 @@
               {/if}
             </div>
 
+            {#if compact && activeQuotaLabel}
+              <button
+                type="button"
+                class="quota-mini-pill tone-{activeQuotaTone}"
+                title={activeQuotaTooltip}
+                onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+              >
+                <Gauge size={11} aria-hidden="true" />
+                <span class="num">{activeQuotaLabel}</span>
+              </button>
+            {/if}
+
             <input
               bind:this={fileInputEl}
               type="file"
@@ -1301,6 +1449,16 @@
               >
                 <Square size={10} fill="currentColor" aria-hidden="true" />Stop
               </button>
+              <button
+                type="button"
+                class="btn sm steer-btn"
+                title="Steer current turn without restarting ({isMac ? '⌘' : 'Ctrl+'}Enter)"
+                disabled={disabled || (!draft.trim() && attachments.length === 0)}
+                onclick={() => submit(true)}
+              >
+                <CornerDownRight size={12} aria-hidden="true" />
+                <span>Steer</span>
+              </button>
             {/if}
 
             <button
@@ -1344,23 +1502,97 @@
     background: color-mix(in srgb, var(--focus) 7%, var(--panel-2));
     border-color: var(--focus);
   }
-  .queue-strip {
+  .quota-warn-banner {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 12px;
+    padding: 5px 10px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--panel);
     box-shadow: var(--shadow);
+    min-width: 0;
+  }
+  .quota-warn-banner.tone-warn {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+    background: var(--waiting-bg);
+    color: var(--warn);
+  }
+  .quota-warn-banner.tone-crit {
+    border-color: color-mix(in srgb, var(--failed) 50%, var(--border));
+    background: var(--failed-bg);
+    color: var(--failed);
+  }
+  .quota-warn-banner :global(.quota-warn-icon) {
+    flex: none;
+  }
+  .quota-warn-text {
+    font-weight: 500;
+    min-width: 0;
+  }
+  .quota-warn-btn {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11px;
+    color: inherit;
+    border-color: color-mix(in srgb, currentColor 32%, transparent);
+  }
+  .quota-warn-btn:hover {
+    background: color-mix(in srgb, currentColor 12%, transparent);
+    border-color: color-mix(in srgb, currentColor 50%, transparent);
+  }
+
+  .queue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel);
+    box-shadow: var(--shadow);
+  }
+  .queue-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
   }
   .queue-tag {
     font-weight: 600;
     color: var(--working);
     flex: none;
   }
+  .queue-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 2px 0;
+    border-top: 1px solid var(--hairline-soft);
+  }
+  .queue-idx {
+    flex: none;
+    color: var(--text-3);
+    font-size: 11px;
+    min-width: 20px;
+  }
   .queue-text {
+    flex: 1 1 0;
+    min-width: 0;
     color: var(--text-2);
+  }
+  .queue-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+  .queue-act {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
   }
   .ended-bar {
     display: flex;
@@ -1728,12 +1960,60 @@
     color: var(--focus);
   }
 
+  .quota-mini-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--panel);
+    border: 1px solid var(--hairline-soft);
+    color: var(--text-2);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .quota-mini-pill:hover {
+    border-color: var(--border-strong);
+    background: var(--panel-2);
+    color: var(--text);
+  }
+  .quota-mini-pill.tone-warn {
+    border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+    background: var(--waiting-bg);
+    color: var(--warn);
+  }
+  .quota-mini-pill.tone-crit {
+    border-color: color-mix(in srgb, var(--failed) 50%, var(--border));
+    background: var(--failed-bg);
+    color: var(--failed);
+  }
+
   .send-btn,
+  .steer-btn,
   .stop-btn {
     height: 28px;
     padding: 0 11px;
     border-radius: 999px;
     font-size: 12px;
+  }
+  .steer-btn {
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .steer-btn:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+    background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  }
+  .steer-btn:disabled {
+    opacity: 0.45;
   }
 
   .composer-shell.compact {
@@ -1773,6 +2053,7 @@
     width: 32px;
   }
   .composer-shell.compact .send-btn,
+  .composer-shell.compact .steer-btn,
   .composer-shell.compact .stop-btn {
     height: 24px;
     padding: 0 9px;

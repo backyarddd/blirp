@@ -30,11 +30,15 @@ export function sessionStatusInfo(s: Pick<Session, 'status' | 'stopped_by_user'>
 }
 
 /**
- * Subagent sessions ingested from an agent's transcript (§8). `continue_from` sessions also
- * carry a parent but are launched by blirp and stay top-level.
+ * Subagent sessions ingested from an agent's transcript (§8) or launched by blirp as
+ * `subagent:*` / `review:*` children. `continue_from` sessions carry a parent with a normal
+ * agent id and stay top-level.
  */
-export function isSubagent(s: Pick<Session, 'origin' | 'parent_session_id'>): boolean {
-  return s.origin === 'external' && s.parent_session_id !== null;
+export function isSubagent(s: Pick<Session, 'origin' | 'parent_session_id' | 'agent'>): boolean {
+  return (
+    s.parent_session_id !== null &&
+    (s.origin === 'external' || s.agent.startsWith('subagent:') || s.agent.startsWith('review:'))
+  );
 }
 
 const LIVE: ReadonlySet<SessionStatus> = new Set(['starting', 'working', 'idle', 'waiting']);

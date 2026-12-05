@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   HarnessEvent,
   HarnessServerMessage,
+  ProviderQuota,
   SequencedHarnessEvent,
   Session,
 } from '../api/types.gen';
@@ -53,6 +54,10 @@ const FakeWebSocket = vi.hoisted(() => {
 type FakeWebSocketInstance = InstanceType<typeof FakeWebSocket>;
 
 vi.mock('../api/client', () => ({
+  api: {
+    usage: vi.fn(),
+  },
+  errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
   harnessWsPath: (id: string) => `/api/sessions/${id}/ws`,
   socketUrl: async (path: string) => `ws://127.0.0.1${path}`,
 }));
@@ -73,6 +78,16 @@ const {
   extractSubagentRole,
   isSubagentTool,
 } = await import('./stream.svelte');
+
+const {
+  clampQuotaPct,
+  formatCompactQuotaLabel,
+  formatQuotaReset,
+  quotaMaxPct,
+  quotaTone,
+  selectQuotaWindows,
+  usageStore,
+} = await import('./usage.svelte');
 
 function makeSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -304,7 +319,7 @@ describe('HarnessStreamStore', () => {
     store.dispose();
   });
 
-  it('keeps queued and runtime-steered prompts visible while working', async () => {
+  it('queues queued prompts while working and sends runtime steer in-turn without queuing', async () => {
     const { store, ws } = await openStore(
       makeSession({ status: 'working', engine_kind: 'runtime' }),
     );
@@ -312,22 +327,23 @@ describe('HarnessStreamStore', () => {
     expect(store.isWorking).toBe(true);
     expect(store.sendPrompt('Follow-up steer', [], 'steer')).toBe(true);
     expect(store.sendPrompt('', ['/uploads/a.png'], 'queue')).toBe(true);
-    expect(store.queuedPrompts).toEqual(['Follow-up steer', '[1 attachment(s)]']);
+    // In-turn runtime steer does not push onto queuedPrompts; only 'queue' does.
+    expect(store.queuedPrompts).toEqual(['[1 attachment(s)]']);
     // Working prompts do not add pending user bubbles directly into the active turn.
     expect(store.items).toHaveLength(0);
 
-    // When the queued prompt starts executing, it pops from queuedPrompts.
+    // When the queued attachment prompt starts executing, it pops from queuedPrompts.
     ws.receive({
       type: 'event',
       entry: seqEvent(1, 3000, {
         type: 'user_message',
         turn_id: 't2',
         turn_seq: 2,
-        text: 'Follow-up steer',
-        attachments: [],
+        text: '',
+        attachments: ['/uploads/a.png'],
       }),
     });
-    expect(store.queuedPrompts).toEqual(['[1 attachment(s)]']);
+    expect(store.queuedPrompts).toEqual([]);
 
     store.dispose();
   });
@@ -848,7 +864,7 @@ describe('HarnessStreamStore', () => {
     });
 
     expect(runtimeStore.steerQueuedPrompt(1)).toBe(true);
-    expect(runtimeStore.queuedPrompts).toEqual(['second', 'first', 'third']);
+    expect(runtimeStore.queuedPrompts).toEqual(['first', 'third']);
     const runtimeFrames = runtimeWs.sent.map((raw) => JSON.parse(raw) as { type: string });
     expect(runtimeFrames).toEqual([{ type: 'steer_queued_prompt', index: 1 }]);
     expect(runtimeFrames.some((f) => f.type === 'send_prompt')).toBe(false);
@@ -1315,5 +1331,409 @@ describe('HarnessStreamStore', () => {
     });
 
     store.dispose();
+  });
+
+  it('accumulates subagent_event activity, coalesces consecutive text chunks, and caps at 200 items', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    // Arrives before any tool_call_started -> creates placeholder tool subagent.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'subagent_event',
+        call_id: 'call-act-1',
+        kind: 'text',
+        text: 'Hello ',
+        tool_name: 'Explorer',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1050, {
+        type: 'subagent_event',
+        call_id: 'call-act-1',
+        kind: 'text',
+        text: 'world',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1100, {
+        type: 'subagent_event',
+        call_id: 'call-act-1',
+        kind: 'tool',
+        text: 'read_file src/lib.rs',
+        tool_name: 'read_file',
+        ok: true,
+      }),
+    });
+
+    expect(store.subagents).toHaveLength(1);
+    expect(store.subagents[0]).toMatchObject({
+      id: 'tool:call-act-1',
+      role: 'Explorer',
+      status: 'working',
+      kind: 'tool',
+      toolCallId: 'call-act-1',
+    });
+    expect(store.subagents[0]?.activity).toHaveLength(2);
+    expect(store.subagents[0]?.activity?.[0]).toMatchObject({
+      kind: 'text',
+      text: 'Hello world',
+    });
+    expect(store.subagents[0]?.activity?.[1]).toMatchObject({
+      kind: 'tool',
+      text: 'read_file src/lib.rs',
+      toolName: 'read_file',
+      ok: true,
+    });
+
+    // Exceed 200 activity items -> keeps only the most recent 200.
+    for (let i = 0; i < 205; i++) {
+      ws.receive({
+        type: 'event',
+        entry: seqEvent(10 + i, 2000 + i, {
+          type: 'subagent_event',
+          call_id: 'call-act-1',
+          kind: 'tool',
+          text: `step-${i}`,
+          tool_name: 'bash',
+        }),
+      });
+    }
+    expect(store.subagents[0]?.activity).toHaveLength(200);
+    expect(store.subagents[0]?.activity?.[199]?.text).toBe('step-204');
+
+    store.dispose();
+  });
+
+  it('coalesces consecutive thinking subagent events and keeps unique IDs past 200 cap', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(0, 1000, {
+        type: 'subagent_event',
+        call_id: 'call-think-1',
+        kind: 'thinking',
+        text: 'Step 1. ',
+        tool_name: 'Planner',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(0, 1010, {
+        type: 'subagent_event',
+        call_id: 'call-think-1',
+        kind: 'thinking',
+        text: 'Step 2. ',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(0, 1020, {
+        type: 'subagent_event',
+        call_id: 'call-think-1',
+        kind: 'thinking',
+        text: 'Step 3.',
+      }),
+    });
+
+    expect(store.subagents[0]?.activity).toHaveLength(1);
+    expect(store.subagents[0]?.activity?.[0]).toMatchObject({
+      kind: 'thinking',
+      text: 'Step 1. Step 2. Step 3.',
+    });
+
+    for (let i = 0; i < 250; i++) {
+      ws.receive({
+        type: 'event',
+        entry: seqEvent(0, 2000 + i, {
+          type: 'subagent_event',
+          call_id: 'call-think-1',
+          kind: 'tool',
+          text: `unseq-${i}`,
+          tool_name: 'read_file',
+        }),
+      });
+    }
+
+    const activity = store.subagents[0]?.activity ?? [];
+    expect(activity).toHaveLength(200);
+    const ids = activity.map((item) => item.id);
+    expect(new Set(ids).size).toBe(200);
+    expect(activity[199]?.text).toBe('unseq-249');
+
+    store.dispose();
+  });
+
+  it('links subagent_spawned call_id to spawn_subagent tool prompt/model/output/summary/durationMs and activity', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-spawn-1',
+        name: 'spawn_subagent',
+        category: 'agent',
+        input_preview: {
+          role: 'Reviewer',
+          prompt: 'Audit stream store',
+          model: 'claude-sonnet-4',
+        },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-linked-1',
+        role: 'Reviewer',
+        status: 'working',
+        call_id: 'call-spawn-1',
+      }),
+    });
+
+    expect(store.subagents).toHaveLength(1);
+    expect(store.subagents[0]).toMatchObject({
+      id: 'child-linked-1',
+      role: 'Reviewer',
+      status: 'working',
+      kind: 'session',
+      toolCallId: 'call-spawn-1',
+      prompt: 'Audit stream store',
+      model: 'claude-sonnet-4',
+    });
+
+    // Live subagent_event, tool_output_delta, and tool_call_finished route to the linked session subagent.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'subagent_event',
+        call_id: 'call-spawn-1',
+        kind: 'text',
+        text: 'Inspecting files...',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-spawn-1',
+        stream: 'stdout',
+        chunk: 'No issues found.',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 2500, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-spawn-1',
+        ok: true,
+        duration_ms: 1500,
+        summary: 'Review done',
+      }),
+    });
+
+    expect(store.subagents[0]).toMatchObject({
+      id: 'child-linked-1',
+      status: 'working',
+      output: 'No issues found.',
+      summary: 'Review done',
+      durationMs: 1500,
+    });
+    expect(store.subagents[0]?.activity).toHaveLength(1);
+    expect(store.subagents[0]?.activity?.[0]?.text).toBe('Inspecting files...');
+
+    // turn_finished cancelled does not mark kind: 'session' subagents as detached.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 2600, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'cancelled',
+        duration_ms: 1600,
+      }),
+    });
+    expect(store.subagents[0]?.status).toBe('working');
+
+    // cancelSubagent sends cancel_subagent WS frame.
+    expect(store.cancelSubagent('child-linked-1')).toBe(true);
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toEqual([
+      { type: 'cancel_subagent', subagent_id: 'child-linked-1' },
+    ]);
+
+    store.dispose();
+  });
+
+  it('updates and resets contextLimit on model_switched events', async () => {
+    const { store, ws } = await openStore(makeSession({ context_limit: 200_000 }));
+    expect(store.contextLimit).toBe(200_000);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'model_switched',
+        from_provider: 'codex',
+        from_model: 'gpt-5',
+        to_provider: 'anthropic',
+        to_model: 'claude-opus-4',
+        mode: 'native_ir',
+        to_context_limit: 1_000_000,
+      }),
+    });
+    expect(store.providerId).toBe('anthropic');
+    expect(store.modelId).toBe('claude-opus-4');
+    expect(store.contextLimit).toBe(1_000_000);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2000, {
+        type: 'model_switched',
+        from_provider: 'anthropic',
+        from_model: 'claude-opus-4',
+        to_provider: 'antigravity',
+        to_model: 'gemini-4-neon-high',
+        mode: 'handoff_bridge',
+        to_context_limit: 0,
+      }),
+    });
+    expect(store.contextLimit).toBe(0);
+
+    store.dispose();
+  });
+
+  it('records live quota_updated events into usageStore', async () => {
+    const { store, ws } = await openStore(makeSession());
+    const quota: ProviderQuota = {
+      provider_id: 'claude_code',
+      display_name: 'Claude Code',
+      status: 'allowed',
+      plan_type: 'max',
+      windows: [
+        { label: '5-hour', used_percent: 22, resets_at: 1_700_000_000_000, window_mins: 300 },
+        { label: '7-day', used_percent: 45, resets_at: 1_700_500_000_000, window_mins: 10080 },
+      ],
+      balance_usd: null,
+      limit_usd: null,
+      usage_daily_usd: null,
+      usage_weekly_usd: null,
+      detail: null,
+      observed_at: 9_999_999_999,
+    };
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'quota_updated',
+        quota,
+      }),
+    });
+
+    expect(usageStore.quotaForProvider('claude')).toEqual(quota);
+    expect(usageStore.quotaForProvider('claude_code')).toEqual(quota);
+
+    store.dispose();
+  });
+});
+
+describe('usage quota helpers', () => {
+  const antigravityQuota: ProviderQuota = {
+    provider_id: 'antigravity',
+    display_name: 'Antigravity',
+    status: 'allowed',
+    plan_type: 'pro',
+    windows: [
+      { label: 'Gemini · 5-hour', used_percent: 8, resets_at: null, window_mins: 300 },
+      { label: 'Gemini · 7-day', used_percent: 58, resets_at: null, window_mins: 10080 },
+      { label: 'Claude/GPT · 5-hour', used_percent: 31, resets_at: null, window_mins: 300 },
+      { label: 'Claude/GPT · 7-day', used_percent: 74, resets_at: null, window_mins: 10080 },
+    ],
+    balance_usd: null,
+    limit_usd: null,
+    usage_daily_usd: null,
+    usage_weekly_usd: null,
+    detail: null,
+    observed_at: 1000,
+  };
+
+  it('clamps quota percentages, computes max pct, tone, and reset strings', () => {
+    expect(clampQuotaPct(Number.NaN)).toBe(0);
+    expect(clampQuotaPct(-10)).toBe(0);
+    expect(clampQuotaPct(140)).toBe(100);
+    expect(clampQuotaPct(42.5)).toBe(42.5);
+
+    expect(quotaMaxPct(antigravityQuota)).toBe(74);
+    expect(quotaTone('allowed', 40)).toBe('ok');
+    expect(quotaTone('allowed_warning', 50)).toBe('warn');
+    expect(quotaTone('allowed', 85)).toBe('warn');
+    expect(quotaTone('allowed', 95)).toBe('crit');
+    expect(quotaTone('rejected', 10)).toBe('crit');
+    expect(quotaTone('limited', 10)).toBe('crit');
+
+    const now = 1_700_000_000_000;
+    expect(formatQuotaReset(null, now)).toBe('');
+    expect(formatQuotaReset(now - 1000, now)).toBe('resetting');
+    expect(formatQuotaReset(now + 45 * 60_000, now)).toBe('resets in 45m');
+    expect(formatQuotaReset(now + (2 * 60 + 15) * 60_000, now)).toBe('resets in 2h 15m');
+    expect(formatQuotaReset(now + (26 * 60) * 60_000, now)).toBe('resets in 1d 2h');
+  });
+
+  it('formats Antigravity compact quota labels by active model family and handles fallbacks', () => {
+    expect(formatCompactQuotaLabel(antigravityQuota, 'gemini-4-neon-high')).toBe('5h 8% · 7d 58%');
+    expect(formatCompactQuotaLabel(antigravityQuota, 'claude-opus-5-5-high')).toBe(
+      '5h 31% · 7d 74%',
+    );
+    expect(formatCompactQuotaLabel(antigravityQuota, 'gpt-5-codex')).toBe('5h 31% · 7d 74%');
+
+    const openrouterQuota: ProviderQuota = {
+      ...antigravityQuota,
+      provider_id: 'openrouter',
+      windows: [],
+      balance_usd: 12.5,
+      detail: 'API credits',
+    };
+    expect(formatCompactQuotaLabel(openrouterQuota)).toBe('$12.50 left');
+    expect(formatCompactQuotaLabel({ ...openrouterQuota, balance_usd: null })).toBe('API credits');
+    expect(
+      formatCompactQuotaLabel({ ...openrouterQuota, balance_usd: null, detail: null }),
+    ).toBe('allowed');
+
+    usageStore.recordQuota(antigravityQuota);
+    expect(usageStore.quotaForProvider('agy')?.provider_id).toBe('antigravity');
+  });
+
+  it('quotaMaxPct scopes Antigravity utilization to active model family', () => {
+    const skewedAntigravity: ProviderQuota = {
+      ...antigravityQuota,
+      windows: [
+        { label: 'Gemini · 5-hour', used_percent: 8, resets_at: null, window_mins: 300 },
+        { label: 'Gemini · 7-day', used_percent: 58, resets_at: null, window_mins: 10080 },
+        { label: 'Claude/GPT · 5-hour', used_percent: 92, resets_at: null, window_mins: 300 },
+        { label: 'Claude/GPT · 7-day', used_percent: 96, resets_at: null, window_mins: 10080 },
+      ],
+    };
+
+    expect(selectQuotaWindows(skewedAntigravity, 'gemini-4-neon-high').map((w) => w.label)).toEqual([
+      'Gemini · 5-hour',
+      'Gemini · 7-day',
+    ]);
+    expect(
+      selectQuotaWindows(skewedAntigravity, 'claude-opus-5-5-high').map((w) => w.label),
+    ).toEqual(['Claude/GPT · 5-hour', 'Claude/GPT · 7-day']);
+
+    const geminiMax = quotaMaxPct(skewedAntigravity, 'gemini-4-neon-high');
+    expect(geminiMax).toBe(58);
+    expect(quotaTone(skewedAntigravity.status, geminiMax)).toBe('ok');
+
+    const claudeMax = quotaMaxPct(skewedAntigravity, 'claude-opus-5-5-high');
+    expect(claudeMax).toBe(96);
+    expect(quotaTone(skewedAntigravity.status, claudeMax)).toBe('crit');
+
+    expect(quotaMaxPct(skewedAntigravity)).toBe(96);
   });
 });

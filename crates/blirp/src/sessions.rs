@@ -818,8 +818,10 @@ async fn launch_harness(
     } else {
         req.agent.clone()
     };
-    let context_limit =
-        blirp_agent::catalog::lookup_model(&provider_id, &model_id).map_or(0, |m| m.context_limit);
+    let context_limit = blirp_agent::catalog::lookup_model(&provider_id, &model_id).map_or_else(
+        || blirp_agent::catalog::infer_context_limit(&provider_id, &model_id),
+        |m| m.context_limit,
+    );
 
     let stale = match &source {
         Some(s) => {

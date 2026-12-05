@@ -27,6 +27,7 @@
     GitCommitResponse,
     GitPrStatus,
     GitStatus,
+    ModelSpec,
     ProvidersOverview,
     Session,
     SessionDiff,
@@ -38,6 +39,7 @@
   import MemoryPanel from '../components/MemoryPanel.svelte';
   import { dialogs } from '../dialogs.svelte';
   import { highlightLine, langFromPath } from '../highlight';
+  import { sessionOps } from '../manage';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
@@ -51,6 +53,13 @@
     permissionLabel,
     type HarnessStreamStore,
   } from './stream.svelte';
+  import {
+    clampQuotaPct,
+    formatQuotaReset,
+    quotaMaxPct,
+    quotaTone,
+    usageStore,
+  } from './usage.svelte';
 
   interface Props {
     session: Session;
@@ -114,6 +123,10 @@
     if (focusMemoryTick > 0 && tab === 'details') {
       requestAnimationFrame(() => memEmbedEl?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     }
+  });
+
+  $effect(() => {
+    if (tab === 'details') return usageStore.subscribe();
   });
 
   function resolveSubagentStatus(
@@ -494,9 +507,22 @@
       });
   });
 
+  const activeModelSpec: ModelSpec | undefined = $derived.by(() => {
+    const pid = stream.providerId || session.provider_id;
+    const mid = stream.modelId || session.model_id;
+    if (!overview || !mid) return undefined;
+    for (const p of overview.providers) {
+      if (pid && p.id !== pid) continue;
+      const found = p.models.find((m) => m.model_id === mid);
+      if (found) return found;
+    }
+    return undefined;
+  });
+
   const doneBoardCount = $derived(stream.board.filter((b) => b.status === 'done').length);
+  const effectiveCtxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
   const ctxPct = $derived(
-    stream.contextLimit > 0 ? Math.min(100, Math.round((stream.contextUsed / stream.contextLimit) * 100)) : 0,
+    effectiveCtxLimit > 0 ? Math.min(100, Math.round((stream.contextUsed / effectiveCtxLimit) * 100)) : 0,
   );
   const cacheHitPct = $derived.by(() => {
     const tot = stream.tokensIn + stream.cacheRead;
@@ -1139,6 +1165,18 @@
                     <button type="button" class="btn sm ghost" onclick={() => oninspectsubagent(sub.id)}>Inspect</button>
                   {/if}
                   {#if sub.kind === 'session'}
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      title="Open in split"
+                      onclick={() => {
+                        const t = app.sessionById.get(sub.id);
+                        if (t) sessionOps.split(t);
+                        else navigate(href.sessions(sub.id));
+                      }}
+                    >
+                      <Columns2 size={11} aria-hidden="true" />Split
+                    </button>
                     <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>Open</button>
                   {/if}
                 </li>
@@ -1171,7 +1209,7 @@
               <span>Context window</span>
               <span class="spacer"></span>
               <span class="mono num">
-                {ctxPct}% ({formatTokens(stream.contextUsed)}{stream.contextLimit > 0 ? ` / ${formatTokens(stream.contextLimit)}` : ''})
+                {ctxPct}% ({formatTokens(stream.contextUsed)}{effectiveCtxLimit > 0 ? ` / ${formatTokens(effectiveCtxLimit)}` : ''})
               </span>
             </div>
             <div class="ctx-track">
@@ -1183,6 +1221,81 @@
               <span>cache {formatTokens(stream.cacheRead)} ({cacheHitPct}%)</span>
               <span>write {formatTokens(stream.cacheWrite)}</span>
             </div>
+          </div>
+
+          <div class="quota-sec">
+            <div class="row quota-head">
+              <h3 class="section-title m0">CLI Quotas</h3>
+              <span class="spacer"></span>
+              <button
+                type="button"
+                class="btn sm ghost rev-btn"
+                disabled={usageStore.loading}
+                onclick={() => void usageStore.refresh(true)}
+              >
+                <RefreshCw size={11} class={usageStore.loading ? 'spin' : ''} aria-hidden="true" />
+                {usageStore.loading ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
+            {#if usageStore.quotas.length > 0}
+              <div class="quota-list">
+                {#each usageStore.quotas as q (q.provider_id)}
+                  {@const qTone = quotaTone(q.status, quotaMaxPct(q))}
+                  <div class="quota-item">
+                    <div class="row small">
+                      <strong class="ellipsis">{q.display_name || q.provider_id}</strong>
+                      {#if q.plan_type}
+                        <span class="badge mono">{q.plan_type}</span>
+                      {/if}
+                      <span class="spacer"></span>
+                      <span class="badge q-status q-{qTone}">{q.status.replace(/_/g, ' ')}</span>
+                    </div>
+                    {#if (q.windows ?? []).length > 0}
+                      <div class="q-wins">
+                        {#each q.windows ?? [] as w, i (`${w.label}:${i}`)}
+                          {@const pct = clampQuotaPct(w.used_percent)}
+                          {@const wTone = quotaTone(
+                            q.status.toLowerCase() === 'rejected' || q.status.toLowerCase() === 'limited'
+                              ? q.status
+                              : '',
+                            pct,
+                          )}
+                          {@const resetText = formatQuotaReset(w.resets_at)}
+                          <div class="q-win">
+                            <div class="row q-win-meta">
+                              <span class="faint">{w.label}</span>
+                              <span class="spacer"></span>
+                              <span class="mono num">
+                                <span class="q-pct-{wTone}">{Math.round(pct)}%</span>
+                                {#if resetText}
+                                  <span class="faint"> · {resetText}</span>
+                                {/if}
+                              </span>
+                            </div>
+                            <div class="ctx-track q-track">
+                              <div
+                                class="ctx-fill"
+                                class:warn={wTone === 'warn'}
+                                class:crit={wTone === 'crit'}
+                                style:width="{pct.toFixed(1)}%"
+                              ></div>
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {:else if q.balance_usd !== null}
+                      <div class="mono num small faint">
+                        Balance {formatCost(q.balance_usd)}{q.limit_usd !== null ? ` / ${formatCost(q.limit_usd)}` : ''}
+                      </div>
+                    {:else if q.detail}
+                      <p class="faint small m0">{q.detail}</p>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="muted small m0">No CLI quotas reported yet.</p>
+            {/if}
           </div>
 
           <div class="mcp-sec">
@@ -1782,6 +1895,65 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+  }
+  .quota-sec {
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 6px;
+  }
+  .quota-head :global(.spin) {
+    animation: spin 1.2s linear infinite;
+  }
+  .quota-list {
+    display: grid;
+    gap: 6px;
+  }
+  .quota-item {
+    display: grid;
+    gap: 5px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--panel-2);
+  }
+  .q-wins {
+    display: grid;
+    gap: 4px;
+  }
+  .q-win {
+    display: grid;
+    gap: 2px;
+  }
+  .q-win-meta {
+    font-size: 11px;
+  }
+  .q-track {
+    height: 4px;
+  }
+  .q-status {
+    font-size: 10px;
+  }
+  .q-status.q-ok {
+    background: var(--completed-bg);
+    color: var(--completed);
+  }
+  .q-status.q-warn {
+    background: var(--waiting-bg);
+    color: var(--waiting);
+  }
+  .q-status.q-crit {
+    background: var(--failed-bg);
+    color: var(--failed);
+  }
+  .q-pct-ok {
+    color: var(--text);
+  }
+  .q-pct-warn {
+    color: var(--waiting);
+  }
+  .q-pct-crit {
+    color: var(--failed);
   }
   .mcp-sec {
     padding-top: 8px;

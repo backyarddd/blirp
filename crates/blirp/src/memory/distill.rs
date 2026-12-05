@@ -1815,7 +1815,12 @@ pub fn skip_reason(s: &Session, local_machine: &str, manual: bool) -> Option<&'s
     if s.machine_id != local_machine {
         return Some("session belongs to another machine");
     }
-    if !manual && s.origin == SessionOrigin::External && s.parent_session_id.is_some() {
+    if !manual
+        && s.parent_session_id.is_some()
+        && (s.origin == SessionOrigin::External
+            || s.agent.starts_with("subagent:")
+            || s.agent.starts_with("review:"))
+    {
         return Some("subagent session (covered by its parent)");
     }
     None
@@ -3154,5 +3159,34 @@ cat '{}'
             picked_fallback_model,
             Some(("cheap_distill".to_string(), "fallback-cheap".to_string()))
         );
+    }
+
+    #[test]
+    fn skip_reason_skips_subagent_and_review_children_but_allows_continue_from() {
+        let mut subagent = session("sub-child", "p1", 10);
+        subagent.origin = SessionOrigin::Blirp;
+        subagent.agent = "subagent:worker".into();
+        subagent.parent_session_id = Some("parent".into());
+        assert_eq!(
+            skip_reason(&subagent, "m", false),
+            Some("subagent session (covered by its parent)")
+        );
+        assert_eq!(skip_reason(&subagent, "m", true), None);
+
+        let mut review = session("rev-child", "p1", 10);
+        review.origin = SessionOrigin::Blirp;
+        review.agent = "review:codex".into();
+        review.parent_session_id = Some("parent".into());
+        assert_eq!(
+            skip_reason(&review, "m", false),
+            Some("subagent session (covered by its parent)")
+        );
+        assert_eq!(skip_reason(&review, "m", true), None);
+
+        let mut continue_from = session("cont-child", "p1", 10);
+        continue_from.origin = SessionOrigin::Blirp;
+        continue_from.agent = "claude_code".into();
+        continue_from.parent_session_id = Some("parent".into());
+        assert_eq!(skip_reason(&continue_from, "m", false), None);
     }
 }

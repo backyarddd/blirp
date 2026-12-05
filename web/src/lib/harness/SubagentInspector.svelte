@@ -1,23 +1,38 @@
 <script lang="ts">
+  import Activity from '@lucide/svelte/icons/activity';
   import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
   import Bot from '@lucide/svelte/icons/bot';
+  import Brain from '@lucide/svelte/icons/brain';
   import Clock from '@lucide/svelte/icons/clock';
   import Columns2 from '@lucide/svelte/icons/columns-2';
   import Copy from '@lucide/svelte/icons/copy';
   import ExternalLink from '@lucide/svelte/icons/external-link';
+  import FileDiff from '@lucide/svelte/icons/file-diff';
+  import Square from '@lucide/svelte/icons/square';
+  import Wrench from '@lucide/svelte/icons/wrench';
+  import { untrack } from 'svelte';
   import type { JsonValue, Session } from '../api/types.gen';
   import Markdown from '../components/Markdown.svelte';
   import Modal from '../components/Modal.svelte';
   import { formatJsonHighlighted } from '../highlight';
   import { copyText } from '../manage';
-  import { sessionTitle, statusInfo } from '../status';
-  import { formatDurationMs, type StreamItem, type SubagentEntry } from './stream.svelte';
+  import { isLive, sessionTitle, statusInfo } from '../status';
+  import {
+    HarnessStreamStore,
+    formatCost,
+    formatDurationMs,
+    formatTokens,
+    type StreamItem,
+    type SubagentEntry,
+  } from './stream.svelte';
 
   interface Props {
     subagent: SubagentEntry | null;
     toolItem?: Extract<StreamItem, { kind: 'tool' }> | null;
     childSession?: Session | null;
+    canControl?: boolean;
     onclose: () => void;
+    oncancel?: (subagentId: string) => void;
     onjump?: (callId: string) => void;
     onopen?: (sessionId: string) => void;
     onsplit?: (sessionId: string) => void;
@@ -27,7 +42,9 @@
     subagent,
     toolItem = null,
     childSession = null,
+    canControl = false,
     onclose,
+    oncancel,
     onjump,
     onopen,
     onsplit,
@@ -49,17 +66,98 @@
     return null;
   }
 
+  const targetSessionId = $derived(
+    childSession?.id ?? (subagent?.kind === 'session' ? subagent.id : null),
+  );
+  const streamSessionId = $derived(subagent?.kind === 'session' ? targetSessionId : null);
+
+  let childStream: HarnessStreamStore | null = $state.raw(null);
+  let liveStreamEl: HTMLDivElement | undefined = $state();
+
+  $effect(() => {
+    const sid = streamSessionId;
+    if (!sid) {
+      childStream = null;
+      return;
+    }
+    const store = untrack(() => {
+      const baseSession: Session = childSession ?? {
+        id: sid,
+        project_id: '',
+        machine_id: '',
+        agent: `subagent:${subagent?.role ?? 'worker'}`,
+        agent_session_id: null,
+        origin: 'blirp',
+        cwd: '',
+        title: subagent?.role ?? 'Subagent',
+        status: subagent?.status ?? 'working',
+        branch: null,
+        worktree: null,
+        transcript_path: null,
+        started_at: subagent?.ts ?? Date.now(),
+        ended_at: null,
+        last_activity_at: Date.now(),
+        exit_code: null,
+        summary: null,
+        distilled_through_seq: -1,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0,
+        parent_session_id: null,
+        stopped_by_user: false,
+        title_updated_at: 0,
+        project_updated_at: 0,
+        compacted_at: null,
+        context_near_full_at: null,
+        engine_kind: 'native',
+        provider_id: null,
+        model_id: null,
+        effort: null,
+        permission_mode: null,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+      };
+      const s = new HarnessStreamStore(baseSession);
+      s.connect();
+      return s;
+    });
+    childStream = store;
+    return () => {
+      store.dispose();
+      if (childStream === store) childStream = null;
+    };
+  });
+
+  $effect(() => {
+    if (childStream && childSession) {
+      childStream.updateSessionMeta(childSession);
+    }
+  });
+
   const inputObj = $derived(asRecord(toolItem?.inputPreview));
 
   const title = $derived(subagent ? `Subagent · ${subagent.role}` : 'Subagent');
 
-  const statusMeta = $derived(subagent ? statusInfo(subagent.status) : null);
+  const effectiveStatus = $derived.by(() => {
+    if (!subagent) return null;
+    if (childStream?.hasSnapshot) return childStream.status;
+    return childSession?.status ?? subagent.status;
+  });
+
+  const statusMeta = $derived(effectiveStatus ? statusInfo(effectiveStatus) : null);
 
   const modelLabel = $derived.by(() => {
     const model =
-      firstString(inputObj, ['model', 'Model', 'model_id']) ?? childSession?.model_id ?? null;
+      firstString(inputObj, ['model', 'Model', 'model_id']) ??
+      subagent?.model ??
+      (childStream?.modelId || null) ??
+      childSession?.model_id ??
+      null;
     const provider =
       firstString(inputObj, ['provider', 'Provider', 'provider_id']) ??
+      (childStream?.providerId || null) ??
       childSession?.provider_id ??
       null;
     if (provider && model) return `${provider} · ${model}`;
@@ -70,10 +168,69 @@
     if (toolItem && toolItem.durationMs !== null) {
       return formatDurationMs(toolItem.durationMs);
     }
+    if (subagent && subagent.durationMs !== undefined && subagent.durationMs !== null) {
+      return formatDurationMs(subagent.durationMs);
+    }
     if (childSession && childSession.ended_at !== null && childSession.ended_at >= childSession.started_at) {
       return formatDurationMs(childSession.ended_at - childSession.started_at);
     }
     return null;
+  });
+
+  const firstChildUserItem = $derived.by(() => {
+    if (!childStream) return null;
+    for (const it of childStream.items) {
+      if (it.kind === 'user' && it.text.trim()) return it;
+    }
+    return null;
+  });
+
+  const childStreamItems = $derived.by(() => {
+    if (!childStream) return [];
+    const skipId = firstChildUserItem?.id ?? null;
+    return childStream.visibleItems.filter(
+      (it) =>
+        !(it.kind === 'user' && it.id === skipId) &&
+        (it.kind === 'thinking' ||
+          it.kind === 'tool' ||
+          it.kind === 'file_diff' ||
+          it.kind === 'assistant' ||
+          it.kind === 'error'),
+    );
+  });
+
+  const childConnLabel = $derived.by(() => {
+    if (!childStream) return null;
+    if (childStream.conn === 'connecting' || childStream.conn === 'reconnecting') {
+      return 'Connecting…';
+    }
+    if (
+      childStream.conn === 'exited' ||
+      childStream.conn === 'closed' ||
+      (childStream.hasSnapshot && !isLive(childStream.status))
+    ) {
+      return 'Ended';
+    }
+    return 'Live';
+  });
+
+  $effect(() => {
+    const count = childStreamItems.length;
+    const last = childStreamItems[count - 1];
+    // Touch reactive tail text so streaming deltas keep the live feed pinned when near bottom.
+    const _tail =
+      last && (last.kind === 'assistant' || last.kind === 'thinking')
+        ? last.text.length
+        : last && last.kind === 'tool'
+          ? last.output.length + (last.finished ? 1 : 0)
+          : 0;
+    void _tail;
+    if (!liveStreamEl) return;
+    const distFromBottom =
+      liveStreamEl.scrollHeight - liveStreamEl.scrollTop - liveStreamEl.clientHeight;
+    if (distFromBottom < 80) {
+      liveStreamEl.scrollTop = liveStreamEl.scrollHeight;
+    }
   });
 
   const promptText = $derived.by(() => {
@@ -88,6 +245,8 @@
       'Instructions',
     ]);
     if (extracted) return extracted;
+    if (subagent?.prompt?.trim()) return subagent.prompt.trim();
+    if (firstChildUserItem) return firstChildUserItem.text.trim();
     if (typeof toolItem?.inputPreview === 'string' && toolItem.inputPreview.trim()) {
       return toolItem.inputPreview.trim();
     }
@@ -105,20 +264,22 @@
   const outputText = $derived.by(() => {
     const out = toolItem?.output?.trim();
     if (out) return out;
+    const subOut = subagent?.output?.trim();
+    if (subOut) return subOut;
     const summary = toolItem?.summary?.trim();
     if (summary) return summary;
+    const subSummary = subagent?.summary?.trim();
+    if (subSummary) return subSummary;
     return '';
   });
 
   const stderrText = $derived(toolItem?.stderr?.trim() ?? '');
 
   const isWorking = $derived(
-    subagent !== null && (subagent.status === 'working' || subagent.status === 'starting'),
+    effectiveStatus === 'working' || effectiveStatus === 'starting',
   );
 
-  const targetSessionId = $derived(
-    childSession?.id ?? (subagent?.kind === 'session' ? subagent.id : null),
-  );
+  const activityItems = $derived(subagent?.activity ?? []);
 
   const callId = $derived(subagent?.toolCallId ?? toolItem?.callId ?? null);
 </script>
@@ -144,6 +305,11 @@
           <span class="pill mono num">
             <Clock size={11} aria-hidden="true" />
             {durationText}
+          </span>
+        {/if}
+        {#if childStream && (childStream.tokensIn > 0 || childStream.tokensOut > 0 || childStream.costUsd > 0)}
+          <span class="pill mono num">
+            {formatTokens(childStream.tokensIn)} in · {formatTokens(childStream.tokensOut)} out{#if childStream.costUsd > 0} · {formatCost(childStream.costUsd)}{/if}
           </span>
         {/if}
       </div>
@@ -177,6 +343,157 @@
           </details>
         {/if}
       </section>
+
+      {#if subagent.kind === 'session' && childStream}
+        <section class="sec">
+          <div class="sec-head">
+            <span class="sec-hdr">Live session stream</span>
+            {#if childConnLabel}
+              <span
+                class="conn-pill mono"
+                class:live={childConnLabel === 'Live'}
+                class:connecting={childConnLabel === 'Connecting…'}
+              >
+                {childConnLabel}
+              </span>
+            {/if}
+          </div>
+          <div class="live-box" bind:this={liveStreamEl}>
+            {#if childStreamItems.length === 0}
+              <p class="muted small m0">
+                {#if !childStream.hasSnapshot}
+                  Connecting to subagent stream…
+                {:else if isWorking}
+                  Waiting for subagent activity…
+                {:else}
+                  No stream events recorded.
+                {/if}
+              </p>
+            {:else}
+              {#each childStreamItems as it (it.id)}
+                {#if it.kind === 'thinking'}
+                  <details class="live-thinking" open={!it.done}>
+                    <summary class="live-row mono small">
+                      <Brain size={12} aria-hidden="true" />
+                      <span>{it.done ? 'Thought' : 'Thinking…'}</span>
+                      {#if it.durationMs !== null}
+                        <span class="faint num">{formatDurationMs(it.durationMs)}</span>
+                      {/if}
+                    </summary>
+                    {#if it.text.trim()}
+                      <pre class="live-pre">{it.text}</pre>
+                    {/if}
+                  </details>
+                {:else if it.kind === 'tool'}
+                  {#if it.output.trim() || it.stderr.trim() || it.summary}
+                    <details class="live-tool">
+                      <summary class="live-row mono small">
+                        <Wrench size={12} aria-hidden="true" />
+                        <span class="tool-name">{it.name}</span>
+                        <span
+                          class="status-mark"
+                          class:ok={it.finished && it.ok === true}
+                          class:err={it.finished && it.ok === false}
+                        >
+                          {it.finished ? (it.ok ? '✓' : '✕') : '⋯'}
+                        </span>
+                        {#if it.durationMs !== null}
+                          <span class="faint num">{formatDurationMs(it.durationMs)}</span>
+                        {/if}
+                        {#if it.summary}
+                          <span class="faint ellipsis live-summary">{it.summary}</span>
+                        {/if}
+                      </summary>
+                      {#if it.output.trim()}
+                        <pre class="live-pre">{it.output.trim()}</pre>
+                      {/if}
+                      {#if it.stderr.trim()}
+                        <pre class="live-pre err-pre">{it.stderr.trim()}</pre>
+                      {/if}
+                    </details>
+                  {:else}
+                    <div class="live-row mono small live-tool-plain">
+                      <Wrench size={12} aria-hidden="true" />
+                      <span class="tool-name">{it.name}</span>
+                      <span
+                        class="status-mark"
+                        class:ok={it.finished && it.ok === true}
+                        class:err={it.finished && it.ok === false}
+                      >
+                        {it.finished ? (it.ok ? '✓' : '✕') : '⋯'}
+                      </span>
+                      {#if it.durationMs !== null}
+                        <span class="faint num">{formatDurationMs(it.durationMs)}</span>
+                      {/if}
+                    </div>
+                  {/if}
+                {:else if it.kind === 'file_diff'}
+                  <div class="live-row mono small live-diff">
+                    <FileDiff size={12} aria-hidden="true" />
+                    <span class="ellipsis diff-path">{it.path}</span>
+                    <span class="diff-add num">+{it.linesAdded}</span>
+                    <span class="diff-del num">-{it.linesRemoved}</span>
+                  </div>
+                {:else if it.kind === 'assistant'}
+                  {#if it.text.trim()}
+                    <div class="live-asst">
+                      <Markdown source={it.text} />
+                    </div>
+                  {/if}
+                {:else if it.kind === 'error'}
+                  <div class="live-err" role="alert">
+                    <span class="mono err-code">{it.code}</span>
+                    <span>{it.message}</span>
+                  </div>
+                {/if}
+              {/each}
+            {/if}
+          </div>
+        </section>
+      {/if}
+
+      {#if activityItems.length > 0}
+        <section class="sec">
+          <div class="sec-head">
+            <span class="sec-hdr">Live activity</span>
+            <span class="pill mono num">{activityItems.length}</span>
+          </div>
+          <div class="activity-box">
+            {#each activityItems as item (item.id)}
+              {#if item.kind === 'tool_start' || item.kind === 'tool_end'}
+                <div class="live-row mono small act-tool">
+                  <Wrench size={12} aria-hidden="true" />
+                  {#if item.toolName}
+                    <span class="tool-name">{item.toolName}</span>
+                  {/if}
+                  {#if item.ok !== undefined && item.ok !== null}
+                    <span class="status-mark" class:ok={item.ok} class:err={!item.ok}>
+                      {item.ok ? '✓' : '✕'}
+                    </span>
+                  {/if}
+                  {#if item.text}
+                    <span class="muted act-text">{item.text}</span>
+                  {/if}
+                </div>
+              {:else if item.kind === 'thinking'}
+                <div class="live-row small faint act-thinking">
+                  <Brain size={12} aria-hidden="true" />
+                  <span class="act-text">{item.text}</span>
+                </div>
+              {:else if item.kind === 'text'}
+                <div class="live-asst">
+                  <Markdown source={item.text} />
+                </div>
+              {:else}
+                <div class="live-row small muted act-progress">
+                  <Activity size={12} aria-hidden="true" />
+                  <span class="act-text">{item.text}</span>
+                </div>
+              {/if}
+            {/each}
+          </div>
+        </section>
+      {/if}
 
       <section class="sec">
         <div class="sec-head">
@@ -219,6 +536,15 @@
   {/if}
 
   {#snippet footer()}
+    {#if subagent?.kind === 'session' && isWorking && targetSessionId && oncancel && canControl}
+      <button
+        type="button"
+        class="btn sm danger"
+        onclick={() => oncancel(targetSessionId)}
+      >
+        <Square size={10} fill="currentColor" aria-hidden="true" />Stop subagent
+      </button>
+    {/if}
     {#if callId && onjump}
       <button
         type="button"
@@ -326,6 +652,27 @@
     border: 1px solid var(--border);
     color: var(--text-2);
   }
+  .conn-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text-3);
+  }
+  .conn-pill.live {
+    color: var(--working);
+    background: var(--working-bg);
+    border-color: color-mix(in srgb, var(--working) 30%, var(--border));
+  }
+  .conn-pill.connecting {
+    color: var(--waiting);
+    background: var(--waiting-bg);
+    border-color: color-mix(in srgb, var(--waiting) 30%, var(--border));
+  }
   .sec {
     display: grid;
     gap: 6px;
@@ -378,6 +725,145 @@
     max-height: 220px;
     font-size: 12px;
     line-height: 1.45;
+  }
+  .live-box,
+  .activity-box {
+    display: grid;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    overflow: auto;
+  }
+  .live-box {
+    max-height: 340px;
+  }
+  .activity-box {
+    max-height: 280px;
+  }
+  .live-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-2);
+  }
+  .live-row :global(svg) {
+    flex: none;
+  }
+  .live-thinking,
+  .live-tool {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--panel);
+    padding: 4px 8px;
+  }
+  .live-thinking summary,
+  .live-tool summary {
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+  }
+  .live-thinking summary::-webkit-details-marker,
+  .live-tool summary::-webkit-details-marker {
+    display: none;
+  }
+  .live-tool-plain,
+  .live-diff,
+  .act-tool,
+  .act-thinking,
+  .act-progress {
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--panel);
+  }
+  .act-thinking {
+    font-style: italic;
+  }
+  .act-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    min-width: 0;
+    flex: 1;
+  }
+  .tool-name {
+    font-weight: 600;
+    color: var(--text);
+    flex: none;
+  }
+  .status-mark {
+    flex: none;
+    font-weight: 700;
+    color: var(--text-3);
+  }
+  .status-mark.ok {
+    color: var(--completed);
+  }
+  .status-mark.err {
+    color: var(--failed);
+  }
+  .live-summary {
+    flex: 1;
+    min-width: 0;
+  }
+  .live-pre {
+    margin: 6px 0 2px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 160px;
+    overflow: auto;
+    color: var(--text-2);
+  }
+  .live-pre.err-pre {
+    color: var(--failed);
+    background: var(--failed-bg);
+    border-color: color-mix(in srgb, var(--failed) 30%, var(--border));
+  }
+  .diff-path {
+    flex: 1;
+    min-width: 0;
+    color: var(--text);
+  }
+  .diff-add {
+    color: var(--completed);
+    font-weight: 600;
+    flex: none;
+  }
+  .diff-del {
+    color: var(--failed);
+    font-weight: 600;
+    flex: none;
+  }
+  .live-asst {
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .live-err {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border: 1px solid color-mix(in srgb, var(--failed) 35%, var(--border));
+    border-radius: var(--radius-xs);
+    background: var(--failed-bg);
+    color: var(--failed);
+    font-size: 12px;
+  }
+  .err-code {
+    font-weight: 700;
   }
   .output-box {
     padding: 10px 12px;

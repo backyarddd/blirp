@@ -7,6 +7,9 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod steer;
+
+pub use steer::{RuntimeSteerMessage, RuntimeSteerQueue};
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -87,6 +90,7 @@ pub struct RuntimeTurnRequest {
     pub attachments: Vec<String>,
     pub blirp_home: PathBuf,
     pub quota: Option<crate::quota::QuotaTracker>,
+    pub steer: Option<RuntimeSteerQueue>,
 }
 
 #[derive(Debug, Clone)]
@@ -1021,8 +1025,8 @@ pub(crate) fn parse_agy_models_output(text: &str) -> Vec<ModelSpec> {
             "antigravity",
             id,
             display,
-            200_000,
-            32_000,
+            crate::catalog::infer_context_limit("antigravity", id),
+            crate::catalog::infer_max_output_tokens("antigravity", id),
             vec![EffortLevel::Medium, EffortLevel::High],
         ));
     }
@@ -1033,7 +1037,7 @@ fn probe_agy_models(paths: &Paths, binary_path: &Path, force_refresh: bool) -> V
     if is_offline_or_test() {
         return Vec::new();
     }
-    let cache_path = paths.home().join("cache").join("agy_models.json");
+    let cache_path = paths.home().join("cache").join("agy_models_v2.json");
     if !force_refresh
         && is_cache_fresh(&cache_path, CLI_MODELS_CACHE_TTL)
         && let Some(models) = read_cached_models(&cache_path)
@@ -1079,8 +1083,8 @@ pub(crate) fn parse_opencode_models_output(text: &str) -> Vec<ModelSpec> {
             "opencode",
             line,
             line,
-            200_000,
-            32_000,
+            crate::catalog::infer_context_limit("opencode", line),
+            crate::catalog::infer_max_output_tokens("opencode", line),
             vec![EffortLevel::Medium, EffortLevel::High],
         ));
         if out.len() >= OPENCODE_MAX_MODELS {
@@ -1094,7 +1098,7 @@ fn probe_opencode_models(paths: &Paths, binary_path: &Path, force_refresh: bool)
     if is_offline_or_test() {
         return Vec::new();
     }
-    let cache_path = paths.home().join("cache").join("opencode_models.json");
+    let cache_path = paths.home().join("cache").join("opencode_models_v2.json");
     if !force_refresh
         && is_cache_fresh(&cache_path, CLI_MODELS_CACHE_TTL)
         && let Some(models) = read_cached_models(&cache_path)
@@ -1271,8 +1275,8 @@ fn acp_models(
             provider_id,
             custom,
             custom,
-            200_000,
-            32_000,
+            crate::catalog::infer_context_limit(provider_id, custom),
+            crate::catalog::infer_max_output_tokens(provider_id, custom),
             vec![EffortLevel::Medium, EffortLevel::High],
         ));
     }
@@ -2063,8 +2067,33 @@ mod tests {
         assert_eq!(models[0].provider_id, "antigravity");
         assert_eq!(models[0].model_id, "claude-opus-5-5");
         assert_eq!(models[0].display_name, "Claude Opus 5.5");
+        assert_eq!(models[0].context_limit, 1_000_000);
         assert_eq!(models[1].model_id, "gemini-4-carbon");
         assert_eq!(models[1].display_name, "Gemini 4 Carbon");
+        assert_eq!(models[1].context_limit, 1_000_000);
+    }
+
+    #[test]
+    fn parse_agy_and_opencode_models_infer_context_limits() {
+        let agy_output = "gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+        let agy_models = parse_agy_models_output(agy_output);
+        assert_eq!(agy_models.len(), 2);
+        assert_eq!(agy_models[0].model_id, "gemini-4-neon-high");
+        assert_eq!(agy_models[0].context_limit, 1_000_000);
+        assert_eq!(agy_models[0].max_output_tokens, 65_536);
+        assert_eq!(agy_models[1].model_id, "claude-opus-5-5-high");
+        assert_eq!(agy_models[1].context_limit, 1_000_000);
+        assert_eq!(agy_models[1].max_output_tokens, 64_000);
+
+        let oc_models = parse_opencode_models_output("google/gemini-4-neon\n");
+        assert_eq!(oc_models.len(), 1);
+        assert_eq!(oc_models[0].model_id, "google/gemini-4-neon");
+        assert_eq!(oc_models[0].context_limit, 1_000_000);
+        assert_eq!(oc_models[0].max_output_tokens, 65_536);
+
+        let configured = acp_models("antigravity", "Default", Some("gemini-4-neon-high"), vec![]);
+        assert_eq!(configured[0].context_limit, 1_000_000);
+        assert_eq!(configured[0].max_output_tokens, 65_536);
     }
 
     #[test]

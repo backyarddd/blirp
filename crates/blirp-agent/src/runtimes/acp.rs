@@ -20,10 +20,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, format_prompt_with_attachments,
-    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
-    write_json_line,
+    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
+    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
+    format_prompt_with_attachments, load_runtime_image_attachment, spawn_runtime_stdio,
+    spawn_stderr_drain, truncate_summary, write_json_line,
 };
 
 /// Mutable per-turn parser state for ACP `session/update` notifications.
@@ -34,6 +34,9 @@ pub struct AcpStreamState {
     pub tool_starts: HashMap<String, Instant>,
     pub finished_tools: HashSet<String>,
     pub thinking_started: Option<Instant>,
+    pub last_context_used: i64,
+    pub last_context_limit: i64,
+    pub subagent_calls: HashSet<String>,
 }
 
 /// One selectable option advertised in an ACP `session/request_permission` request.
@@ -258,6 +261,9 @@ pub fn parse_acp_session_update(
             if is_acp_subagent_tool(&name, &input_preview) {
                 category = ToolCategory::Agent;
             }
+            if category == ToolCategory::Agent {
+                state.subagent_calls.insert(call_id.clone());
+            }
 
             if state.started_tools.insert(call_id.clone()) {
                 state.tool_starts.insert(call_id.clone(), Instant::now());
@@ -332,6 +338,9 @@ pub fn parse_acp_session_update(
                 if is_acp_subagent_tool(&name, &input_preview) {
                     category = ToolCategory::Agent;
                 }
+                if category == ToolCategory::Agent {
+                    state.subagent_calls.insert(call_id.clone());
+                }
                 state.tool_starts.insert(call_id.clone(), Instant::now());
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
@@ -340,6 +349,20 @@ pub fn parse_acp_session_update(
                     category,
                     input_preview,
                 });
+            } else if !state.subagent_calls.contains(&call_id) {
+                let name_hint = update
+                    .get("title")
+                    .or_else(|| update.get("name"))
+                    .or_else(|| update.get("kind"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                let input_hint = update
+                    .get("rawInput")
+                    .or_else(|| update.get("input"))
+                    .unwrap_or(&JsonValue::Null);
+                if is_acp_subagent_tool(name_hint, input_hint) {
+                    state.subagent_calls.insert(call_id.clone());
+                }
             }
 
             let output = extract_acp_tool_output(update);
@@ -361,6 +384,19 @@ pub fn parse_acp_session_update(
                     },
                     chunk: text.clone(),
                 });
+                if state.subagent_calls.contains(&call_id) {
+                    events.push(HarnessEvent::SubagentEvent {
+                        call_id: call_id.clone(),
+                        kind: "progress".into(),
+                        text: text.clone(),
+                        tool_name: None,
+                        ok: if is_terminal_tool_status(status) {
+                            Some(status == "completed")
+                        } else {
+                            None
+                        },
+                    });
+                }
             }
 
             if is_terminal_tool_status(status) && state.finished_tools.insert(call_id.clone()) {
@@ -440,15 +476,23 @@ pub fn parse_acp_session_update(
                 .or_else(|| update.get("cacheWriteTokens"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
-            let context_used = update
-                .get("used")
-                .and_then(JsonValue::as_i64)
-                .unwrap_or(tokens_in + tokens_out);
+            let context_used = update.get("used").and_then(JsonValue::as_i64).unwrap_or(0);
             let context_limit = update
                 .get("size")
                 .or_else(|| update.get("contextLimit"))
                 .and_then(JsonValue::as_i64)
                 .unwrap_or(0);
+            if context_used > 0 {
+                state.last_context_used = context_used;
+            }
+            if context_limit > 0 {
+                state.last_context_limit = context_limit;
+            }
+            let effective_limit = if context_limit > 0 {
+                context_limit
+            } else {
+                state.last_context_limit
+            };
             let cost_usd = update
                 .get("cost")
                 .and_then(|c| c.get("amount"))
@@ -459,7 +503,7 @@ pub fn parse_acp_session_update(
                 || cache_read > 0
                 || cache_write > 0
                 || context_used > 0
-                || context_limit > 0
+                || effective_limit > 0
                 || cost_usd > 0.0
             {
                 events.push(HarnessEvent::UsageUpdated {
@@ -469,7 +513,7 @@ pub fn parse_acp_session_update(
                     cache_read,
                     cache_write,
                     context_used,
-                    context_limit,
+                    context_limit: effective_limit,
                     cost_usd,
                 });
             }
@@ -520,15 +564,6 @@ pub fn parse_acp_prompt_response(
         })
         .and_then(JsonValue::as_i64)
         .unwrap_or(0);
-    let total_tokens = usage
-        .and_then(|u| u.get("totalTokens"))
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(0);
-    let context_used = if total_tokens > 0 {
-        total_tokens
-    } else {
-        tokens_in + cache_read + cache_write + tokens_out
-    };
     let cost_usd = val
         .get("_meta")
         .and_then(|m| m.get("cost"))
@@ -536,28 +571,122 @@ pub fn parse_acp_prompt_response(
         .and_then(JsonValue::as_f64)
         .unwrap_or(0.0);
 
-    let usage_event = if tokens_in > 0
-        || tokens_out > 0
-        || cache_read > 0
-        || cache_write > 0
-        || context_used > 0
-        || cost_usd > 0.0
-    {
-        Some(HarnessEvent::UsageUpdated {
-            turn_id: turn_id.to_string(),
-            tokens_in,
-            tokens_out,
-            cache_read,
-            cache_write,
-            context_used,
-            context_limit: 0,
-            cost_usd,
-        })
-    } else {
-        None
-    };
+    let usage_event =
+        if tokens_in > 0 || tokens_out > 0 || cache_read > 0 || cache_write > 0 || cost_usd > 0.0 {
+            Some(HarnessEvent::UsageUpdated {
+                turn_id: turn_id.to_string(),
+                tokens_in,
+                tokens_out,
+                cache_read,
+                cache_write,
+                context_used: 0,
+                context_limit: 0,
+                cost_usd,
+            })
+        } else {
+            None
+        };
 
     (usage_event, stop_reason)
+}
+
+/// Parse an ACP `session/update` belonging to a child/subagent session into a
+/// `HarnessEvent::SubagentEvent` keyed by `child_sid`, ignoring `usage_update`
+/// so child tokens and text never corrupt parent turn state.
+pub fn parse_acp_child_update(child_sid: &str, params: &JsonValue) -> Option<HarnessEvent> {
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+
+    match kind {
+        "agent_message_chunk" => {
+            let text = extract_acp_chunk_text(update).filter(|t| !t.is_empty())?;
+            Some(HarnessEvent::SubagentEvent {
+                call_id: child_sid.to_string(),
+                kind: "text".into(),
+                text,
+                tool_name: None,
+                ok: None,
+            })
+        }
+        "agent_thought_chunk" => {
+            let text = extract_acp_chunk_text(update).filter(|t| !t.is_empty())?;
+            Some(HarnessEvent::SubagentEvent {
+                call_id: child_sid.to_string(),
+                kind: "thinking".into(),
+                text,
+                tool_name: None,
+                ok: None,
+            })
+        }
+        "tool_call" => {
+            let tool_name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("kind"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let status = update
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let text = extract_acp_tool_output(update)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tool_name.clone());
+            let ok = if is_terminal_tool_status(status) {
+                Some(status == "completed")
+            } else {
+                None
+            };
+            Some(HarnessEvent::SubagentEvent {
+                call_id: child_sid.to_string(),
+                kind: "tool_start".into(),
+                text,
+                tool_name: Some(tool_name),
+                ok,
+            })
+        }
+        "tool_call_update" => {
+            let tool_name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("kind"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            let status = update
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let output = extract_acp_tool_output(update).filter(|s| !s.is_empty());
+            let terminal = is_terminal_tool_status(status);
+            let text = match output {
+                Some(t) => t,
+                None if terminal => status.to_string(),
+                None => return None,
+            };
+            let ok = if terminal {
+                Some(status == "completed")
+            } else {
+                None
+            };
+            Some(HarnessEvent::SubagentEvent {
+                call_id: child_sid.to_string(),
+                kind: if terminal {
+                    "tool_end".into()
+                } else {
+                    "tool_output".into()
+                },
+                text,
+                tool_name,
+                ok,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Parse an ACP `session/request_permission` server-to-client request into a
@@ -835,9 +964,54 @@ async fn collect_exit_detail(
     }
 }
 
+fn extract_acp_session_context_limit(res: &JsonValue) -> Option<i64> {
+    res.get("models")
+        .and_then(|m| m.get("currentModel"))
+        .and_then(|cm| cm.get("contextLimit").or_else(|| cm.get("contextWindow")))
+        .or_else(|| res.get("contextLimit"))
+        .or_else(|| res.get("contextWindow"))
+        .and_then(JsonValue::as_i64)
+        .filter(|&v| v > 0)
+}
+
+async fn send_acp_session_cancel(
+    stdin: &mut tokio::process::ChildStdin,
+    session_id: &str,
+) -> Result<(), RuntimeError> {
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
+    });
+    write_json_line(stdin, &cancel_notif).await
+}
+
+fn dispatch_acp_session_update(
+    turn_id: &str,
+    active_session_id: Option<&str>,
+    params: &JsonValue,
+    tx: &UnboundedSender<HarnessEvent>,
+    state: &mut AcpStreamState,
+) {
+    let notif_sid = params.get("sessionId").and_then(JsonValue::as_str);
+    if let (Some(nsid), Some(main)) = (notif_sid, active_session_id)
+        && nsid != main
+    {
+        if let Some(ev) = parse_acp_child_update(nsid, params) {
+            let _ = tx.send(ev);
+        }
+        return;
+    }
+    for ev in parse_acp_session_update(turn_id, params, state) {
+        let _ = tx.send(ev);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_acp_server_request(
     msg: &JsonValue,
     method: &str,
+    active_session_id: Option<&str>,
     stdin: &mut tokio::process::ChildStdin,
     tx: &UnboundedSender<HarnessEvent>,
     approve: &Arc<ApprovalResponder>,
@@ -858,6 +1032,9 @@ async fn handle_acp_server_request(
         let (decision, _message) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                if let Some(sid) = active_session_id {
+                    let _ = send_acp_session_cancel(stdin, sid).await;
+                }
                 child.kill_tree().await;
                 return Err(RuntimeError::Cancelled);
             }
@@ -884,6 +1061,105 @@ async fn handle_acp_server_request(
     Ok(())
 }
 
+enum AcpWaitOutcome {
+    Response(Result<JsonValue, JsonValue>),
+    Steered(RuntimeSteerMessage),
+    Cancelled,
+}
+
+enum DrainCancelOutcome {
+    GotResponse,
+    TimedOut,
+    Cancelled,
+    Eof,
+}
+
+async fn recv_optional_steer(steer: Option<&RuntimeSteerQueue>) -> RuntimeSteerMessage {
+    match steer {
+        Some(q) => q.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_acp_after_cancel(
+    expected_id: u64,
+    active_session_id: Option<&str>,
+    turn_id: &str,
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    tx: &UnboundedSender<HarnessEvent>,
+    cancel: Option<&CancellationToken>,
+    state: &mut AcpStreamState,
+    suppress_updates: bool,
+    timeout: Duration,
+) -> Result<DrainCancelOutcome, RuntimeError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let next_line = match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                () = tok.cancelled() => return Ok(DrainCancelOutcome::Cancelled),
+                () = tokio::time::sleep_until(deadline) => return Ok(DrainCancelOutcome::TimedOut),
+                res = lines.next_line() => {
+                    res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?
+                }
+            },
+            None => tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => return Ok(DrainCancelOutcome::TimedOut),
+                res = lines.next_line() => {
+                    res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?
+                }
+            },
+        };
+
+        let Some(line) = next_line else {
+            return Ok(DrainCancelOutcome::Eof);
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<JsonValue>(trimmed) else {
+            continue;
+        };
+
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+        let method = msg.get("method").and_then(JsonValue::as_str);
+
+        if has_id && let Some(m) = method {
+            let id = msg.get("id").cloned().unwrap_or(JsonValue::Null);
+            let reply = if m == "session/request_permission" {
+                build_acp_permission_response(&id, &[], ApprovalDecision::Deny)
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("client capability not enabled for `{m}`")
+                    }
+                })
+            };
+            let _ = write_json_line(stdin, &reply).await;
+            continue;
+        }
+
+        if let Some(m) = method {
+            if m == "session/update" && !suppress_updates {
+                let params = msg.get("params").unwrap_or(&JsonValue::Null);
+                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+            }
+            continue;
+        }
+
+        if msg.get("id").and_then(JsonValue::as_u64) == Some(expected_id) {
+            return Ok(DrainCancelOutcome::GotResponse);
+        }
+    }
+}
+
 /// Wait for an ACP JSON-RPC response matching `expected_id`, streaming any
 /// interleaved `session/update` notifications (unless `suppress_updates` is set)
 /// and `session/request_permission` requests along the way.
@@ -907,12 +1183,7 @@ async fn wait_for_acp_response(
             biased;
             () = cancel.cancelled() => {
                 if let Some(sid) = active_session_id {
-                    let cancel_notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "sessionId": sid }
-                    });
-                    let _ = write_json_line(stdin, &cancel_notif).await;
+                    let _ = send_acp_session_cancel(stdin, sid).await;
                 }
                 child.kill_tree().await;
                 return Err(RuntimeError::Cancelled);
@@ -946,16 +1217,24 @@ async fn wait_for_acp_response(
         let method = msg.get("method").and_then(JsonValue::as_str);
 
         if has_id && let Some(m) = method {
-            handle_acp_server_request(&msg, m, stdin, tx, approve, child, cancel).await?;
+            handle_acp_server_request(
+                &msg,
+                m,
+                active_session_id,
+                stdin,
+                tx,
+                approve,
+                child,
+                cancel,
+            )
+            .await?;
             continue;
         }
 
         if let Some(m) = method {
             if m == "session/update" && !suppress_updates {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
-                for ev in parse_acp_session_update(turn_id, params, state) {
-                    let _ = tx.send(ev);
-                }
+                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
             }
             continue;
         }
@@ -966,6 +1245,161 @@ async fn wait_for_acp_response(
             }
             let result = msg.get("result").cloned().unwrap_or(JsonValue::Null);
             return Ok(Ok(result));
+        }
+    }
+}
+
+/// Wait for an ACP `session/prompt` response matching `expected_id`, listening
+/// for mid-turn steering messages and explicit cancellation without tearing down
+/// the live ACP process on steer.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_acp_response_with_steer(
+    expected_id: u64,
+    active_session_id: Option<&str>,
+    turn_id: &str,
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    tx: &UnboundedSender<HarnessEvent>,
+    approve: &Arc<ApprovalResponder>,
+    cancel: &CancellationToken,
+    steer: Option<&RuntimeSteerQueue>,
+    state: &mut AcpStreamState,
+    suppress_updates: bool,
+) -> Result<AcpWaitOutcome, RuntimeError> {
+    enum SelectEvent {
+        Cancelled,
+        Steer(RuntimeSteerMessage),
+        Line(Option<String>),
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            () = cancel.cancelled() => SelectEvent::Cancelled,
+            msg = recv_optional_steer(steer) => SelectEvent::Steer(msg),
+            res = lines.next_line() => {
+                let line = res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?;
+                SelectEvent::Line(line)
+            }
+        };
+
+        let next_line = match ev {
+            SelectEvent::Cancelled => {
+                if let Some(sid) = active_session_id {
+                    let _ = send_acp_session_cancel(stdin, sid).await;
+                }
+                let drained = drain_acp_after_cancel(
+                    expected_id,
+                    active_session_id,
+                    turn_id,
+                    stdin,
+                    lines,
+                    tx,
+                    None,
+                    state,
+                    suppress_updates,
+                    Duration::from_millis(1500),
+                )
+                .await;
+                if !matches!(drained, Ok(DrainCancelOutcome::GotResponse)) {
+                    child.kill_tree().await;
+                }
+                return Ok(AcpWaitOutcome::Cancelled);
+            }
+            SelectEvent::Steer(steer_msg) => {
+                if let Some(sid) = active_session_id {
+                    send_acp_session_cancel(stdin, sid).await?;
+                }
+                match drain_acp_after_cancel(
+                    expected_id,
+                    active_session_id,
+                    turn_id,
+                    stdin,
+                    lines,
+                    tx,
+                    Some(cancel),
+                    state,
+                    suppress_updates,
+                    Duration::from_secs(3),
+                )
+                .await?
+                {
+                    DrainCancelOutcome::GotResponse | DrainCancelOutcome::TimedOut => {
+                        return Ok(AcpWaitOutcome::Steered(steer_msg));
+                    }
+                    DrainCancelOutcome::Cancelled => {
+                        child.kill_tree().await;
+                        return Ok(AcpWaitOutcome::Cancelled);
+                    }
+                    DrainCancelOutcome::Eof => {
+                        let detail = collect_exit_detail(child, stderr_task).await;
+                        return Err(RuntimeError::Exited(format!(
+                            "ACP runtime exited while cancelling request {expected_id} for steer: {detail}"
+                        )));
+                    }
+                }
+            }
+            SelectEvent::Line(line) => line,
+        };
+
+        let Some(line) = next_line else {
+            let detail = collect_exit_detail(child, stderr_task).await;
+            return Err(RuntimeError::Exited(format!(
+                "ACP runtime exited before responding to request {expected_id}: {detail}"
+            )));
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let msg: JsonValue = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, line = %trimmed, "ignoring non-JSON ACP stdout line");
+                continue;
+            }
+        };
+
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+        let method = msg.get("method").and_then(JsonValue::as_str);
+
+        if has_id && let Some(m) = method {
+            match handle_acp_server_request(
+                &msg,
+                m,
+                active_session_id,
+                stdin,
+                tx,
+                approve,
+                child,
+                cancel,
+            )
+            .await
+            {
+                Ok(()) => continue,
+                Err(RuntimeError::Cancelled) => return Ok(AcpWaitOutcome::Cancelled),
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Some(m) = method {
+            if m == "session/update" && !suppress_updates {
+                let params = msg.get("params").unwrap_or(&JsonValue::Null);
+                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+            }
+            continue;
+        }
+
+        if msg.get("id").and_then(JsonValue::as_u64) == Some(expected_id) {
+            if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                return Ok(AcpWaitOutcome::Response(Err(err.clone())));
+            }
+            let result = msg.get("result").cloned().unwrap_or(JsonValue::Null);
+            return Ok(AcpWaitOutcome::Response(Ok(result)));
         }
     }
 }
@@ -1096,6 +1530,9 @@ pub async fn run_turn(
         .await?
         {
             Ok(res) => {
+                if let Some(limit) = extract_acp_session_context_limit(&res) {
+                    state.last_context_limit = limit;
+                }
                 session_id = res
                     .get("sessionId")
                     .and_then(JsonValue::as_str)
@@ -1141,6 +1578,9 @@ pub async fn run_turn(
                     rpc_error_message(&err)
                 ))
             })?;
+            if let Some(limit) = extract_acp_session_context_limit(&new_res) {
+                state.last_context_limit = limit;
+            }
             new_res
                 .get("sessionId")
                 .and_then(JsonValue::as_str)
@@ -1153,6 +1593,19 @@ pub async fn run_turn(
                 })?
         }
     };
+
+    if state.last_context_limit > 0 {
+        let _ = tx.send(HarnessEvent::UsageUpdated {
+            turn_id: req.turn_id.clone(),
+            tokens_in: 0,
+            tokens_out: 0,
+            cache_read: 0,
+            cache_write: 0,
+            context_used: 0,
+            context_limit: state.last_context_limit,
+            cost_usd: 0.0,
+        });
+    }
 
     // 3. Optional session/set_model (ignore method-not-found cleanly).
     if let Some(model_id) = req
@@ -1172,7 +1625,7 @@ pub async fn run_turn(
             }
         });
         write_json_line(&mut stdin, &set_model_req).await?;
-        if let Err(err) = wait_for_acp_response(
+        match wait_for_acp_response(
             set_model_id,
             Some(&session_id),
             &req.turn_id,
@@ -1186,55 +1639,109 @@ pub async fn run_turn(
             &mut state,
             true,
         )
-        .await?
+        .await
         {
-            if rpc_error_code(&err) == Some(-32601) {
-                tracing::debug!(provider_id, "ACP agent does not support session/set_model");
-            } else {
-                tracing::debug!(
-                    provider_id,
-                    model_id,
-                    error = %rpc_error_message(&err),
-                    "ACP session/set_model returned non-fatal error; continuing"
-                );
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                if rpc_error_code(&err) == Some(-32601) {
+                    tracing::debug!(provider_id, "ACP agent does not support session/set_model");
+                } else {
+                    tracing::debug!(
+                        provider_id,
+                        model_id,
+                        error = %rpc_error_message(&err),
+                        "ACP session/set_model returned non-fatal error; continuing"
+                    );
+                }
             }
+            Err(RuntimeError::Cancelled) => {
+                return Ok(RuntimeTurnResult {
+                    external_session_id: Some(session_id),
+                    final_text: state.final_text,
+                    stop_reason: StopReason::Cancelled,
+                    quota_updates: Vec::new(),
+                });
+            }
+            Err(e) => return Err(e),
         }
     }
 
-    // 4. session/prompt
-    let prompt_id = next_id;
-    let sys_prompt = if !loaded_existing {
-        req.system_prompt.as_deref()
-    } else {
-        None
-    };
-    let prompt_req = build_acp_prompt_request(
-        prompt_id,
-        &session_id,
-        &req.prompt,
-        sys_prompt,
-        &req.cwd,
-        &req.blirp_home,
-        &req.session_id,
-        &req.attachments,
-    );
-    write_json_line(&mut stdin, &prompt_req).await?;
+    // 4. session/prompt (steer-aware loop on the same live ACP process & session)
+    let mut current_prompt = req.prompt.clone();
+    let mut current_attachments = req.attachments.clone();
+    let mut is_first_prompt_in_turn = true;
 
-    let prompt_res = wait_for_acp_response(
-        prompt_id,
-        Some(&session_id),
-        &req.turn_id,
-        &mut stdin,
-        &mut lines,
-        &mut child,
-        &mut stderr_task,
-        &tx,
-        &approve,
-        &cancel,
-        &mut state,
-        false,
-    )
-    .await?;
+    let prompt_res = loop {
+        let prompt_id = next_id;
+        next_id += 1;
+        let sys_prompt = if !loaded_existing && is_first_prompt_in_turn {
+            req.system_prompt.as_deref()
+        } else {
+            None
+        };
+        let prompt_req = build_acp_prompt_request(
+            prompt_id,
+            &session_id,
+            &current_prompt,
+            sys_prompt,
+            &req.cwd,
+            &req.blirp_home,
+            &req.session_id,
+            &current_attachments,
+        );
+        write_json_line(&mut stdin, &prompt_req).await?;
+
+        match wait_for_acp_response_with_steer(
+            prompt_id,
+            Some(&session_id),
+            &req.turn_id,
+            &mut stdin,
+            &mut lines,
+            &mut child,
+            &mut stderr_task,
+            &tx,
+            &approve,
+            &cancel,
+            req.steer.as_ref(),
+            &mut state,
+            false,
+        )
+        .await?
+        {
+            AcpWaitOutcome::Steered(msg) => {
+                if let Some(started) = state.thinking_started.take() {
+                    let _ = tx.send(HarnessEvent::ThinkingDone {
+                        turn_id: req.turn_id.clone(),
+                        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                    });
+                }
+                current_prompt = msg.text;
+                current_attachments = msg.attachments;
+                is_first_prompt_in_turn = false;
+                continue;
+            }
+            AcpWaitOutcome::Cancelled => {
+                if let Some(started) = state.thinking_started.take() {
+                    let _ = tx.send(HarnessEvent::ThinkingDone {
+                        turn_id: req.turn_id.clone(),
+                        duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                    });
+                }
+                drop(stdin);
+                child.shutdown_gracefully(Duration::from_millis(400)).await;
+                if let Some(handle) = stderr_task.take() {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+                }
+                return Ok(RuntimeTurnResult {
+                    external_session_id: Some(session_id),
+                    final_text: state.final_text,
+                    stop_reason: StopReason::Cancelled,
+                    quota_updates: Vec::new(),
+                });
+            }
+            AcpWaitOutcome::Response(res) => break res,
+        }
+    };
 
     if let Some(started) = state.thinking_started.take() {
         let _ = tx.send(HarnessEvent::ThinkingDone {
@@ -1252,7 +1759,16 @@ pub async fn run_turn(
     match prompt_res {
         Ok(val) => {
             let (usage_ev, stop_reason) = parse_acp_prompt_response(&req.turn_id, &val);
-            if let Some(ev) = usage_ev {
+            if let Some(mut ev) = usage_ev {
+                if let HarnessEvent::UsageUpdated {
+                    ref mut context_limit,
+                    ..
+                } = ev
+                    && *context_limit == 0
+                    && state.last_context_limit > 0
+                {
+                    *context_limit = state.last_context_limit;
+                }
                 let _ = tx.send(ev);
             }
             Ok(RuntimeTurnResult {
@@ -1735,7 +2251,7 @@ mod tests {
                 tokens_out: 950,
                 cache_read: 1200,
                 cache_write: 100,
-                context_used: 7250,
+                context_used: 0,
                 context_limit: 0,
                 cost_usd: 0.05,
             })
@@ -1771,5 +2287,372 @@ mod tests {
                 cost_usd: 0.0,
             }]
         );
+        assert_eq!(state.last_context_used, 18500);
+        assert_eq!(state.last_context_limit, 200000);
+    }
+
+    #[test]
+    fn acp_usage_update_without_used_and_prompt_response_never_spike_context_used() {
+        let mut state = AcpStreamState::default();
+
+        let with_used = parse_acp_session_update(
+            "t5",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 42_000,
+                    "size": 1_000_000
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            with_used,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t5".into(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context_used: 42_000,
+                context_limit: 1_000_000,
+                cost_usd: 0.0,
+            }]
+        );
+        assert_eq!(state.last_context_used, 42_000);
+        assert_eq!(state.last_context_limit, 1_000_000);
+
+        // Missing `used` field must NOT fall back to `tokens_in + tokens_out`.
+        let without_used = parse_acp_session_update(
+            "t5",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "inputTokens": 300_000
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            without_used,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t5".into(),
+                tokens_in: 300_000,
+                tokens_out: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context_used: 0,
+                context_limit: 1_000_000,
+                cost_usd: 0.0,
+            }]
+        );
+        assert_eq!(state.last_context_used, 42_000);
+
+        // PromptResponse with cumulative `totalTokens` must emit `context_used: 0`.
+        let (ev, stop) = parse_acp_prompt_response(
+            "t5",
+            &json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 150_000,
+                    "cachedReadTokens": 120_000,
+                    "totalTokens": 280_000
+                }
+            }),
+        );
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(
+            ev,
+            Some(HarnessEvent::UsageUpdated {
+                turn_id: "t5".into(),
+                tokens_in: 150_000,
+                tokens_out: 0,
+                cache_read: 120_000,
+                cache_write: 0,
+                context_used: 0,
+                context_limit: 0,
+                cost_usd: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_acp_child_update_ignores_usage_and_forwards_text_and_tools() {
+        let usage = parse_acp_child_update(
+            "child-sess-1",
+            &json!({
+                "sessionId": "child-sess-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 95_000,
+                    "size": 200_000
+                }
+            }),
+        );
+        assert!(usage.is_none());
+
+        let text = parse_acp_child_update(
+            "child-sess-1",
+            &json!({
+                "sessionId": "child-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Scanning repository..." }
+                }
+            }),
+        );
+        assert_eq!(
+            text,
+            Some(HarnessEvent::SubagentEvent {
+                call_id: "child-sess-1".into(),
+                kind: "text".into(),
+                text: "Scanning repository...".into(),
+                tool_name: None,
+                ok: None,
+            })
+        );
+
+        let thought = parse_acp_child_update(
+            "child-sess-1",
+            &json!({
+                "sessionId": "child-sess-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Checking files" }
+                }
+            }),
+        );
+        assert_eq!(
+            thought,
+            Some(HarnessEvent::SubagentEvent {
+                call_id: "child-sess-1".into(),
+                kind: "thinking".into(),
+                text: "Checking files".into(),
+                tool_name: None,
+                ok: None,
+            })
+        );
+
+        let tool_call = parse_acp_child_update(
+            "child-sess-1",
+            &json!({
+                "sessionId": "child-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_child_1",
+                    "title": "Read Cargo.toml",
+                    "kind": "read",
+                    "status": "in_progress"
+                }
+            }),
+        );
+        assert_eq!(
+            tool_call,
+            Some(HarnessEvent::SubagentEvent {
+                call_id: "child-sess-1".into(),
+                kind: "tool_start".into(),
+                text: "Read Cargo.toml".into(),
+                tool_name: Some("Read Cargo.toml".into()),
+                ok: None,
+            })
+        );
+
+        let tool_done = parse_acp_child_update(
+            "child-sess-1",
+            &json!({
+                "sessionId": "child-sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_child_1",
+                    "title": "Read Cargo.toml",
+                    "status": "completed",
+                    "rawOutput": "ok"
+                }
+            }),
+        );
+        assert_eq!(
+            tool_done,
+            Some(HarnessEvent::SubagentEvent {
+                call_id: "child-sess-1".into(),
+                kind: "tool_end".into(),
+                text: "ok".into(),
+                tool_name: Some("Read Cargo.toml".into()),
+                ok: Some(true),
+            })
+        );
+    }
+
+    #[test]
+    fn acp_subagent_tool_call_update_emits_progress_and_child_session_is_isolated() {
+        let mut state = AcpStreamState::default();
+        let _ = parse_acp_session_update(
+            "t6",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_agent_1",
+                    "title": "Delegate work",
+                    "kind": "execute",
+                    "rawInput": { "Role": "explorer", "TypeName": "Subagent" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.subagent_calls.contains("tc_agent_1"));
+
+        let progress_events = parse_acp_session_update(
+            "t6",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_agent_1",
+                    "status": "in_progress",
+                    "rawOutput": "Found 3 matching files"
+                }
+            }),
+            &mut state,
+        );
+        assert!(progress_events.contains(&HarnessEvent::SubagentEvent {
+            call_id: "tc_agent_1".into(),
+            kind: "progress".into(),
+            text: "Found 3 matching files".into(),
+            tool_name: None,
+            ok: None,
+        }));
+
+        let done_events = parse_acp_session_update(
+            "t6",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_agent_1",
+                    "status": "completed",
+                    "rawOutput": "Done"
+                }
+            }),
+            &mut state,
+        );
+        assert!(done_events.contains(&HarnessEvent::SubagentEvent {
+            call_id: "tc_agent_1".into(),
+            kind: "progress".into(),
+            text: "Done".into(),
+            tool_name: None,
+            ok: Some(true),
+        }));
+
+        // Dispatching a child-session update must NOT pollute parent state.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_acp_session_update(
+            "t6",
+            Some("parent-sess"),
+            &json!({
+                "sessionId": "child-sess",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 999_999,
+                    "size": 1_000_000
+                }
+            }),
+            &tx,
+            &mut state,
+        );
+        dispatch_acp_session_update(
+            "t6",
+            Some("parent-sess"),
+            &json!({
+                "sessionId": "child-sess",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "child output" }
+                }
+            }),
+            &tx,
+            &mut state,
+        );
+        assert_eq!(state.last_context_used, 0);
+        assert!(state.final_text.is_empty());
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(HarnessEvent::SubagentEvent {
+                call_id: "child-sess".into(),
+                kind: "text".into(),
+                text: "child output".into(),
+                tool_name: None,
+                ok: None,
+            })
+        );
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            extract_acp_session_context_limit(&json!({
+                "models": { "currentModel": { "contextLimit": 1_000_000 } }
+            })),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            extract_acp_session_context_limit(&json!({ "contextWindow": 512_000 })),
+            Some(512_000)
+        );
+    }
+
+    #[test]
+    fn acp_usage_update_falls_back_to_session_context_limit() {
+        let mut state = AcpStreamState {
+            last_context_limit: 200_000,
+            ..AcpStreamState::default()
+        };
+
+        // usage_update omitting `size` / `contextLimit` falls back to `state.last_context_limit`.
+        let events = parse_acp_session_update(
+            "t_limit",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 42_500
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            events,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t_limit".into(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context_used: 42_500,
+                context_limit: 200_000,
+                cost_usd: 0.0,
+            }]
+        );
+        assert_eq!(state.last_context_limit, 200_000);
+
+        // Explicit `size` overrides and updates `state.last_context_limit`.
+        let events_with_size = parse_acp_session_update(
+            "t_limit",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 50_000,
+                    "size": 1_000_000
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            events_with_size,
+            vec![HarnessEvent::UsageUpdated {
+                turn_id: "t_limit".into(),
+                tokens_in: 0,
+                tokens_out: 0,
+                cache_read: 0,
+                cache_write: 0,
+                context_used: 50_000,
+                context_limit: 1_000_000,
+                cost_usd: 0.0,
+            }]
+        );
+        assert_eq!(state.last_context_limit, 1_000_000);
     }
 }

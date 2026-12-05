@@ -22,10 +22,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, format_prompt_with_attachments,
-    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
-    write_json_line,
+    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
+    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
+    format_prompt_with_attachments, load_runtime_image_attachment, spawn_runtime_stdio,
+    spawn_stderr_drain, truncate_summary, write_json_line,
 };
 
 /// Mutable per-turn parser state for Claude Code NDJSON streaming.
@@ -46,17 +46,9 @@ pub struct ClaudeStreamState {
 }
 
 fn initial_context_limit(model_id: Option<&str>) -> i64 {
-    if let Some(m) = model_id {
-        let lower = m.to_ascii_lowercase();
-        if lower.contains("opus-4-6")
-            || lower.contains("opus-4-7")
-            || lower.contains("sonnet-4-6")
-            || lower.contains("[1m]")
-        {
-            return 1_000_000;
-        }
-    }
-    200_000
+    model_id.map_or(200_000, |m| {
+        crate::catalog::infer_context_limit("claude_code", m)
+    })
 }
 
 fn is_empty_json_object(val: &JsonValue) -> bool {
@@ -302,14 +294,174 @@ pub fn parse_claude_line(
         state.external_session_id = Some(sid.to_string());
     }
 
+    let parent_tool_use_id = val
+        .get("parent_tool_use_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty());
+
     let msg_type = val
         .get("type")
         .and_then(JsonValue::as_str)
         .unwrap_or_default();
 
+    if let Some(call_id) = parent_tool_use_id {
+        match msg_type {
+            "assistant" => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(JsonValue::as_array)
+                {
+                    for block in blocks {
+                        let block_type = block
+                            .get("type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default();
+                        match block_type {
+                            "text" => {
+                                if let Some(text) = block.get("text").and_then(JsonValue::as_str)
+                                    && !text.is_empty()
+                                {
+                                    events.push(HarnessEvent::SubagentEvent {
+                                        call_id: call_id.to_string(),
+                                        kind: "text".to_string(),
+                                        text: text.to_string(),
+                                        tool_name: None,
+                                        ok: None,
+                                    });
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(t) = block
+                                    .get("thinking")
+                                    .or_else(|| block.get("text"))
+                                    .and_then(JsonValue::as_str)
+                                    && !t.is_empty()
+                                {
+                                    events.push(HarnessEvent::SubagentEvent {
+                                        call_id: call_id.to_string(),
+                                        kind: "thinking".to_string(),
+                                        text: truncate_summary(t, 400),
+                                        tool_name: None,
+                                        ok: None,
+                                    });
+                                }
+                            }
+                            "tool_use" => {
+                                let name = block
+                                    .get("name")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let input =
+                                    block.get("input").cloned().unwrap_or_else(|| json!({}));
+                                events.push(HarnessEvent::SubagentEvent {
+                                    call_id: call_id.to_string(),
+                                    kind: "tool_start".to_string(),
+                                    text: extract_command_or_path(&input).unwrap_or_default(),
+                                    tool_name: Some(name),
+                                    ok: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Ok(ClaudeParsedLine {
+                    events,
+                    control_request,
+                    turn_completed,
+                });
+            }
+            "user" => {
+                if let Some(blocks) = val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(JsonValue::as_array)
+                {
+                    for block in blocks {
+                        if block.get("type").and_then(JsonValue::as_str) != Some("tool_result") {
+                            continue;
+                        }
+                        let is_error = block
+                            .get("is_error")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let text =
+                            truncate_summary(&extract_tool_result_text(block.get("content")), 240);
+                        events.push(HarnessEvent::SubagentEvent {
+                            call_id: call_id.to_string(),
+                            kind: "tool_end".to_string(),
+                            text,
+                            tool_name: None,
+                            ok: Some(!is_error),
+                        });
+                    }
+                }
+                return Ok(ClaudeParsedLine {
+                    events,
+                    control_request,
+                    turn_completed,
+                });
+            }
+            "stream_event" => {
+                return Ok(ClaudeParsedLine {
+                    events,
+                    control_request,
+                    turn_completed,
+                });
+            }
+            _ => {}
+        }
+    }
+
     match msg_type {
         "system" => {
             // `{"type":"system","subtype":"init","session_id":...}` already captured above.
+            let subtype = val.get("subtype").and_then(JsonValue::as_str);
+            if matches!(
+                subtype,
+                Some("task_started" | "task_progress" | "task_notification")
+            ) && let Some(call_id) = parent_tool_use_id
+                .or_else(|| {
+                    val.get("tool_use_id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    val.get("task_id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                let text = ["description", "summary", "message"]
+                    .iter()
+                    .find_map(|k| {
+                        val.get(*k)
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or(subtype)
+                    .unwrap_or_default()
+                    .to_string();
+                let tool_name = val
+                    .get("last_tool_name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let ok = if subtype == Some("task_notification") {
+                    Some(val.get("status").and_then(JsonValue::as_str) != Some("failed"))
+                } else {
+                    None
+                };
+                events.push(HarnessEvent::SubagentEvent {
+                    call_id: call_id.to_string(),
+                    kind: "progress".to_string(),
+                    text,
+                    tool_name,
+                    ok,
+                });
+            }
         }
         "stream_event" => {
             if let Some(ev) = val.get("event") {
@@ -921,6 +1073,58 @@ async fn collect_exit_detail(
     }
 }
 
+async fn recv_steer(steer: Option<&RuntimeSteerQueue>) -> RuntimeSteerMessage {
+    match steer {
+        Some(s) => s.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn cancel_claude_turn(
+    turn_id: &str,
+    mut stdin: tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: &mut RuntimeChild,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    state: &mut ClaudeStreamState,
+) -> Result<RuntimeTurnResult, RuntimeError> {
+    let interrupt = json!({
+        "type": "control_request",
+        "request_id": blirp_core::new_id(),
+        "request": { "subtype": "interrupt" }
+    });
+    let _ = write_json_line(&mut stdin, &interrupt).await;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = parse_claude_line(turn_id, trimmed, state)
+                && parsed.turn_completed.is_some()
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(400)).await;
+    if let Some(handle) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+    if state.external_session_id.is_some() {
+        Ok(RuntimeTurnResult {
+            external_session_id: state.external_session_id.take(),
+            final_text: std::mem::take(&mut state.final_text),
+            stop_reason: StopReason::Cancelled,
+            quota_updates: std::mem::take(&mut state.quota_updates),
+        })
+    } else {
+        Err(RuntimeError::Cancelled)
+    }
+}
+
 /// Run a single turn against the official `claude` CLI over bidirectional
 /// `stream-json` stdio streams.
 pub async fn run_turn(
@@ -996,8 +1200,26 @@ pub async fn run_turn(
         let next_line = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                child.kill_tree().await;
-                return Err(RuntimeError::Cancelled);
+                return cancel_claude_turn(
+                    &req.turn_id,
+                    stdin,
+                    &mut lines,
+                    &mut child,
+                    &mut stderr_task,
+                    &mut state,
+                )
+                .await;
+            }
+            steer_msg = recv_steer(req.steer.as_ref()) => {
+                let msg = build_claude_user_message(
+                    &steer_msg.text,
+                    &req.cwd,
+                    &req.blirp_home,
+                    &req.session_id,
+                    &steer_msg.attachments,
+                );
+                write_json_line(&mut stdin, &msg).await?;
+                continue;
             }
             res = lines.next_line() => {
                 res.map_err(|e| RuntimeError::Protocol(format!("read claude stdout: {e}")))?
@@ -1044,8 +1266,15 @@ pub async fn run_turn(
                 let (decision, msg) = tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
-                        child.kill_tree().await;
-                        return Err(RuntimeError::Cancelled);
+                        return cancel_claude_turn(
+                            &req.turn_id,
+                            stdin,
+                            &mut lines,
+                            &mut child,
+                            &mut stderr_task,
+                            &mut state,
+                        )
+                        .await;
                     }
                     decision = fut => decision,
                 };
@@ -1119,6 +1348,7 @@ mod tests {
             attachments: Vec::new(),
             blirp_home: std::path::PathBuf::from(".blirp"),
             quota: None,
+            steer: None,
         };
         let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
         let args = build_claude_args(&req, &[], Some(&mcp_path));
@@ -1585,5 +1815,169 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn initial_context_limit_handles_claude_5_models() {
+        assert_eq!(initial_context_limit(Some("claude-opus-5-5")), 1_000_000);
+        assert_eq!(initial_context_limit(Some("claude-sonnet-5-5")), 1_000_000);
+        assert_eq!(initial_context_limit(Some("claude-haiku-4-5")), 200_000);
+        assert_eq!(initial_context_limit(None), 200_000);
+    }
+
+    #[test]
+    fn parent_tool_use_id_routes_to_subagent_event_without_polluting_parent() {
+        let mut state = ClaudeStreamState {
+            context_limit: 1_000_000,
+            ..ClaudeStreamState::default()
+        };
+
+        // 1. Subagent stream_event must be ignored and not pollute parent stream state.
+        let stream = parse_claude_line(
+            "t_sub",
+            r#"{"type":"stream_event","parent_tool_use_id":"toolu_sub1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub chunk"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(stream.events.is_empty());
+        assert!(!state.streamed_text_in_msg);
+        assert!(!state.streamed_thinking_in_msg);
+        assert_eq!(state.final_text, "");
+
+        // 2. Subagent assistant frame with usage + thinking + text + tool_use.
+        let asst = parse_claude_line(
+            "t_sub",
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_sub1","message":{"content":[{"type":"thinking","thinking":"Checking tests"},{"type":"text","text":"Running suite"},{"type":"tool_use","id":"toolu_child_1","name":"Bash","input":{"command":"cargo test"}}],"usage":{"input_tokens":5000,"output_tokens":200,"cache_read_input_tokens":1000}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.last_context_used, 0);
+        assert_eq!(state.final_text, "");
+        assert!(!state.streamed_text_in_msg);
+        assert!(!state.streamed_thinking_in_msg);
+        assert!(!asst.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::UsageUpdated { .. }
+                | HarnessEvent::TextDelta { .. }
+                | HarnessEvent::ThinkingDelta { .. }
+                | HarnessEvent::ToolCallStarted { .. }
+        )));
+        assert_eq!(
+            asst.events,
+            vec![
+                HarnessEvent::SubagentEvent {
+                    call_id: "toolu_sub1".into(),
+                    kind: "thinking".into(),
+                    text: "Checking tests".into(),
+                    tool_name: None,
+                    ok: None,
+                },
+                HarnessEvent::SubagentEvent {
+                    call_id: "toolu_sub1".into(),
+                    kind: "text".into(),
+                    text: "Running suite".into(),
+                    tool_name: None,
+                    ok: None,
+                },
+                HarnessEvent::SubagentEvent {
+                    call_id: "toolu_sub1".into(),
+                    kind: "tool_start".into(),
+                    text: "cargo test".into(),
+                    tool_name: Some("Bash".into()),
+                    ok: None,
+                },
+            ]
+        );
+
+        // 3. Subagent user tool_result frame routes to SubagentEvent kind="tool_end".
+        let user = parse_claude_line(
+            "t_sub",
+            r#"{"type":"user","parent_tool_use_id":"toolu_sub1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_child_1","is_error":false,"content":"all tests passed"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            user.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "toolu_sub1".into(),
+                kind: "tool_end".into(),
+                text: "all tests passed".into(),
+                tool_name: None,
+                ok: Some(true),
+            }]
+        );
+    }
+
+    #[test]
+    fn system_task_progress_emits_subagent_event() {
+        let mut state = ClaudeStreamState::default();
+
+        let started = parse_claude_line(
+            "t_sys",
+            r#"{"type":"system","subtype":"task_started","tool_use_id":"toolu_sub2","description":"Exploring repo"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            started.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "toolu_sub2".into(),
+                kind: "progress".into(),
+                text: "Exploring repo".into(),
+                tool_name: None,
+                ok: None,
+            }]
+        );
+
+        let progress = parse_claude_line(
+            "t_sys",
+            r#"{"type":"system","subtype":"task_progress","parent_tool_use_id":"toolu_sub2","summary":"Reading files","last_tool_name":"Read"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            progress.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "toolu_sub2".into(),
+                kind: "progress".into(),
+                text: "Reading files".into(),
+                tool_name: Some("Read".into()),
+                ok: None,
+            }]
+        );
+
+        let failed = parse_claude_line(
+            "t_sys",
+            r#"{"type":"system","subtype":"task_notification","task_id":"task_9","message":"Subagent failed","status":"failed"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            failed.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "task_9".into(),
+                kind: "progress".into(),
+                text: "Subagent failed".into(),
+                tool_name: None,
+                ok: Some(false),
+            }]
+        );
+
+        let ok = parse_claude_line(
+            "t_sys",
+            r#"{"type":"system","subtype":"task_notification","task_id":"task_9","summary":"Subagent finished","status":"completed"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.events,
+            vec![HarnessEvent::SubagentEvent {
+                call_id: "task_9".into(),
+                kind: "progress".into(),
+                text: "Subagent finished".into(),
+                tool_name: None,
+                ok: Some(true),
+            }]
+        );
     }
 }

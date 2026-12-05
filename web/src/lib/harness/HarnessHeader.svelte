@@ -1,5 +1,6 @@
 <script lang="ts">
   import FileDiff from '@lucide/svelte/icons/file-diff';
+  import Gauge from '@lucide/svelte/icons/gauge';
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import Layers from '@lucide/svelte/icons/layers';
   import ListTodo from '@lucide/svelte/icons/list-todo';
@@ -14,6 +15,14 @@
     formatCost,
     type HarnessStreamStore,
   } from './stream.svelte';
+  import {
+    formatCompactQuotaLabel,
+    formatQuotaReset,
+    quotaMaxPct,
+    quotaTone,
+    selectQuotaWindows,
+    usageStore,
+  } from './usage.svelte';
 
   export type DrawerTab = 'review' | 'audit' | 'board' | 'details';
 
@@ -51,6 +60,46 @@
       now = Date.now();
     }, 1000);
     return () => clearInterval(id);
+  });
+
+  $effect(() => usageStore.subscribe());
+
+  const activeProviderId = $derived(stream.providerId || session.provider_id || '');
+  const activeModelId = $derived(stream.modelId || session.model_id || '');
+  const activeQuota = $derived(usageStore.quotaForProvider(activeProviderId));
+  const quotaBadgeTone = $derived(
+    activeQuota ? quotaTone(activeQuota.status, quotaMaxPct(activeQuota, activeModelId)) : 'ok',
+  );
+  const quotaLabel = $derived(
+    activeQuota
+      ? formatCompactQuotaLabel(activeQuota, activeModelId)
+      : usageStore.quotas.length > 0
+        ? `Limits (${usageStore.quotas.length})`
+        : 'Limits',
+  );
+  const quotaTooltip = $derived.by(() => {
+    if (!activeQuota) {
+      return usageStore.quotas.length > 0
+        ? 'View CLI usage limits & quotas (/usage)'
+        : 'View CLI usage limits & session cost (/usage)';
+    }
+    const name = activeQuota.display_name || activeQuota.provider_id;
+    const parts: string[] = [name];
+    const windows = selectQuotaWindows(activeQuota, activeModelId);
+    if (windows.length > 0) {
+      for (const w of windows) {
+        const reset = formatQuotaReset(w.resets_at);
+        const pct = Math.round(w.used_percent);
+        parts.push(reset ? `${w.label}: ${pct}% (${reset})` : `${w.label}: ${pct}%`);
+      }
+    } else if (activeQuota.balance_usd !== null) {
+      parts.push(`$${activeQuota.balance_usd.toFixed(2)} left`);
+    } else if (activeQuota.detail) {
+      parts.push(activeQuota.detail);
+    } else {
+      parts.push(activeQuota.status);
+    }
+    return `${parts.join(' · ')} · Click for all CLI limits (/usage)`;
   });
 
   const statusMeta = $derived(
@@ -123,6 +172,18 @@
       >
         {turnElapsed}
       </span>
+    </button>
+
+    <button
+      type="button"
+      class="quota-pill tone-{quotaBadgeTone}"
+      class:subtle={!activeQuota}
+      title={quotaTooltip}
+      aria-label="CLI usage limits"
+      onclick={() => onopenstatus?.('cost')}
+    >
+      <Gauge size={11} aria-hidden="true" />
+      <span class="num">{quotaLabel}</span>
     </button>
 
     {#if stream.conn === 'reconnecting'}
@@ -309,6 +370,45 @@
   .metric.active {
     color: var(--working);
     font-weight: 600;
+  }
+  .quota-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--hairline-soft);
+    color: var(--text-2);
+    font-size: 11.5px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease,
+      color 0.12s ease;
+  }
+  .quota-pill:hover {
+    border-color: var(--border-strong);
+    background: var(--panel);
+    color: var(--text);
+  }
+  .quota-pill.subtle {
+    color: var(--text-3);
+  }
+  .quota-pill.subtle:hover {
+    color: var(--text-2);
+  }
+  .quota-pill.tone-warn {
+    border-color: color-mix(in srgb, var(--waiting) 45%, var(--border));
+    background: var(--waiting-bg);
+    color: var(--waiting);
+  }
+  .quota-pill.tone-crit {
+    border-color: color-mix(in srgb, var(--failed) 50%, var(--border));
+    background: var(--failed-bg);
+    color: var(--failed);
   }
   .branch {
     display: inline-flex;
