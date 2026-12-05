@@ -1,22 +1,37 @@
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import c from 'highlight.js/lib/languages/c';
+import cmake from 'highlight.js/lib/languages/cmake';
 import cpp from 'highlight.js/lib/languages/cpp';
 import csharp from 'highlight.js/lib/languages/csharp';
 import css from 'highlight.js/lib/languages/css';
+import dart from 'highlight.js/lib/languages/dart';
 import diff from 'highlight.js/lib/languages/diff';
 import dockerfile from 'highlight.js/lib/languages/dockerfile';
+import dos from 'highlight.js/lib/languages/dos';
+import elixir from 'highlight.js/lib/languages/elixir';
 import go from 'highlight.js/lib/languages/go';
 import graphql from 'highlight.js/lib/languages/graphql';
+import http from 'highlight.js/lib/languages/http';
 import ini from 'highlight.js/lib/languages/ini';
 import java from 'highlight.js/lib/languages/java';
 import javascript from 'highlight.js/lib/languages/javascript';
 import json from 'highlight.js/lib/languages/json';
 import kotlin from 'highlight.js/lib/languages/kotlin';
+import latex from 'highlight.js/lib/languages/latex';
+import lua from 'highlight.js/lib/languages/lua';
+import makefile from 'highlight.js/lib/languages/makefile';
 import markdown from 'highlight.js/lib/languages/markdown';
+import nginx from 'highlight.js/lib/languages/nginx';
+import nix from 'highlight.js/lib/languages/nix';
+import objectivec from 'highlight.js/lib/languages/objectivec';
+import perl from 'highlight.js/lib/languages/perl';
 import php from 'highlight.js/lib/languages/php';
 import plaintext from 'highlight.js/lib/languages/plaintext';
+import powershell from 'highlight.js/lib/languages/powershell';
+import protobuf from 'highlight.js/lib/languages/protobuf';
 import python from 'highlight.js/lib/languages/python';
+import r from 'highlight.js/lib/languages/r';
 import ruby from 'highlight.js/lib/languages/ruby';
 import rust from 'highlight.js/lib/languages/rust';
 import scss from 'highlight.js/lib/languages/scss';
@@ -29,22 +44,37 @@ import yaml from 'highlight.js/lib/languages/yaml';
 
 hljs.registerLanguage('bash', bash);
 hljs.registerLanguage('c', c);
+hljs.registerLanguage('cmake', cmake);
 hljs.registerLanguage('cpp', cpp);
 hljs.registerLanguage('csharp', csharp);
 hljs.registerLanguage('css', css);
+hljs.registerLanguage('dart', dart);
 hljs.registerLanguage('diff', diff);
 hljs.registerLanguage('dockerfile', dockerfile);
+hljs.registerLanguage('dos', dos);
+hljs.registerLanguage('elixir', elixir);
 hljs.registerLanguage('go', go);
 hljs.registerLanguage('graphql', graphql);
+hljs.registerLanguage('http', http);
 hljs.registerLanguage('ini', ini);
 hljs.registerLanguage('java', java);
 hljs.registerLanguage('javascript', javascript);
 hljs.registerLanguage('json', json);
 hljs.registerLanguage('kotlin', kotlin);
+hljs.registerLanguage('latex', latex);
+hljs.registerLanguage('lua', lua);
+hljs.registerLanguage('makefile', makefile);
 hljs.registerLanguage('markdown', markdown);
+hljs.registerLanguage('nginx', nginx);
+hljs.registerLanguage('nix', nix);
+hljs.registerLanguage('objectivec', objectivec);
+hljs.registerLanguage('perl', perl);
 hljs.registerLanguage('php', php);
 hljs.registerLanguage('plaintext', plaintext);
+hljs.registerLanguage('powershell', powershell);
+hljs.registerLanguage('protobuf', protobuf);
 hljs.registerLanguage('python', python);
+hljs.registerLanguage('r', r);
 hljs.registerLanguage('ruby', ruby);
 hljs.registerLanguage('rust', rust);
 hljs.registerLanguage('scss', scss);
@@ -58,22 +88,37 @@ hljs.registerLanguage('yaml', yaml);
 const REGISTERED = new Set<string>([
   'bash',
   'c',
+  'cmake',
   'cpp',
   'csharp',
   'css',
+  'dart',
   'diff',
   'dockerfile',
+  'dos',
+  'elixir',
   'go',
   'graphql',
+  'http',
   'ini',
   'java',
   'javascript',
   'json',
   'kotlin',
+  'latex',
+  'lua',
+  'makefile',
   'markdown',
+  'nginx',
+  'nix',
+  'objectivec',
+  'perl',
   'php',
   'plaintext',
+  'powershell',
+  'protobuf',
   'python',
+  'r',
   'ruby',
   'rust',
   'scss',
@@ -84,6 +129,26 @@ const REGISTERED = new Set<string>([
   'xml',
   'yaml',
 ]);
+
+const AUTO_SUBSET = [
+  'typescript',
+  'javascript',
+  'rust',
+  'python',
+  'json',
+  'bash',
+  'go',
+  'sql',
+  'css',
+  'xml',
+  'yaml',
+  'diff',
+  'lua',
+  'powershell',
+  'c',
+  'cpp',
+  'java',
+];
 
 const ALIASES: Record<string, string> = {
   ts: 'typescript',
@@ -99,6 +164,12 @@ const ALIASES: Record<string, string> = {
   sh: 'bash',
   zsh: 'bash',
   fish: 'bash',
+  ps1: 'powershell',
+  pwsh: 'powershell',
+  psm1: 'powershell',
+  bat: 'dos',
+  cmd: 'dos',
+  luau: 'lua',
   yml: 'yaml',
   toml: 'ini',
   html: 'xml',
@@ -118,6 +189,14 @@ const ALIASES: Record<string, string> = {
   hpp: 'cpp',
   cc: 'cpp',
   cxx: 'cpp',
+  objc: 'objectivec',
+  mm: 'objectivec',
+  proto: 'protobuf',
+  ex: 'elixir',
+  exs: 'elixir',
+  mk: 'makefile',
+  tex: 'latex',
+  pl: 'perl',
   docker: 'dockerfile',
   txt: 'plaintext',
   text: 'plaintext',
@@ -134,8 +213,9 @@ const EXT_EXTRA: Record<string, string> = {
 
 const BASENAME_MAP: Record<string, string> = {
   dockerfile: 'dockerfile',
-  makefile: 'bash',
-  gnumakefile: 'bash',
+  makefile: 'makefile',
+  gnumakefile: 'makefile',
+  'cmakelists.txt': 'cmake',
   '.bashrc': 'bash',
   '.zshrc': 'bash',
   '.bash_profile': 'bash',
@@ -184,10 +264,27 @@ export function langFromPath(path?: string | null): string | null {
   return EXT_EXTRA[ext] ?? normalizeLang(ext);
 }
 
-export function highlightCode(code: string, lang?: string | null): HighlightResult {
+export function highlightCode(
+  code: string,
+  lang?: string | null,
+  autoDetect = false,
+): HighlightResult {
   const language = normalizeLang(lang);
-  if (code.length > MAX_HIGHLIGHT_BYTES || !language || language === 'plaintext') {
+  if (code.length > MAX_HIGHLIGHT_BYTES || language === 'plaintext') {
     return { html: escapeHtml(code), language };
+  }
+  if (!language) {
+    if (autoDetect && !lang?.trim() && code.trim().length >= 16 && code.length <= 32_000) {
+      try {
+        const auto = hljs.highlightAuto(code, AUTO_SUBSET);
+        if (auto.language && auto.relevance >= 5) {
+          return { html: auto.value, language: auto.language };
+        }
+      } catch {
+        // Fall through to escaped text.
+      }
+    }
+    return { html: escapeHtml(code), language: null };
   }
   try {
     return {

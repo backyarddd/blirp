@@ -54,7 +54,7 @@ describe('langFromPath', () => {
   it('detects languages from basenames and extensions', () => {
     expect(langFromPath('Dockerfile')).toBe('dockerfile');
     expect(langFromPath('deploy/Dockerfile.prod')).toBe('dockerfile');
-    expect(langFromPath('Makefile')).toBe('bash');
+    expect(langFromPath('Makefile')).toBe('makefile');
     expect(langFromPath('/home/u/.zshrc')).toBe('bash');
     expect(langFromPath('Cargo.lock')).toBe('ini');
     expect(langFromPath('web/src/App.svelte')).toBe('xml');
@@ -153,5 +153,18 @@ describe('formatJsonHighlighted', () => {
     const out = formatJsonHighlighted(huge);
     expect(out).not.toContain('hljs-');
     expect(out).toContain('&lt;script&gt;');
+  });
+
+  it('supports extended language aliases and auto-detects unlabeled code blocks', () => {
+    expect(normalizeLang('luau')).toBe('lua');
+    expect(normalizeLang('pwsh')).toBe('powershell');
+    expect(normalizeLang('ps1')).toBe('powershell');
+    const auto = highlightCode(
+      'export async function loadData(id: string): Promise<number> {\n  const res = await fetch(id);\n  return res.status;\n}',
+      null,
+      true,
+    );
+    expect(auto.language).toBeTruthy();
+    expect(auto.html).toContain('hljs-keyword');
   });
 });

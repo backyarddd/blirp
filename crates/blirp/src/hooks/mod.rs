@@ -333,6 +333,13 @@ pub fn handle(
     };
 
     let launched = session.origin == SessionOrigin::Blirp;
+    if launched && session.engine_kind != blirp_core::model::EngineKind::Pty {
+        // Harness-managed sessions manage their own status, memory, and hooks.
+        return Ok(HookReply {
+            session_id: Some(session.id),
+            additional_context: None,
+        });
+    }
     let mode = inject_mode(agent);
     // A global entry firing inside a blirp launch that already has per-launch
     // hooks would double every update and injection.

@@ -286,20 +286,14 @@ impl Store {
         })
     }
 
-    /// Session by the agent's own id.
+    /// Session by the agent's own id (matching canonical aliases such as
+    /// `"claude"` / `"claude_code"` and `"gemini"` / `"gemini_cli"`).
     pub fn session_by_agent_id(
         &self,
         agent: &str,
         agent_session_id: &str,
     ) -> Result<Option<Session>> {
-        self.read(|c| {
-            one(
-                c,
-                "SELECT * FROM sessions WHERE agent = ?1 AND agent_session_id = ?2",
-                params![agent, agent_session_id],
-                session_row,
-            )
-        })
+        self.read(|c| super::ingest::by_agent_id(c, agent, agent_session_id))
     }
 
     /// Sessions on `machine_id` due for distillation (§9 trigger): quiet

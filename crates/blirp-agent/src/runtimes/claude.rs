@@ -28,6 +28,15 @@ use super::{
     spawn_stderr_drain, truncate_summary, write_json_line,
 };
 
+/// Captured Edit/Write/MultiEdit tool input so we can emit a syntax-highlighted
+/// `HarnessEvent::FileDiff` once the tool call succeeds.
+#[derive(Debug, Clone)]
+pub struct PendingClaudeEdit {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+}
+
 /// Mutable per-turn parser state for Claude Code NDJSON streaming.
 #[derive(Debug, Default)]
 pub struct ClaudeStreamState {
@@ -38,10 +47,12 @@ pub struct ClaudeStreamState {
     pub started_tool_calls: HashSet<String>,
     pub tool_input_empty: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
+    pub pending_edits: HashMap<String, PendingClaudeEdit>,
     pub thinking_started: Option<Instant>,
     pub active_model: Option<String>,
     pub context_limit: i64,
     pub last_context_used: i64,
+    pub compact_pre_tokens: Option<i64>,
     pub quota_updates: Vec<ProviderQuota>,
 }
 
@@ -194,6 +205,7 @@ pub fn build_claude_args(
         "stream-json".to_string(),
         "--verbose".to_string(),
         "--include-partial-messages".to_string(),
+        "--forward-subagent-text".to_string(),
         "--setting-sources".to_string(),
         String::new(),
         "--strict-mcp-config".to_string(),
@@ -419,6 +431,25 @@ pub fn parse_claude_line(
         "system" => {
             // `{"type":"system","subtype":"init","session_id":...}` already captured above.
             let subtype = val.get("subtype").and_then(JsonValue::as_str);
+            if subtype == Some("compact_boundary") {
+                let pre_tokens = val
+                    .pointer("/compact_metadata/pre_tokens")
+                    .or_else(|| val.pointer("/compactMetadata/preTokens"))
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(state.last_context_used);
+                state.compact_pre_tokens = Some(pre_tokens);
+                let summary_preview = val
+                    .get("summary")
+                    .or_else(|| val.pointer("/compact_metadata/summary"))
+                    .and_then(JsonValue::as_str)
+                    .map(|s| truncate_summary(s, 240))
+                    .unwrap_or_else(|| "Claude Code compacted conversation context".to_string());
+                events.push(HarnessEvent::Compacted {
+                    before_tokens: pre_tokens,
+                    after_tokens: 0,
+                    summary_preview,
+                });
+            }
             if matches!(
                 subtype,
                 Some("task_started" | "task_progress" | "task_notification")
@@ -806,6 +837,9 @@ fn parse_assistant_message(
                         if first_start {
                             state.tool_starts.insert(call_id.clone(), Instant::now());
                         }
+                        if let Some(edit) = extract_pending_claude_edit(&name, &input) {
+                            state.pending_edits.insert(call_id.clone(), edit);
+                        }
                         events.push(HarnessEvent::ToolCallStarted {
                             turn_id: turn_id.to_string(),
                             call_id,
@@ -898,6 +932,21 @@ fn parse_user_tool_results(
         } else {
             truncate_summary(&text, 240)
         };
+        let pending_edit = state.pending_edits.remove(&call_id);
+        if !is_error && let Some(edit) = pending_edit {
+            let diff = crate::diff::compute_diff_default(&edit.old_text, &edit.new_text);
+            if !diff.hunks.is_empty() {
+                events.push(HarnessEvent::FileDiff {
+                    turn_id: turn_id.to_string(),
+                    call_id: call_id.clone(),
+                    path: edit.path,
+                    hunks: diff.hunks,
+                    checkpoint_id: String::new(),
+                    lines_added: diff.lines_added,
+                    lines_removed: diff.lines_removed,
+                });
+            }
+        }
         events.push(HarnessEvent::ToolCallFinished {
             turn_id: turn_id.to_string(),
             call_id,
@@ -1327,6 +1376,215 @@ pub async fn run_turn(
     }
 }
 
+fn extract_pending_claude_edit(tool_name: &str, input: &JsonValue) -> Option<PendingClaudeEdit> {
+    let obj = input.as_object()?;
+    let path = obj
+        .get("file_path")
+        .or_else(|| obj.get("path"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    match tool_name {
+        "Edit" | "edit_file" | "StrReplace" => {
+            let old_text = obj
+                .get("old_string")
+                .or_else(|| obj.get("old_str"))
+                .and_then(JsonValue::as_str)?
+                .to_string();
+            let new_text = obj
+                .get("new_string")
+                .or_else(|| obj.get("new_str"))
+                .and_then(JsonValue::as_str)?
+                .to_string();
+            Some(PendingClaudeEdit {
+                path,
+                old_text,
+                new_text,
+            })
+        }
+        "Write" | "write_file" => {
+            let new_text = obj.get("content").and_then(JsonValue::as_str)?.to_string();
+            Some(PendingClaudeEdit {
+                path,
+                old_text: String::new(),
+                new_text,
+            })
+        }
+        "MultiEdit" => {
+            let edits = obj.get("edits").and_then(JsonValue::as_array)?;
+            let mut old_parts = Vec::new();
+            let mut new_parts = Vec::new();
+            for e in edits {
+                if let (Some(o), Some(n)) = (
+                    e.get("old_string").and_then(JsonValue::as_str),
+                    e.get("new_string").and_then(JsonValue::as_str),
+                ) {
+                    old_parts.push(o);
+                    new_parts.push(n);
+                }
+            }
+            if old_parts.is_empty() {
+                return None;
+            }
+            Some(PendingClaudeEdit {
+                path,
+                old_text: old_parts.join("\n...\n"),
+                new_text: new_parts.join("\n...\n"),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Run Claude Code's native `/compact [focus]` slash command on an existing
+/// resumed `external_session_id` over `stream-json` (without
+/// `--disable-slash-commands` so `/compact` executes natively).
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_session(
+    config: &Config,
+    cwd: &Path,
+    external_session_id: &str,
+    model_id: Option<&str>,
+    focus: Option<&str>,
+    prior_context_used: i64,
+    quota: Option<crate::quota::QuotaTracker>,
+    cancel: CancellationToken,
+) -> Result<super::RuntimeCompactResult, RuntimeError> {
+    let provider_cfg = config.providers.get("claude_code");
+    let binary = provider_cfg
+        .and_then(|p| p.command.as_deref())
+        .unwrap_or("claude");
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--resume".to_string(),
+        external_session_id.to_string(),
+    ];
+    if let Some(model) = model_id.filter(|m| !m.trim().is_empty()) {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if let Some(cfg) = provider_cfg {
+        args.extend(cfg.args.iter().cloned());
+    }
+
+    let mut child = spawn_runtime_stdio(binary, &args, cwd, &[])?;
+    let mut stdin = child
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stdin pipe unavailable".into()))?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stdout pipe unavailable".into()))?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("claude stderr pipe unavailable".into()))?;
+    let mut stderr_task = Some(spawn_stderr_drain(stderr, "claude_code_compact"));
+    let mut lines = BufReader::new(stdout).lines();
+
+    let cmd_text = match focus.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("/compact {f}"),
+        None => "/compact".to_string(),
+    };
+    let user_msg = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": cmd_text,
+        }
+    });
+    write_json_line(&mut stdin, &user_msg).await?;
+
+    let mut state = ClaudeStreamState {
+        external_session_id: Some(external_session_id.to_string()),
+        active_model: model_id.map(str::to_string),
+        context_limit: initial_context_limit(model_id),
+        last_context_used: prior_context_used,
+        ..ClaudeStreamState::default()
+    };
+    let turn_id = blirp_core::new_id();
+    let mut turn_outcome: Option<Result<(), String>> = None;
+
+    while turn_outcome.is_none() {
+        let next_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(stdin);
+                child.kill_tree().await;
+                if let Some(h) = stderr_task.take() {
+                    h.abort();
+                }
+                return Err(RuntimeError::Cancelled);
+            }
+            res = lines.next_line() => {
+                res.map_err(|e| RuntimeError::Protocol(format!("read claude compact stdout: {e}")))?
+            }
+        };
+        let Some(line) = next_line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let prev_quota_len = state.quota_updates.len();
+        let Ok(parsed) = parse_claude_line(&turn_id, trimmed, &mut state) else {
+            continue;
+        };
+        if let Some(ref qt) = quota {
+            for q in &state.quota_updates[prev_quota_len..] {
+                qt.record(q.clone());
+            }
+        }
+        if parsed.turn_completed.is_some() {
+            turn_outcome = parsed.turn_completed;
+        }
+    }
+
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(800)).await;
+    if let Some(handle) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+    }
+
+    if let Some(Err(err)) = turn_outcome {
+        return Err(RuntimeError::Protocol(err));
+    }
+
+    let before_tokens = state.compact_pre_tokens.unwrap_or(prior_context_used);
+    let after_tokens = if state.last_context_used > 0 && state.last_context_used < before_tokens {
+        state.last_context_used
+    } else {
+        (before_tokens / 4).max(0)
+    };
+    let summary_preview = if !state.final_text.trim().is_empty() {
+        truncate_summary(state.final_text.trim(), 240)
+    } else {
+        "Claude Code compacted conversation context".to_string()
+    };
+
+    Ok(super::RuntimeCompactResult {
+        before_tokens,
+        after_tokens,
+        summary_preview,
+        quota_updates: state.quota_updates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,6 +1612,7 @@ mod tests {
         let args = build_claude_args(&req, &[], Some(&mcp_path));
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--include-partial-messages".to_string()));
+        assert!(args.contains(&"--forward-subagent-text".to_string()));
         assert!(args.windows(2).any(|w| w == ["--setting-sources", ""]));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));

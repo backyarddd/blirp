@@ -756,6 +756,9 @@ pub fn parse_codex_notification(
                             None => status_str.to_string(),
                         });
 
+                    if matches!(item_type, "fileChange" | "file_change") && ok {
+                        emit_codex_file_diffs(turn_id, &call_id, item, &mut events);
+                    }
                     events.push(HarnessEvent::ToolCallFinished {
                         turn_id: turn_id.to_string(),
                         call_id,
@@ -1735,6 +1738,359 @@ pub async fn run_turn(
             "codex stream terminated without completion".into(),
         )),
     }
+}
+
+fn parse_unified_diff_hunks(raw_diff: &str) -> crate::diff::DiffResult {
+    use blirp_core::model::{DiffHunk, DiffLine, DiffLineKind};
+    let mut hunks = Vec::new();
+    let mut lines_added: u32 = 0;
+    let mut lines_removed: u32 = 0;
+    let mut cur_hunk: Option<DiffHunk> = None;
+    let mut old_ln: u32 = 0;
+    let mut new_ln: u32 = 0;
+
+    for raw in raw_diff.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            if let Some(h) = cur_hunk.take() {
+                hunks.push(h);
+            }
+            let header = rest.split(" @@").next().unwrap_or("");
+            let mut parts = header.split_whitespace();
+            let old_part = parts.next().unwrap_or("-1,0").trim_start_matches('-');
+            let new_part = parts.next().unwrap_or("+1,0").trim_start_matches('+');
+            let parse_range = |s: &str| -> (u32, u32) {
+                let mut it = s.split(',');
+                let start = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+                let count = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+                (start, count)
+            };
+            let (old_start, old_lines) = parse_range(old_part);
+            let (new_start, new_lines) = parse_range(new_part);
+            old_ln = old_start;
+            new_ln = new_start;
+            cur_hunk = Some(DiffHunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("diff --git") {
+            continue;
+        }
+        let Some(h) = cur_hunk.as_mut() else {
+            continue;
+        };
+        if let Some(added) = line.strip_prefix('+') {
+            lines_added += 1;
+            h.lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_ln),
+                text: added.to_string(),
+            });
+            new_ln += 1;
+        } else if let Some(removed) = line.strip_prefix('-') {
+            lines_removed += 1;
+            h.lines.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(old_ln),
+                new_line: None,
+                text: removed.to_string(),
+            });
+            old_ln += 1;
+        } else if let Some(ctx) = line.strip_prefix(' ') {
+            h.lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: ctx.to_string(),
+            });
+            old_ln += 1;
+            new_ln += 1;
+        }
+    }
+    if let Some(h) = cur_hunk {
+        hunks.push(h);
+    }
+    crate::diff::DiffResult {
+        hunks,
+        lines_added,
+        lines_removed,
+    }
+}
+
+fn emit_codex_file_diffs(
+    turn_id: &str,
+    call_id: &str,
+    item: &JsonValue,
+    events: &mut Vec<HarnessEvent>,
+) {
+    let Some(changes) = item.get("changes").and_then(JsonValue::as_array) else {
+        return;
+    };
+    for change in changes {
+        let Some(path) = change
+            .get("path")
+            .or_else(|| change.get("filePath"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let diff = if let Some(raw_diff) = change
+            .get("diff")
+            .or_else(|| change.get("unifiedDiff"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            parse_unified_diff_hunks(raw_diff)
+        } else if let (Some(old), Some(new)) = (
+            change
+                .get("oldContent")
+                .or_else(|| change.get("old_content"))
+                .and_then(JsonValue::as_str),
+            change
+                .get("newContent")
+                .or_else(|| change.get("new_content"))
+                .and_then(JsonValue::as_str),
+        ) {
+            crate::diff::compute_diff_default(old, new)
+        } else {
+            continue;
+        };
+        if !diff.hunks.is_empty() {
+            events.push(HarnessEvent::FileDiff {
+                turn_id: turn_id.to_string(),
+                call_id: call_id.to_string(),
+                path: path.to_string(),
+                hunks: diff.hunks,
+                checkpoint_id: String::new(),
+                lines_added: diff.lines_added,
+                lines_removed: diff.lines_removed,
+            });
+        }
+    }
+}
+
+/// Trigger Codex app-server's native `thread/compact/start` RPC on an existing
+/// resumed thread.
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_session(
+    config: &Config,
+    cwd: &Path,
+    external_session_id: &str,
+    model_id: Option<&str>,
+    prior_context_used: i64,
+    quota: Option<crate::quota::QuotaTracker>,
+    cancel: CancellationToken,
+) -> Result<super::RuntimeCompactResult, RuntimeError> {
+    let provider_cfg = config.providers.get("codex");
+    let binary = provider_cfg
+        .and_then(|p| p.command.as_deref())
+        .unwrap_or("codex");
+    let mut args = vec![
+        "app-server".to_string(),
+        "-c".to_string(),
+        "project_doc_max_bytes=0".to_string(),
+        "-c".to_string(),
+        "mcp_servers={}".to_string(),
+    ];
+    if let Some(cfg) = provider_cfg {
+        args.extend(cfg.args.iter().cloned());
+    }
+
+    let mut child = spawn_runtime_stdio(binary, &args, cwd, &[])?;
+    let mut stdin = child
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("codex stdin pipe unavailable".into()))?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("codex stdout pipe unavailable".into()))?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| RuntimeError::Spawn("codex stderr pipe unavailable".into()))?;
+    let mut stderr_task = Some(spawn_stderr_drain(stderr, "codex_compact"));
+    let mut lines = BufReader::new(stdout).lines();
+    let mut state = CodexStreamState::default();
+    let turn_id = blirp_core::new_id();
+    let (dummy_tx, _dummy_rx) = tokio::sync::mpsc::unbounded_channel();
+    let dummy_approve: Arc<ApprovalResponder> = Arc::new(Box::new(|_| {
+        Box::pin(async { (ApprovalDecision::Deny, Some("compaction only".into())) })
+    }));
+
+    // 1. initialize
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": { "name": "blirp", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": {},
+        }
+    });
+    write_json_line(&mut stdin, &init_req).await?;
+    wait_for_rpc_response(
+        1,
+        &turn_id,
+        &mut stdin,
+        &mut lines,
+        &mut child,
+        &mut stderr_task,
+        &dummy_tx,
+        &dummy_approve,
+        &cancel,
+        &mut state,
+        quota.as_ref(),
+    )
+    .await?;
+
+    // 2. initialized
+    write_json_line(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    )
+    .await?;
+
+    // 3. thread/resume
+    let mut resume_params = serde_json::Map::new();
+    resume_params.insert("cwd".to_string(), json!(cwd.to_string_lossy()));
+    resume_params.insert("threadId".to_string(), json!(external_session_id));
+    if let Some(m) = model_id.filter(|s| !s.trim().is_empty()) {
+        resume_params.insert("model".to_string(), json!(m));
+    }
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/resume",
+            "params": JsonValue::Object(resume_params),
+        }),
+    )
+    .await?;
+    wait_for_rpc_response(
+        2,
+        &turn_id,
+        &mut stdin,
+        &mut lines,
+        &mut child,
+        &mut stderr_task,
+        &dummy_tx,
+        &dummy_approve,
+        &cancel,
+        &mut state,
+        quota.as_ref(),
+    )
+    .await?;
+    state.main_thread_id = Some(external_session_id.to_string());
+
+    // 4. thread/compact/start
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "thread/compact/start",
+            "params": { "threadId": external_session_id },
+        }),
+    )
+    .await?;
+    let (_res, mut outcome) = wait_for_rpc_response(
+        3,
+        &turn_id,
+        &mut stdin,
+        &mut lines,
+        &mut child,
+        &mut stderr_task,
+        &dummy_tx,
+        &dummy_approve,
+        &cancel,
+        &mut state,
+        quota.as_ref(),
+    )
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while outcome.is_none() {
+        let next_line = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(stdin);
+                child.kill_tree().await;
+                if let Some(h) = stderr_task.take() {
+                    h.abort();
+                }
+                return Err(RuntimeError::Cancelled);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                break;
+            }
+            res = lines.next_line() => {
+                res.map_err(|e| RuntimeError::Protocol(format!("read codex compact stdout: {e}")))?
+            }
+        };
+        let Some(line) = next_line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<JsonValue>(trimmed) else {
+            continue;
+        };
+        if let Some(method) = msg.get("method").and_then(JsonValue::as_str) {
+            let params = msg.get("params").unwrap_or(&JsonValue::Null);
+            let prev_quota_len = state.quota_updates.len();
+            let parsed = parse_codex_notification(&turn_id, method, params, &mut state);
+            if let Some(ref qt) = quota {
+                for q in &state.quota_updates[prev_quota_len..] {
+                    qt.record(q.clone());
+                }
+            }
+            if method == "thread/compacted" {
+                outcome = Some(Ok(()));
+            } else if parsed.turn_completed.is_some() {
+                outcome = parsed.turn_completed;
+            }
+        }
+    }
+
+    drop(stdin);
+    child.shutdown_gracefully(Duration::from_millis(600)).await;
+    if let Some(h) = stderr_task.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+    }
+
+    if let Some(Err(err)) = outcome {
+        return Err(RuntimeError::Protocol(err));
+    }
+
+    let before_tokens = prior_context_used;
+    let after_tokens = (before_tokens / 4).max(0);
+    let summary_preview = if !state.final_text.trim().is_empty() {
+        truncate_summary(state.final_text.trim(), 240)
+    } else {
+        "Codex compacted thread context".to_string()
+    };
+
+    Ok(super::RuntimeCompactResult {
+        before_tokens,
+        after_tokens,
+        summary_preview,
+        quota_updates: state.quota_updates,
+    })
 }
 
 #[cfg(test)]

@@ -43,6 +43,9 @@
   --syn-title: #8250df;
   --syn-type: #953800;
   --syn-attr: #0550ae;
+  --syn-var: #953800;
+  --syn-operator: #cf222e;
+  --syn-punct: #57606a;
   --syn-meta: #57606a;
   --syn-addition: #15803d;
   --syn-deletion: #cf222e;
@@ -106,7 +109,10 @@
   --syn-title: #d2a8ff;
   --syn-type: #ffa657;
   --syn-attr: #79c0ff;
-  --syn-meta: #8b949e;
+  --syn-var: #ffa657;
+  --syn-operator: #ff7b72;
+  --syn-punct: #8b949e;
+  --syn-meta: #79c0ff;
   --syn-addition: #59d499;
   --syn-deletion: #ff6161;
 
@@ -671,43 +677,74 @@ h2.h {
 
 /* Syntax highlighting (highlight.js) */
 .hljs-keyword,
-.hljs-name {
+.hljs-name,
+.hljs-selector-tag,
+.hljs-template-tag,
+.hljs-meta .hljs-keyword {
   color: var(--syn-keyword);
 }
 .hljs-built_in,
-.hljs-type {
+.hljs-type,
+.hljs-title.class_,
+.hljs-selector-class {
   color: var(--syn-type);
 }
 .hljs-literal,
 .hljs-number,
-.hljs-symbol {
+.hljs-symbol,
+.hljs-variable.constant_,
+.hljs-selector-id,
+.hljs-selector-attr {
   color: var(--syn-number);
 }
 .hljs-string,
-.hljs-regexp {
+.hljs-regexp,
+.hljs-meta .hljs-string {
   color: var(--syn-string);
 }
 .hljs-title,
+.hljs-title.function_,
 .hljs-section {
   color: var(--syn-title);
 }
 .hljs-attr,
 .hljs-attribute,
-.hljs-property {
+.hljs-property,
+.hljs-selector-pseudo,
+.hljs-link {
   color: var(--syn-attr);
 }
 .hljs-variable,
+.hljs-variable.language_,
+.hljs-template-variable,
 .hljs-params {
+  color: var(--syn-var);
+}
+.hljs-subst {
   color: var(--text);
 }
+.hljs-operator {
+  color: var(--syn-operator);
+}
+.hljs-punctuation {
+  color: var(--syn-punct);
+}
 .hljs-comment,
-.hljs-doctag {
+.hljs-doctag,
+.hljs-quote {
   color: var(--syn-comment);
   font-style: italic;
 }
 .hljs-meta,
-.hljs-tag {
+.hljs-tag,
+.hljs-bullet {
   color: var(--syn-meta);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
 }
 .hljs-addition {
   color: var(--syn-addition);

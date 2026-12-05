@@ -1394,25 +1394,31 @@ impl HarnessManager {
         Ok(mode)
     }
 
-    /// Manually compact a native session's conversation history.
+    /// Manually compact a session's conversation history across native and CLI
+    /// runtimes (`claude_code`, `codex`, and ACP/handoff fallback).
     pub async fn compact_session(
         &self,
         session_id: &str,
         focus: Option<&str>,
     ) -> Result<(), AgentError> {
         let live = self.ensure_live_session(session_id)?;
-        let (provider_id, model_id, engine_kind) = {
+        let (provider_id, model_id, engine_kind, external_session_id, running_turn) = {
             let st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (st.provider_id.clone(), st.model_id.clone(), st.engine_kind)
+            (
+                st.provider_id.clone(),
+                st.model_id.clone(),
+                st.engine_kind,
+                st.external_session_id.clone(),
+                st.running_turn,
+            )
         };
-        if engine_kind != EngineKind::Native {
+        if running_turn {
             return Err(AgentError::Invalid(
-                "manual compaction is supported for native sessions only".into(),
+                "cannot compact while a turn is in progress; wait or cancel first".into(),
             ));
         }
 
         let cfg = self.current_config();
-        let (secret, _, _) = resolve_provider_secret(&self.paths, &provider_id);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let live_forward = live.clone();
         let forwarder = tokio::spawn(async move {
@@ -1421,23 +1427,111 @@ impl HarnessManager {
             }
         });
 
-        let res = compact::compact_session(
-            &self.http,
-            &self.store,
-            &cfg,
-            session_id,
-            &provider_id,
-            &model_id,
-            secret.as_deref(),
-            focus,
-            &tx,
-            live.session_cancel.child_token(),
-        )
-        .await;
+        let compact_res: Result<(), AgentError> = if engine_kind == EngineKind::Native {
+            let (secret, _, _) = resolve_provider_secret(&self.paths, &provider_id);
+            compact::compact_session(
+                &self.http,
+                &self.store,
+                &cfg,
+                session_id,
+                &provider_id,
+                &model_id,
+                secret.as_deref(),
+                focus,
+                &tx,
+                live.session_cancel.child_token(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(AgentError::from)
+        } else {
+            let prior_context_used = self
+                .store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .map_or(0, |s| s.context_used);
+            let native_rt_res = if let Some(ext_sid) = external_session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::runtimes::compact_runtime_session(
+                    &provider_id,
+                    &cfg,
+                    &live.cwd,
+                    ext_sid,
+                    (!model_id.is_empty()).then_some(model_id.as_str()),
+                    focus,
+                    prior_context_used,
+                    Some(self.quota.clone()),
+                    live.session_cancel.child_token(),
+                )
+                .await
+                .map_err(|e| AgentError::Invalid(format!("runtime compaction failed: {e}")))?
+            } else {
+                None
+            };
+
+            if let Some(rt) = native_rt_res {
+                let now = blirp_core::now_ms();
+                for q in rt.quota_updates {
+                    self.quota.record(q.clone());
+                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota: q });
+                }
+                let _ = self.store.modify_session(session_id, |s| {
+                    s.compacted_at = Some(now);
+                    s.context_near_full_at = None;
+                    s.context_used = rt.after_tokens;
+                    s.last_activity_at = now;
+                });
+                if let Ok(seq) = self.store.next_event_seq(session_id) {
+                    let _ = self.store.insert_event(Event {
+                        session_id: session_id.to_string(),
+                        seq,
+                        ts: now,
+                        kind: EventKind::Summary,
+                        text: redact(&rt.summary_preview).into_owned(),
+                        meta: Some(serde_json::json!({
+                            "compacted": true,
+                            "before_tokens": rt.before_tokens,
+                            "after_tokens": rt.after_tokens,
+                        })),
+                    });
+                }
+                let _ = tx.send(HarnessEvent::Compacted {
+                    before_tokens: rt.before_tokens,
+                    after_tokens: rt.after_tokens,
+                    summary_preview: rt.summary_preview,
+                });
+                Ok(())
+            } else {
+                match compact::compact_runtime_handoff(
+                    &self.store,
+                    session_id,
+                    &provider_id,
+                    &model_id,
+                    prior_context_used,
+                    focus,
+                    &tx,
+                ) {
+                    Ok(res) => {
+                        let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.external_session_id = None;
+                        st.pending_handoff = Some(format!(
+                            "[Compacted earlier conversation summary]\n\n{}",
+                            res.summary
+                        ));
+                        Ok(())
+                    }
+                    Err(e) => Err(AgentError::from(e)),
+                }
+            }
+        };
+
         drop(tx);
         let _ = forwarder.await;
 
-        res?;
+        compact_res?;
         if let Ok(Some(s)) = self.store.get_session(session_id) {
             self.notify_session_updated(&s);
         }

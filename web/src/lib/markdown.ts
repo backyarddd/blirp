@@ -19,7 +19,7 @@ function ensureHooks(): void {
 const renderer = new marked.Renderer();
 renderer.code = ({ text, lang }: Tokens.Code): string => {
   const rawLang = (lang ?? '').trim().split(/\s+/)[0] ?? '';
-  const { html, language } = highlightCode(text, rawLang);
+  const { html, language } = highlightCode(text, rawLang, !rawLang);
   const label = escapeHtml(rawLang || language || 'text');
   return `<div class="code-block"><div class="code-head"><span class="code-lang mono">${label}</span></div><pre><code class="hljs${language ? ` language-${escapeHtml(language)}` : ''}">${html}</code></pre></div>`;
 };

@@ -4,7 +4,9 @@
 use super::engine::Engine;
 use super::text::{self, TEXT_MAX, TOOL_RESULT_MAX};
 use super::{Cursor, EventSink, NormEvent, Result, SessionMeta};
-use blirp_core::model::{Event, EventKind, ServerEvent, Session, SessionOrigin, SessionStatus};
+use blirp_core::model::{
+    EngineKind, Event, EventKind, ServerEvent, Session, SessionOrigin, SessionStatus,
+};
 use blirp_core::redact;
 use blirp_core::store::Change;
 use serde_json::Value;
@@ -116,23 +118,28 @@ impl<'e> StoreSink<'e> {
                 continue;
             }
             let existing = store.session_by_agent_id(agent, &asid)?;
+            if let Some(s) = &existing
+                && s.origin == SessionOrigin::Blirp
+                && s.engine_kind != EngineKind::Pty
+            {
+                // Owned by blirp's native/runtime harness: never ingest or
+                // create a second external session for its CLI transcript.
+                self.excluded.insert(asid);
+                continue;
+            }
             let parent = match &p.meta.parent {
-                Some(pa) => match store.session_by_agent_id(agent, pa)? {
-                    Some(found) => Some(found),
-                    None => {
-                        let alias = match agent {
-                            "claude" => Some("claude_code"),
-                            "gemini" => Some("gemini_cli"),
-                            _ => None,
-                        };
-                        match alias {
-                            Some(a) => store.session_by_agent_id(a, pa)?,
-                            None => None,
-                        }
-                    }
-                },
+                Some(pa) => store.session_by_agent_id(agent, pa)?,
                 None => None,
             };
+            if let Some(par) = &parent
+                && par.origin == SessionOrigin::Blirp
+                && par.engine_kind != EngineKind::Pty
+            {
+                // Subagent transcript of a blirp harness session: the harness
+                // already streams subagent activity inline.
+                self.excluded.insert(asid);
+                continue;
+            }
             let foreign =
                 |s: &Option<Session>| s.as_ref().is_some_and(|s| s.machine_id != eng.machine.id);
             if foreign(&existing) || foreign(&parent) {
@@ -213,7 +220,16 @@ impl<'e> StoreSink<'e> {
                     self.excluded.insert(asid);
                     continue;
                 }
-                link = self.link_candidate(&p)?;
+                match self.link_candidate(&p)? {
+                    Some((id, EngineKind::Pty)) => link = Some(id),
+                    Some((_id, _harness_engine)) => {
+                        // Matches an unlinked blirp harness session whose first
+                        // turn has not persisted its external session id yet.
+                        self.excluded.insert(asid);
+                        continue;
+                    }
+                    None => {}
+                }
                 if p.meta.headless == Some(true) && link.is_none() && parent.is_none() {
                     // A scripted run (`claude -p`, Agent SDK, `codex exec`,
                     // §8): no session, no project. A blirp launch keeps it,
@@ -272,6 +288,11 @@ impl<'e> StoreSink<'e> {
             let mut out = Vec::new();
             for plan in &plans {
                 let mut base = tx.session_by_agent_id(agent, &plan.asid)?;
+                if base.as_ref().is_some_and(|s| {
+                    s.origin == SessionOrigin::Blirp && s.engine_kind != EngineKind::Pty
+                }) {
+                    continue;
+                }
                 if base
                     .as_ref()
                     .is_some_and(|s| s.machine_id != eng.machine.id)
@@ -386,7 +407,7 @@ impl<'e> StoreSink<'e> {
 
     /// §7: a blirp-launched session of this agent in the same folder whose
     /// launch preceded the transcript's first event by at most 60 s.
-    fn link_candidate(&self, p: &Pending) -> Result<Option<String>> {
+    fn link_candidate(&self, p: &Pending) -> Result<Option<(String, EngineKind)>> {
         let (Some(cwd), Some(first)) = (&p.meta.cwd, p.meta.started_at.or(p.first_ts)) else {
             return Ok(None);
         };
@@ -399,7 +420,7 @@ impl<'e> StoreSink<'e> {
         Ok(cands
             .into_iter()
             .find(|s| text::same_path(&s.cwd, cwd))
-            .map(|s| s.id))
+            .map(|s| (s.id, s.engine_kind)))
     }
 
     fn merge(

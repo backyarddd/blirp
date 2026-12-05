@@ -178,12 +178,7 @@ impl Store {
     pub fn insert_session_unless_known(&self, s: &Session) -> Result<(Session, bool)> {
         self.write(|tx| {
             if let Some(asid) = &s.agent_session_id
-                && let Some(existing) = one(
-                    tx,
-                    "SELECT * FROM sessions WHERE agent = ?1 AND agent_session_id = ?2",
-                    params![s.agent, asid],
-                    session_row,
-                )?
+                && let Some(existing) = super::ingest::by_agent_id(tx, &s.agent, asid)?
             {
                 return Ok((existing, false));
             }

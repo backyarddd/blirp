@@ -231,6 +231,124 @@ pub async fn compact_session(
     })
 }
 
+/// Compact a non-native runtime session (e.g. ACP or a runtime without an
+/// established external session id) by summarizing stored canonical turns into
+/// a continuation checkpoint, compacting `harness_turns`, recording a `Summary`
+/// event, and emitting `HarnessEvent::Compacted`.
+pub fn compact_runtime_handoff(
+    store: &Store,
+    session_id: &str,
+    provider_id: &str,
+    model_id: &str,
+    prior_context_used: i64,
+    focus: Option<&str>,
+    tx: &mpsc::UnboundedSender<HarnessEvent>,
+) -> Result<CompactResult, CompactError> {
+    let turns = store.list_harness_turns(session_id)?;
+    if turns.is_empty() {
+        return Err(CompactError::NothingToCompact);
+    }
+
+    let all_msgs: Vec<CanonicalMessage> = turns
+        .iter()
+        .filter_map(|t| serde_json::from_str::<CanonicalMessage>(&t.canonical_json).ok())
+        .collect();
+    let est_before = estimate_messages_tokens(&all_msgs);
+    let before_tokens = prior_context_used.max(est_before);
+
+    let mut summary =
+        String::from("Compacted earlier conversation context. Continue cleanly from this state:\n");
+    if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        summary.push_str(&format!("\nFocus: {f}\n"));
+    }
+    let keep_count = turns.len().min(KEEP_RECENT_TURNS);
+    let older_end = turns.len().saturating_sub(keep_count);
+    let mut bullet_count = 0usize;
+    for t in &turns[..older_end.max(turns.len())] {
+        if let Ok(msg) = serde_json::from_str::<CanonicalMessage>(&t.canonical_json) {
+            let role_tag = match msg.role {
+                CanonicalRole::User => "User",
+                CanonicalRole::Assistant => "Assistant",
+                CanonicalRole::Tool => continue,
+            };
+            let text: String = msg
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !text.is_empty() && bullet_count < 16 {
+                summary.push_str(&format!("- {role_tag}: {}\n", clip(&text, 280)));
+                bullet_count += 1;
+            }
+        }
+    }
+
+    let summary_clean = summary.trim().to_string();
+    let summary_msg = CanonicalMessage::user_text(format!(
+        "[Compacted earlier conversation summary]\n\n{summary_clean}"
+    ));
+    let summary_json = serde_json::to_string(&summary_msg).unwrap_or_else(|_| "{}".into());
+
+    let keep_from_seq = if turns.len() > 2 {
+        turns[turns.len() - 2].turn_seq
+    } else {
+        turns.last().map_or(0, |t| t.turn_seq + 1)
+    };
+    let summary_seq = keep_from_seq.saturating_sub(1).max(0);
+    let now = blirp_core::now_ms();
+    let summary_turn = StoredTurn {
+        session_id: session_id.to_string(),
+        turn_seq: summary_seq,
+        segment_id: blirp_core::new_id(),
+        engine_kind: "runtime".into(),
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        role: "user".into(),
+        canonical_json: summary_json,
+        created_at: now,
+    };
+    store.compact_harness_turns(session_id, keep_from_seq, &summary_turn)?;
+
+    let after_tokens = estimate_messages_tokens(&[summary_msg]);
+    let _ = store.modify_session(session_id, |s| {
+        s.compacted_at = Some(now);
+        s.context_near_full_at = None;
+        s.context_used = after_tokens;
+        s.last_activity_at = now;
+    });
+    if let Ok(seq) = store.next_event_seq(session_id) {
+        let _ = store.insert_event(Event {
+            session_id: session_id.to_string(),
+            seq,
+            ts: now,
+            kind: EventKind::Summary,
+            text: redact(&summary_clean).into_owned(),
+            meta: Some(serde_json::json!({
+                "compacted": true,
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+            })),
+        });
+    }
+
+    let summary_preview: String = summary_clean.chars().take(240).collect();
+    let _ = tx.send(HarnessEvent::Compacted {
+        before_tokens,
+        after_tokens,
+        summary_preview,
+    });
+
+    Ok(CompactResult {
+        before_tokens,
+        after_tokens,
+        summary: summary_clean,
+    })
+}
+
 fn clip(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {

@@ -55,13 +55,44 @@ pub(crate) fn distiller_records_only_of_in(
     )
 }
 
-fn by_agent_id(c: &Connection, agent: &str, agent_session_id: &str) -> Result<Option<Session>> {
-    one(
-        c,
-        "SELECT * FROM sessions WHERE agent = ?1 AND agent_session_id = ?2",
-        params![agent, agent_session_id],
-        session_row,
-    )
+/// Secondary agent name used for the same external CLI transcripts (e.g.
+/// external ingest uses `"claude"` while blirp's harness uses `"claude_code"`).
+pub(crate) fn agent_alias(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("claude_code"),
+        "claude_code" => Some("claude"),
+        "gemini" => Some("gemini_cli"),
+        "gemini_cli" => Some("gemini"),
+        _ => None,
+    }
+}
+
+pub(crate) fn by_agent_id(
+    c: &Connection,
+    agent: &str,
+    agent_session_id: &str,
+) -> Result<Option<Session>> {
+    if let Some(alias) = agent_alias(agent) {
+        one(
+            c,
+            "SELECT * FROM sessions
+              WHERE agent_session_id = ?2 AND agent IN (?1, ?3)
+              ORDER BY CASE WHEN origin = 'blirp' AND engine_kind != 'pty' THEN 0
+                            WHEN origin = 'blirp' THEN 1
+                            ELSE 2 END,
+                       CASE WHEN agent = ?1 THEN 0 ELSE 1 END
+              LIMIT 1",
+            params![agent, agent_session_id, alias],
+            session_row,
+        )
+    } else {
+        one(
+            c,
+            "SELECT * FROM sessions WHERE agent = ?1 AND agent_session_id = ?2",
+            params![agent, agent_session_id],
+            session_row,
+        )
+    }
 }
 
 fn unlinked(
@@ -71,14 +102,29 @@ fn unlinked(
     from: i64,
     to: i64,
 ) -> Result<Vec<Session>> {
-    all(
-        c,
-        "SELECT * FROM sessions WHERE machine_id = ?1 AND agent = ?2 AND origin = 'blirp'
-           AND agent_session_id IS NULL AND started_at BETWEEN ?3 AND ?4
-         ORDER BY started_at DESC",
-        params![machine_id, agent, from, to],
-        session_row,
-    )
+    if let Some(alias) = agent_alias(agent) {
+        all(
+            c,
+            "SELECT * FROM sessions WHERE machine_id = ?1 AND agent IN (?2, ?5) AND origin = 'blirp'
+               AND agent_session_id IS NULL
+               AND (started_at BETWEEN ?3 AND ?4
+                    OR (engine_kind != 'pty' AND (last_activity_at BETWEEN ?3 AND ?4 OR status IN ('starting', 'working', 'waiting'))))
+             ORDER BY started_at DESC",
+            params![machine_id, agent, from, to, alias],
+            session_row,
+        )
+    } else {
+        all(
+            c,
+            "SELECT * FROM sessions WHERE machine_id = ?1 AND agent = ?2 AND origin = 'blirp'
+               AND agent_session_id IS NULL
+               AND (started_at BETWEEN ?3 AND ?4
+                    OR (engine_kind != 'pty' AND (last_activity_at BETWEEN ?3 AND ?4 OR status IN ('starting', 'working', 'waiting'))))
+             ORDER BY started_at DESC",
+            params![machine_id, agent, from, to],
+            session_row,
+        )
+    }
 }
 
 /// A write transaction handed to [`Store::ingest_tx`].
@@ -422,5 +468,17 @@ mod tests {
             stale.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["e"]
         );
+
+        // Alias lookup matches a blirp `claude_code` harness session when queried as `"claude"`.
+        let mut cc = session("cc-1", SessionOrigin::Blirp, Some("ext-claude-uuid"), 2000);
+        cc.agent = "claude_code".into();
+        cc.engine_kind = crate::model::EngineKind::Runtime;
+        store.insert_session(&cc).unwrap();
+        let matched = store
+            .session_by_agent_id("claude", "ext-claude-uuid")
+            .unwrap()
+            .expect("claude alias should find claude_code harness session");
+        assert_eq!(matched.id, "cc-1");
+        assert_eq!(matched.engine_kind, crate::model::EngineKind::Runtime);
     }
 }

@@ -85,7 +85,11 @@ export function formatCompactQuotaLabel(q: ProviderQuota, modelId?: string | nul
   if (q.balance_usd !== null) {
     return `$${q.balance_usd.toFixed(2)} left`;
   }
+  const s = q.status.toLowerCase();
   if (q.detail) {
+    if (s === 'allowed' && q.detail.toLowerCase().startsWith('overage:')) {
+      return 'Within limits';
+    }
     return q.detail;
   }
   return q.status;

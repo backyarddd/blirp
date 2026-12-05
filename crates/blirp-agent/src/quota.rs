@@ -260,6 +260,49 @@ fn format_window_label(window_mins: Option<u32>, fallback: &str) -> String {
     }
 }
 
+fn claude_window_meta(key: &str) -> (String, Option<u32>) {
+    match key {
+        "five_hour" | "fiveHour" | "5h" => ("5-hour".to_string(), Some(300)),
+        "seven_day" | "sevenDay" | "7d" => ("7-day".to_string(), Some(10_080)),
+        "seven_day_opus" | "sevenDayOpus" => ("7-day Opus".to_string(), Some(10_080)),
+        "seven_day_sonnet" | "sevenDaySonnet" => ("7-day Sonnet".to_string(), Some(10_080)),
+        "overage" => ("Overage".to_string(), None),
+        other => (other.replace('_', " "), None),
+    }
+}
+
+fn read_utilization_percent(obj: &JsonValue) -> Option<f64> {
+    if let Some(pct) = read_f64_lossy(obj, &["used_percentage", "usedPercentage", "usedPercent"]) {
+        return Some(pct.clamp(0.0, 100.0));
+    }
+    read_f64_lossy(obj, &["utilization"]).map(|u| {
+        let pct = if u > 1.0 { u } else { u * 100.0 };
+        pct.clamp(0.0, 100.0)
+    })
+}
+
+fn parse_claude_window_map(map: &serde_json::Map<String, JsonValue>) -> Vec<QuotaWindow> {
+    let mut out = Vec::new();
+    for (k, v) in map {
+        if !v.is_object() {
+            continue;
+        }
+        let Some(used_percent) = read_utilization_percent(v) else {
+            continue;
+        };
+        let resets_at = read_timestamp_ms(v, &["resetsAt", "resets_at"]);
+        let (label, window_mins) = claude_window_meta(k);
+        out.push(QuotaWindow {
+            label,
+            used_percent,
+            resets_at,
+            window_mins,
+        });
+    }
+    out.sort_by_key(|w| w.window_mins.unwrap_or(u32::MAX));
+    out
+}
+
 /// Parse a Claude Code CLI stdout `rate_limit_event` JSON frame into a [`ProviderQuota`].
 pub fn parse_claude_rate_limit_event(val: &JsonValue) -> Option<ProviderQuota> {
     if let Some(t) = val.get("type").and_then(JsonValue::as_str)
@@ -290,19 +333,11 @@ pub fn parse_claude_rate_limit_event(val: &JsonValue) -> Option<ProviderQuota> {
         .filter(|s| !s.is_empty());
 
     let (label, window_mins) = match rate_limit_type {
-        Some("five_hour" | "5h") => ("5-hour".to_string(), Some(300)),
-        Some("seven_day" | "7d") => ("7-day".to_string(), Some(10_080)),
-        Some("seven_day_opus") => ("7-day Opus".to_string(), Some(10_080)),
-        Some("seven_day_sonnet") => ("7-day Sonnet".to_string(), Some(10_080)),
-        Some("overage") => ("Overage".to_string(), None),
-        Some(other) => (other.replace('_', " "), None),
+        Some(k) => claude_window_meta(k),
         None => ("Rate limit".to_string(), None),
     };
 
-    let utilization = read_f64_lossy(info, &["utilization"]).map(|u| {
-        let pct = if u > 1.0 { u } else { u * 100.0 };
-        pct.clamp(0.0, 100.0)
-    });
+    let utilization = read_utilization_percent(info);
     let resets_at = read_timestamp_ms(info, &["resetsAt", "resets_at"]);
 
     let is_using_overage = info
@@ -317,23 +352,82 @@ pub fn parse_claude_rate_limit_event(val: &JsonValue) -> Option<ProviderQuota> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut windows = Vec::new();
+    // Parse nested multi-window utilization maps (`unifiedWindows` / `rate_limits` / `windows`)
+    // emitted by newer Claude Code CLI builds.
+    for map_key in [
+        "unifiedWindows",
+        "unified_windows",
+        "rate_limits",
+        "rateLimits",
+        "windows",
+    ] {
+        if let Some(obj) = info.get(map_key).and_then(JsonValue::as_object) {
+            for win in parse_claude_window_map(obj) {
+                if let Some(slot) = windows
+                    .iter_mut()
+                    .find(|w: &&mut QuotaWindow| w.label == win.label)
+                {
+                    *slot = win;
+                } else {
+                    windows.push(win);
+                }
+            }
+        }
+    }
+    // Also check direct five_hour / seven_day sub-objects on rate_limit_info.
+    for direct_key in [
+        "five_hour",
+        "fiveHour",
+        "seven_day",
+        "sevenDay",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ] {
+        if let Some(sub) = info.get(direct_key)
+            && sub.is_object()
+            && let Some(used_percent) = read_utilization_percent(sub)
+        {
+            let (lbl, wm) = claude_window_meta(direct_key);
+            let win = QuotaWindow {
+                label: lbl,
+                used_percent,
+                resets_at: read_timestamp_ms(sub, &["resetsAt", "resets_at"]),
+                window_mins: wm,
+            };
+            if let Some(slot) = windows.iter_mut().find(|w| w.label == win.label) {
+                *slot = win;
+            } else {
+                windows.push(win);
+            }
+        }
+    }
+
+    // Only emit a top-level window when real utilization is present (or the request
+    // was rejected at 100%). When status is "allowed" and Claude omits `utilization`,
+    // never fabricate a fake 0% window.
+    if utilization.is_some() || status == "rejected" {
+        let used_percent = utilization.unwrap_or(100.0);
+        let win = QuotaWindow {
+            label,
+            used_percent,
+            resets_at,
+            window_mins,
+        };
+        if let Some(slot) = windows.iter_mut().find(|w| w.label == win.label) {
+            *slot = win;
+        } else {
+            windows.push(win);
+        }
+    }
+    windows.sort_by_key(|w| w.window_mins.unwrap_or(u32::MAX));
+
     let detail = match (is_using_overage, overage_status) {
         (true, Some(os)) => Some(format!("Using overage ({os})")),
         (true, None) => Some("Using overage".to_string()),
         (false, Some(os)) => Some(format!("Overage: {os}")),
         (false, None) => None,
     };
-
-    let mut windows = Vec::new();
-    if utilization.is_some() || resets_at.is_some() || rate_limit_type.is_some() {
-        let used_percent = utilization.unwrap_or(if status == "rejected" { 100.0 } else { 0.0 });
-        windows.push(QuotaWindow {
-            label,
-            used_percent,
-            resets_at,
-            window_mins,
-        });
-    }
 
     Some(ProviderQuota {
         provider_id: "claude_code".to_string(),
@@ -346,6 +440,45 @@ pub fn parse_claude_rate_limit_event(val: &JsonValue) -> Option<ProviderQuota> {
         usage_daily_usd: None,
         usage_weekly_usd: None,
         detail,
+        observed_at: blirp_core::now_ms(),
+    })
+}
+
+/// Parse Claude Code's `statusLine` JSON payload (`rate_limits.five_hour`,
+/// `rate_limits.seven_day`) into a [`ProviderQuota`].
+pub fn parse_claude_statusline_json(text: &str) -> Option<ProviderQuota> {
+    let val: JsonValue = serde_json::from_str(text.trim()).ok()?;
+    let rl = val
+        .get("rate_limits")
+        .or_else(|| val.get("rateLimits"))
+        .and_then(JsonValue::as_object)?;
+    let windows = parse_claude_window_map(rl);
+    if windows.is_empty() {
+        return None;
+    }
+    let max_used = windows
+        .iter()
+        .map(|w| w.used_percent)
+        .fold(0.0_f64, f64::max);
+    let status = if max_used >= 100.0 {
+        "rejected"
+    } else if max_used >= 80.0 {
+        "allowed_warning"
+    } else {
+        "allowed"
+    }
+    .to_string();
+    Some(ProviderQuota {
+        provider_id: "claude_code".to_string(),
+        display_name: "Claude Code".to_string(),
+        status,
+        plan_type: None,
+        windows,
+        balance_usd: None,
+        limit_usd: None,
+        usage_daily_usd: None,
+        usage_weekly_usd: None,
+        detail: None,
         observed_at: blirp_core::now_ms(),
     })
 }
@@ -1197,5 +1330,55 @@ Done."#;
         assert_eq!(quota.windows[0].label, "Gemini · 5-hour");
         assert!((quota.windows[0].used_percent - 35.0).abs() < 1e-6);
         assert_eq!(quota.windows[0].window_mins, Some(300));
+    }
+
+    #[test]
+    fn parse_claude_rate_limit_event_parses_unified_windows_and_omits_fake_zero_when_allowed() {
+        // Status "allowed" without utilization must not fabricate a 0% window.
+        let status_only = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "seven_day",
+                "resetsAt": 1_796_605_200_i64,
+                "overageStatus": "rejected",
+                "isUsingOverage": false
+            }
+        });
+        let q_only = parse_claude_rate_limit_event(&status_only).expect("parsed status-only");
+        assert_eq!(q_only.status, "allowed");
+        assert!(
+            q_only.windows.is_empty(),
+            "must not invent a 0% window when utilization is absent: {:?}",
+            q_only.windows
+        );
+
+        // Nested unifiedWindows are extracted into 5-hour and 7-day windows.
+        let unified = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.27, "resetsAt": 1_796_520_000_i64 },
+                    "seven_day": { "utilization": 0.14, "resetsAt": 1_797_100_000_i64 }
+                }
+            }
+        });
+        let q_uni = parse_claude_rate_limit_event(&unified).expect("parsed unifiedWindows");
+        assert_eq!(q_uni.windows.len(), 2);
+        assert_eq!(q_uni.windows[0].label, "5-hour");
+        assert!((q_uni.windows[0].used_percent - 27.0).abs() < 1e-6);
+        assert_eq!(q_uni.windows[1].label, "7-day");
+        assert!((q_uni.windows[1].used_percent - 14.0).abs() < 1e-6);
+
+        // Statusline JSON payload parses five_hour / seven_day used_percentage.
+        let sl = r#"{"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1796520000},"seven_day":{"used_percentage":18.0,"resets_at":1797100000}}}"#;
+        let q_sl = parse_claude_statusline_json(sl).expect("parsed statusline");
+        assert_eq!(q_sl.windows.len(), 2);
+        assert_eq!(q_sl.windows[0].label, "5-hour");
+        assert!((q_sl.windows[0].used_percent - 42.5).abs() < 1e-6);
+        assert_eq!(q_sl.windows[1].label, "7-day");
+        assert!((q_sl.windows[1].used_percent - 18.0).abs() < 1e-6);
     }
 }

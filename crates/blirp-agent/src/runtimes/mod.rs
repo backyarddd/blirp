@@ -101,6 +101,15 @@ pub struct RuntimeTurnResult {
     pub quota_updates: Vec<ProviderQuota>,
 }
 
+/// Result of a manual compaction performed directly by an external CLI runtime.
+#[derive(Debug, Clone)]
+pub struct RuntimeCompactResult {
+    pub before_tokens: i64,
+    pub after_tokens: i64,
+    pub summary_preview: String,
+    pub quota_updates: Vec<ProviderQuota>,
+}
+
 pub type ApprovalResponder = Box<
     dyn Fn(
             PendingApproval,
@@ -1796,6 +1805,53 @@ pub async fn run_runtime_turn(
             };
             acp::run_turn(other, command, &[], &[], config, req, tx, approve, cancel).await
         }
+    }
+}
+
+/// Perform native manual compaction for runtimes that expose a built-in compact
+/// command or RPC (`claude_code`, `codex`). Returns `Ok(None)` when the runtime
+/// has no native compact primitive (so the caller can fall back to summary
+/// handoff compaction).
+#[allow(clippy::too_many_arguments)]
+pub async fn compact_runtime_session(
+    provider_id: &str,
+    config: &Config,
+    cwd: &Path,
+    external_session_id: &str,
+    model_id: Option<&str>,
+    focus: Option<&str>,
+    prior_context_used: i64,
+    quota: Option<crate::quota::QuotaTracker>,
+    cancel: CancellationToken,
+) -> Result<Option<RuntimeCompactResult>, RuntimeError> {
+    if cancel.is_cancelled() {
+        return Err(RuntimeError::Cancelled);
+    }
+    match provider_id {
+        "claude_code" => claude::compact_session(
+            config,
+            cwd,
+            external_session_id,
+            model_id,
+            focus,
+            prior_context_used,
+            quota,
+            cancel,
+        )
+        .await
+        .map(Some),
+        "codex" => codex::compact_session(
+            config,
+            cwd,
+            external_session_id,
+            model_id,
+            prior_context_used,
+            quota,
+            cancel,
+        )
+        .await
+        .map(Some),
+        _ => Ok(None),
     }
 }
 

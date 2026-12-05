@@ -350,8 +350,28 @@
     return null;
   }
 
+  const READ_LINE_NUM_RE = /^(\s*\d+(?:→|\t))(.*)$/;
+
   function highlightToolOutput(output: string, inputPreview: JsonValue): string {
-    return highlightCode(output, detectToolOutputLang(output, inputPreview)).html;
+    const lang = detectToolOutputLang(output, inputPreview);
+    if (!lang) {
+      return highlightCode(output, null, true).html;
+    }
+    // Claude Code `Read` tool prefixes lines with `   12→...` or `   12\t...`.
+    // Strip the prefix per line before tokenizing so syntax highlighting still works.
+    const lines = output.split('\n');
+    const numbered = lines.length > 0 && lines.slice(0, 5).every((l) => !l || READ_LINE_NUM_RE.test(l));
+    if (numbered) {
+      return lines
+        .map((line) => {
+          const m = READ_LINE_NUM_RE.exec(line);
+          if (!m) return highlightLine(line, lang);
+          const prefix = m[1]!.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+          return `<span class="hljs-comment">${prefix}</span>${highlightLine(m[2]!, lang)}`;
+        })
+        .join('\n');
+    }
+    return highlightCode(output, lang).html;
   }
 
   function shellDisplayOutput(item: ToolItem): {
