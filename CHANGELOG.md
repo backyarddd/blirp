@@ -10,6 +10,20 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-05
+
+### Added
+
+- **Live interactive subagent peering & controls**: native `spawn_subagent` children now register as managed live sessions forwarding all thinking, text, tool calls, diffs, and usage in real time; `SubagentInspector` embeds a live child `HarnessStreamStore` stream with token/cost stats and an authorized `Stop subagent` (`CancelSubagent`) control; Claude Code (`parent_tool_use_id` and `system` task progress), Codex (child thread tool/text/thinking updates), and ACP (child session and tool progress) stream live `SubagentEvent` timelines; inline subagent cards and Board drawer rows add `Open in split`, and Agents bar chips show live activity snippets.
+- **Always-visible CLI usage limits & Antigravity quota probing**: added `agy usage --json` parsing and probing (`probe_agy_rate_limits`), parallelized Antigravity, Codex (8s timeout), and OpenRouter probes with a 15s negative cache, added atomic disk-cache persistence (`cache/quotas.json`) to `QuotaTracker`, and added live `QuotaUpdated` WebSocket broadcasts. Surfaced limits directly on every session via a clickable Header Quota Pill, compact-mode Composer pill, >=85%/rejected rate-limit warning banner, Details drawer quotas, and an active-highlighted non-hiding `StatusPopup` with Antigravity model-family scoping (`Gemini` vs `Claude/GPT`).
+- **Non-destructive in-turn runtime steering & full queue controls**: added `RuntimeSteerQueue` so steering a busy Claude Code (live `stream-json` stdin), Codex (`turn/steer` with same-process `turn/interrupt` + `turn/start` fallback), or ACP (`session/cancel` + new `session/prompt` on the same live session) session steers the main chat without restarting the engine or killing subagents, while persisting steered prompts to SQLite and preserving external session/thread IDs on cancel. Upgraded `HarnessComposer` with a dedicated clickable `Steer` button and a multi-item queue list with per-item `Steer`, `Edit`, and `Remove`.
+
+### Fixed
+
+- **Model context window detection (Gemini 4 Neon 1M & dynamic models)**: added `gemini-4-neon` and `gemini-4-hydrogen` builtins plus `infer_context_limit` / `infer_max_output_tokens` across Antigravity (`agy models`), OpenCode, ACP, Claude 5, Native engine, session launch, and `switch_model` (with `*_v2.json` model cache keys to bypass stale 200k caches).
+- **Context bar fluctuations (jumping to 100% and back)**: stopped ACP `parse_acp_prompt_response` and `usage_update` from overwriting per-step context occupancy with turn-cumulative `totalTokens`, forwarded server-advertised `session/new` context limits, fixed Codex `parse_codex_usage` to read `last` without double-counting `cachedInputTokens`, isolated child subagent usage across Claude/Codex/ACP, and synced `contextLimit` on `model_switched` with catalog fallbacks in `StatusPopup` and `HarnessDrawer`.
+- **Subagent persistence, hierarchy & cleanup**: updated `IS_CHILD`, `DeleteSession`, `move_session`, `distill_candidates`, `distill::skip_reason`, and frontend `isSubagent` to recognize `subagent:*` and `review:*` children while keeping `continue_from`/fork sessions top-level; hydrated `subagent_ids` from SQLite across reloads/restarts; added `ManagedChildGuard` abort finalization so cancelled subagents never stick in `Working`; and linked Claude/Gemini disk subagent transcripts to `claude_code`/`gemini_cli` harness parents.
+
 ## [0.5.5] - 2026-12-04
 
 ### Added
@@ -604,7 +618,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.6...HEAD
+[0.5.6]: https://github.com/backyarddd/blirp/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.5
 [0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/backyarddd/blirp/compare/v0.5.1...v0.5.2
