@@ -3707,6 +3707,7 @@ mod tests {
             command_or_path: None,
             risk: RiskLevel::Low,
             created_at: blirp_core::now_ms(),
+            questions: Vec::new(),
         });
 
         let items = mgr.attention_items();

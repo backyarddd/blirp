@@ -775,6 +775,7 @@ mod tests {
             command_or_path: Some("rm -rf build".into()),
             risk: RiskLevel::High,
             created_at: 100,
+            questions: Vec::new(),
         });
         let rx2 = gate.register(PendingApproval {
             request_id: "r2".into(),
@@ -784,6 +785,7 @@ mod tests {
             command_or_path: Some("a.rs".into()),
             risk: RiskLevel::Medium,
             created_at: 200,
+            questions: Vec::new(),
         });
         assert_eq!(gate.pending_approvals().len(), 2);
         assert!(gate.resolve("r1", ApprovalDecision::AllowOnce, None));

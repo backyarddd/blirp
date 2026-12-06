@@ -63,10 +63,12 @@ import type {
   RewindResponse,
   SearchHitKind,
   SaveHooksRequest,
+  SaveSessionFileRequest,
   SearchResults,
   Session,
   SessionDetail,
   SessionDiff,
+  SessionFileResponse,
   SessionHooksOverview,
   SessionMcpOverview,
   SessionStatus,
@@ -379,7 +381,18 @@ export const api = {
     rename: (id: string, title: string | null) => request<Session>('PATCH', s(id), { title }),
     /** Into another project, or into Chats with `null`; subagents and the records it produced move along. */
     move: (id: string, project_id: string | null) => request<Session>('POST', `${s(id)}/move`, { project_id }),
-    open: (id: string, target: OpenTarget) => request<void>('POST', `${s(id)}/open`, { target }),
+    open: (id: string, target: OpenTarget, path?: string, line?: number | null) =>
+      request<void>('POST', `${s(id)}/open`, {
+        target,
+        ...(path !== undefined ? { path } : {}),
+        ...(line != null ? { line } : {}),
+      }),
+    /** Read a file or list a directory within the session's workspace. */
+    file: (id: string, path?: string): Promise<SessionFileResponse> =>
+      request<SessionFileResponse>('GET', `${s(id)}/file`, undefined, path ? { path } : undefined),
+    /** Overwrite an existing UTF-8 text file within the session's workspace. */
+    saveFile: (id: string, body: SaveSessionFileRequest): Promise<SessionFileResponse> =>
+      request<SessionFileResponse>('PUT', `${s(id)}/file`, body),
     /** Ended sessions only (409 `session_live`); other clients hear `session_deleted`. */
     delete: (id: string) => request<void>('DELETE', s(id)),
     /** 409 `worktree_dirty` unless `force`; the `blirp/<name>` branch is kept. */

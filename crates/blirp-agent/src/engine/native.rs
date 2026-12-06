@@ -1250,6 +1250,7 @@ impl NativeEngine {
                     command_or_path: cmd_or_path.clone(),
                     risk,
                     created_at: blirp_core::now_ms(),
+                    questions: Vec::new(),
                 };
                 let rx = gate.register(approval.clone());
                 let _ = tx.send(HarnessEvent::ApprovalRequested { approval });

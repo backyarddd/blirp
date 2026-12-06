@@ -764,6 +764,33 @@ h2.h {
 .md a {
   color: var(--link);
 }
+.md a.md-file-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 120ms ease, text-decoration-color 120ms ease;
+}
+.md a.md-file-link:hover {
+  background: var(--working-bg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md .md-q-callout {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.4;
+}
 .md blockquote {
   margin: 0;
   padding-left: 12px;

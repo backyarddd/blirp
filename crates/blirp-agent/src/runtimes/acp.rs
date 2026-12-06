@@ -775,6 +775,7 @@ pub fn parse_acp_permission_request(
         command_or_path,
         risk,
         created_at: blirp_core::now_ms(),
+        questions: Vec::new(),
     };
     (pending, options)
 }

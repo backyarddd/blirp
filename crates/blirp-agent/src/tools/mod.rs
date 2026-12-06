@@ -13,6 +13,7 @@ use crate::ir::ToolSpec;
 use crate::policy::ApprovalGate;
 use blirp_core::model::{
     ApprovalDecision, HarnessEvent, PendingApproval, PermissionMode, RiskLevel, ToolCategory,
+    UserQuestion, UserQuestionOption,
 };
 use blirp_core::store::Store;
 use serde_json::{Value as JsonValue, json};
@@ -318,37 +319,137 @@ impl ToolRegistry {
     }
 }
 
-async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
+fn parse_question_options(val: Option<&JsonValue>) -> Vec<UserQuestionOption> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| match item {
+            JsonValue::String(s) => {
+                let label = s.trim();
+                (!label.is_empty()).then(|| UserQuestionOption {
+                    label: label.to_string(),
+                    description: None,
+                })
+            }
+            JsonValue::Object(obj) => {
+                let label = obj
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let description = obj
+                    .get("description")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(UserQuestionOption {
+                    label: label.to_string(),
+                    description,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parse structured `questions: [...]` or legacy `{ question, options?, multi_select? }`
+/// tool arguments into [`UserQuestion`] entries.
+pub(crate) fn parse_user_questions(args: &JsonValue) -> Vec<UserQuestion> {
+    if let Some(arr) = args.get("questions").and_then(JsonValue::as_array) {
+        let parsed: Vec<UserQuestion> = arr
+            .iter()
+            .filter_map(|item| {
+                let question = item
+                    .get("question")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let header = item
+                    .get("header")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let options = parse_question_options(item.get("options"));
+                let multi_select = item
+                    .get("multi_select")
+                    .or_else(|| item.get("multiSelect"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                Some(UserQuestion {
+                    question: question.to_string(),
+                    header,
+                    options,
+                    multi_select,
+                })
+            })
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+
     let Some(question) = args
         .get("question")
         .and_then(JsonValue::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return ToolOutput::err("missing required string argument `question`");
+        return Vec::new();
     };
+    let header = args
+        .get("header")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let options = parse_question_options(args.get("options"));
+    let multi_select = args
+        .get("multi_select")
+        .or_else(|| args.get("multiSelect"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    vec![UserQuestion {
+        question: question.to_string(),
+        header,
+        options,
+        multi_select,
+    }]
+}
+
+/// Build a readable fallback summary string from parsed [`UserQuestion`] items.
+pub(crate) fn summarize_user_questions(questions: &[UserQuestion]) -> String {
+    match questions {
+        [] => String::new(),
+        [single] => {
+            if single.options.is_empty() {
+                single.question.clone()
+            } else {
+                let labels: Vec<&str> = single.options.iter().map(|o| o.label.as_str()).collect();
+                format!("{}\nOptions: {}", single.question, labels.join(" | "))
+            }
+        }
+        many => many
+            .iter()
+            .map(|q| q.question.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
+    let questions = parse_user_questions(args);
+    if questions.is_empty() {
+        return ToolOutput::err("missing required `question` or `questions` argument");
+    }
     let Some(gate) = ctx.gate.as_ref() else {
         return ToolOutput::err("interactive user prompts are unavailable in this context");
     };
 
-    let options: Vec<String> = args
-        .get("options")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(JsonValue::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let summary = if options.is_empty() {
-        question.to_string()
-    } else {
-        format!("{question}\nOptions: {}", options.join(" | "))
-    };
+    let summary = summarize_user_questions(&questions);
 
     let request_id = blirp_core::new_id();
     let approval = PendingApproval {
@@ -359,6 +460,7 @@ async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
         command_or_path: None,
         risk: RiskLevel::Low,
         created_at: blirp_core::now_ms(),
+        questions,
     };
     let rx = gate.register(approval.clone());
     let _ = ctx.tx.send(HarnessEvent::ApprovalRequested { approval });
@@ -552,18 +654,43 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask_user".into(),
-            description: "Ask the user a clarifying question interactively and wait for their reply.".into(),
+            description: "Ask the user one or more clarifying questions interactively with optional structured choices and wait for their reply.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "Concise question for the user." },
+                    "questions": {
+                        "type": "array",
+                        "description": "Structured list of questions for the user.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "Concise question for the user." },
+                                "header": { "type": "string", "description": "Optional short label for the question." },
+                                "options": {
+                                    "type": "array",
+                                    "description": "Optional suggested choices (strings or `{ label, description? }` objects).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string" },
+                                            "description": { "type": "string" }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                },
+                                "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices." }
+                            },
+                            "required": ["question"]
+                        }
+                    },
+                    "question": { "type": "string", "description": "Legacy single question string." },
                     "options": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional list of suggested choices."
-                    }
-                },
-                "required": ["question"]
+                        "description": "Optional list of suggested choices for legacy single-question form."
+                    },
+                    "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices for legacy single-question form." }
+                }
             }),
         },
         ToolSpec {
@@ -588,4 +715,192 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blirp_core::paths::Paths;
+
+    #[test]
+    fn parse_user_questions_handles_structured_and_legacy() {
+        let multi = parse_user_questions(&json!({
+            "questions": [
+                {
+                    "question": "Which database?",
+                    "header": "Storage",
+                    "options": [
+                        { "label": "SQLite", "description": "Embedded single file" },
+                        "Postgres"
+                    ],
+                    "multi_select": false
+                },
+                {
+                    "question": "Which features?",
+                    "options": [
+                        { "label": "Auth" },
+                        { "label": "Billing", "description": "Stripe webhooks" }
+                    ],
+                    "multiSelect": true
+                }
+            ]
+        }));
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].question, "Which database?");
+        assert_eq!(multi[0].header.as_deref(), Some("Storage"));
+        assert!(!multi[0].multi_select);
+        assert_eq!(
+            multi[0].options,
+            vec![
+                UserQuestionOption {
+                    label: "SQLite".into(),
+                    description: Some("Embedded single file".into()),
+                },
+                UserQuestionOption {
+                    label: "Postgres".into(),
+                    description: None,
+                },
+            ]
+        );
+        assert_eq!(multi[1].question, "Which features?");
+        assert_eq!(multi[1].header, None);
+        assert!(multi[1].multi_select);
+        assert_eq!(multi[1].options.len(), 2);
+
+        let legacy = parse_user_questions(&json!({
+            "question": "Proceed with deploy?",
+            "options": ["Yes", "No"],
+            "multi_select": true
+        }));
+        assert_eq!(
+            legacy,
+            vec![UserQuestion {
+                question: "Proceed with deploy?".into(),
+                header: None,
+                options: vec![
+                    UserQuestionOption {
+                        label: "Yes".into(),
+                        description: None,
+                    },
+                    UserQuestionOption {
+                        label: "No".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+            }]
+        );
+
+        assert!(parse_user_questions(&json!({})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_ask_user_populates_pending_approval_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        std::fs::create_dir_all(paths.home()).unwrap();
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let gate = Arc::new(ApprovalGate::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let ctx = ToolContext {
+            session_id: "s1".into(),
+            project_id: "p1".into(),
+            turn_id: "t1".into(),
+            call_id: "c1".into(),
+            cwd: dir.path().to_path_buf(),
+            blirp_home: paths.home().to_path_buf(),
+            turn_seq: 1,
+            store,
+            tx,
+            cancel: CancellationToken::new(),
+            subagent_spawner: None,
+            http: reqwest::Client::new(),
+            gate: Some(gate.clone()),
+        };
+
+        // 1. Multi-question structured payload
+        let gate_multi = gate.clone();
+        let ctx_multi = ctx.clone();
+        let task = tokio::spawn(async move {
+            execute_ask_user(
+                &ctx_multi,
+                &json!({
+                    "questions": [
+                        {
+                            "question": "Pick runtime",
+                            "header": "Runtime",
+                            "options": [
+                                { "label": "Node", "description": "LTS" },
+                                { "label": "Bun" }
+                            ]
+                        },
+                        {
+                            "question": "Enable strict mode?",
+                            "options": ["Yes", "No"],
+                            "multi_select": true
+                        }
+                    ]
+                }),
+            )
+            .await
+        });
+
+        let ev = rx.recv().await.unwrap();
+        let req_id = match ev {
+            HarnessEvent::ApprovalRequested { approval } => {
+                assert_eq!(approval.tool, "ask_user");
+                assert_eq!(approval.questions.len(), 2);
+                assert_eq!(approval.questions[0].header.as_deref(), Some("Runtime"));
+                assert_eq!(approval.questions[0].options[0].label, "Node");
+                assert_eq!(
+                    approval.questions[0].options[0].description.as_deref(),
+                    Some("LTS")
+                );
+                assert!(approval.questions[1].multi_select);
+                approval.request_id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(gate_multi.resolve(
+            &req_id,
+            ApprovalDecision::AllowOnce,
+            Some("Node; Yes".into())
+        ));
+        let out = task.await.unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.content, "Node; Yes");
+        // Drain ApprovalResolved
+        let _ = rx.recv().await;
+
+        // 2. Legacy single-question payload
+        let gate_legacy = gate.clone();
+        let task2 = tokio::spawn(async move {
+            execute_ask_user(
+                &ctx,
+                &json!({
+                    "question": "Continue?",
+                    "options": ["Yes", "Skip"]
+                }),
+            )
+            .await
+        });
+        let ev2 = rx.recv().await.unwrap();
+        let req_id2 = match ev2 {
+            HarnessEvent::ApprovalRequested { approval } => {
+                assert_eq!(approval.tool, "ask_user");
+                assert_eq!(approval.questions.len(), 1);
+                assert_eq!(approval.questions[0].question, "Continue?");
+                assert_eq!(approval.questions[0].options.len(), 2);
+                assert_eq!(approval.questions[0].options[1].label, "Skip");
+                assert_eq!(approval.summary, "Continue?\nOptions: Yes | Skip");
+                approval.request_id
+            }
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(gate_legacy.resolve(&req_id2, ApprovalDecision::AllowOnce, Some("Yes".into())));
+        let out2 = task2.await.unwrap();
+        assert!(!out2.is_error);
+        assert_eq!(out2.content, "Yes");
+    }
 }

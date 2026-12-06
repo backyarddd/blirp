@@ -14,12 +14,17 @@
 //! - `POST /api/sessions/{id}/git/pr`
 //! - `GET /api/sessions/{id}/mentions`
 //! - `GET /api/sessions/{id}/commands`
+//! - `GET /api/sessions/{id}/file`
+//! - `PUT /api/sessions/{id}/file`
 //! - `POST /api/sessions/{id}/approvals/{request_id}`
 //! - `GET /api/usage`
 //! - `GET /api/attention`
 //! - `GET /api/sessions/{id}/ws`
 
-use super::{Admin, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, Control, Principal, blocking};
+use super::{
+    Admin, ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, Control, FilesAccess, Principal,
+    blocking,
+};
 use crate::state::SharedState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -32,10 +37,11 @@ use blirp_agent::{AgentError, LiveHarnessSession};
 use blirp_core::git::{self, GitError};
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CustomCommandItem, EngineKind,
-    GitCommitRequest, GitCommitResponse, GitCreatePrRequest, GitStageRequest, HarnessClientMessage,
-    HarnessEvent, HarnessServerMessage, MentionItem, OAuthStartResponse, ProviderAuthSource,
-    ProviderInfo, ProviderKind, ProvidersOverview, RecordStatus, RevertCheckpointRequest,
-    RewindRequest, SaveHooksRequest, SequencedHarnessEvent, SessionHooksOverview, SessionStatus,
+    FileEntry, FileKind, GitCommitRequest, GitCommitResponse, GitCreatePrRequest, GitStageRequest,
+    HarnessClientMessage, HarnessEvent, HarnessServerMessage, MentionItem, OAuthStartResponse,
+    ProviderAuthSource, ProviderInfo, ProviderKind, ProvidersOverview, RecordStatus,
+    RevertCheckpointRequest, RewindRequest, SaveHooksRequest, SaveSessionFileRequest,
+    SequencedHarnessEvent, Session, SessionFileResponse, SessionHooksOverview, SessionStatus,
     SetProviderSecret, UsageSummary,
 };
 use blirp_core::secrets::{
@@ -45,8 +51,9 @@ use blirp_core::secrets::{
 use blirp_core::store::{RecordFilter, SessionFilter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 use tokio::sync::broadcast::error::RecvError;
 
 pub fn routes() -> Router<SharedState> {
@@ -66,6 +73,10 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/api/sessions/{id}/mentions", get(session_mentions))
         .route("/api/sessions/{id}/commands", get(session_commands))
+        .route(
+            "/api/sessions/{id}/file",
+            get(get_session_file).put(save_session_file),
+        )
         .route(
             "/api/sessions/{id}/hooks",
             get(session_hooks).put(save_session_hooks),
@@ -1380,4 +1391,768 @@ async fn send_error(socket: &mut WebSocket, err: &AgentError) -> bool {
         },
     };
     send_msg(socket, &msg).await
+}
+
+// ---------------------------------------------------------------- session files
+
+#[derive(Deserialize)]
+struct SessionFileQuery {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+fn rel_slash_string(p: &Path) -> String {
+    p.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn strip_prefix_ci(target: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    if cfg!(windows)
+        && blirp_core::paths::path_key(target).starts_with(blirp_core::paths::path_key(base))
+    {
+        let base_len = base.components().count();
+        let rel: PathBuf = target.components().skip(base_len).collect();
+        return Some(rel);
+    }
+    None
+}
+
+fn resolve_lexical_deepest(path: &Path) -> PathBuf {
+    let mut lexical = PathBuf::new();
+    for c in dunce::simplified(path).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = lexical.pop();
+            }
+            other => lexical.push(other),
+        }
+    }
+    for ancestor in lexical.ancestors() {
+        if let Ok(canon) = dunce::canonicalize(ancestor) {
+            return match lexical.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => canon.join(rest),
+                _ => canon,
+            };
+        }
+    }
+    lexical
+}
+
+fn check_session_confinement(
+    target: &Path,
+    allowed_roots: &[PathBuf],
+    data_canon: &Path,
+    allowed_data_subdirs: &[PathBuf],
+) -> ApiResult<()> {
+    let target_key = blirp_core::paths::path_key(target);
+    let data_key = blirp_core::paths::path_key(data_canon);
+    let in_allowed_data_subdir = allowed_data_subdirs
+        .iter()
+        .any(|sub| target_key.starts_with(blirp_core::paths::path_key(sub)));
+    if target_key.starts_with(&data_key) && !in_allowed_data_subdir {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_in_data_dir",
+            "blirp's own data folder is not served",
+        ));
+    }
+    let in_allowed_root = allowed_roots
+        .iter()
+        .any(|root| target_key.starts_with(blirp_core::paths::path_key(root)));
+    if !in_allowed_root {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_outside_root",
+            "path resolves outside the session or project roots",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve and confine a session-scoped file or directory path.
+///
+/// - When `raw_path` is `None` or empty, opens `session.cwd`.
+/// - Relative paths are resolved under `session.cwd`.
+/// - Local-absolute paths are canonicalized directly.
+/// - Canonical target must stay inside `session.cwd`, a local root of
+///   `session.project_id` on this machine, the project workspace dir, or
+///   this session's uploads dir, and must never enter `data_dir` outside
+///   this session's own uploads dir, this non-chat project's workspace dir,
+///   or this session's own worktree under `worktrees/`.
+pub(crate) fn resolve_session_path(
+    s: &SharedState,
+    session: &Session,
+    raw_path: Option<&str>,
+) -> ApiResult<(PathBuf, Option<String>)> {
+    if let Some(raw) = raw_path
+        && raw.contains('\0')
+    {
+        return Err(ApiError::bad_request("path contains a NUL byte"));
+    }
+    let trimmed = raw_path.map(str::trim).filter(|p| !p.is_empty());
+    let cwd_path = PathBuf::from(&session.cwd);
+    let candidate = match trimmed {
+        None => cwd_path.clone(),
+        Some(raw) => {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                if !blirp_core::paths::is_local_absolute(p) {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_root",
+                        "path must be a local disk path",
+                    ));
+                }
+                p.to_path_buf()
+            } else {
+                #[cfg(windows)]
+                if raw.starts_with("\\\\") || raw.starts_with("//") {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_root",
+                        "path must be a local disk path",
+                    ));
+                }
+                if p.components()
+                    .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+                {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_root",
+                        "path resolves outside the session or project roots",
+                    ));
+                }
+                cwd_path.join(p)
+            }
+        }
+    };
+
+    let data_canon =
+        dunce::canonicalize(s.paths.home()).unwrap_or_else(|_| s.paths.home().to_path_buf());
+    let worktrees_key = blirp_core::paths::path_key(&data_canon.join("worktrees"));
+    let is_chat_project = s
+        .store
+        .get_project(&session.project_id)?
+        .is_some_and(|p| p.chats);
+
+    let canonical_cwd = dunce::canonicalize(&cwd_path).ok();
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    let mut allowed_data_subdirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref c) = canonical_cwd {
+        allowed_roots.push(c.clone());
+        let cwd_key = blirp_core::paths::path_key(c);
+        if cwd_key.starts_with(&worktrees_key) && cwd_key != worktrees_key {
+            allowed_data_subdirs.push(c.clone());
+        }
+    }
+    for root in s.store.local_roots(&session.project_id, &s.machine.id)? {
+        if let Ok(c) = dunce::canonicalize(&root) {
+            allowed_roots.push(c);
+        }
+    }
+    if !is_chat_project
+        && let Ok(ws) = s.paths.workspace_dir(&session.project_id)
+        && let Ok(c) = dunce::canonicalize(&ws)
+    {
+        allowed_roots.push(c.clone());
+        allowed_data_subdirs.push(c);
+    }
+    if let Ok(up) = s.paths.session_uploads_dir(&session.id)
+        && let Ok(c) = dunce::canonicalize(&up)
+    {
+        allowed_roots.push(c.clone());
+        allowed_data_subdirs.push(c);
+    }
+
+    let target = match dunce::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let probe = resolve_lexical_deepest(&candidate);
+            check_session_confinement(&probe, &allowed_roots, &data_canon, &allowed_data_subdirs)?;
+            return Err(ApiError::not_found("path"));
+        }
+        Err(e) => return Err(ApiError::bad_request(format!("cannot access path: {e}"))),
+    };
+
+    check_session_confinement(&target, &allowed_roots, &data_canon, &allowed_data_subdirs)?;
+
+    let rel_path = canonical_cwd
+        .as_deref()
+        .and_then(|cwd| strip_prefix_ci(&target, cwd))
+        .map(|rel| rel_slash_string(&rel));
+
+    Ok((target, rel_path))
+}
+
+fn mtime_ms(m: &std::fs::Metadata) -> Option<i64> {
+    m.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+}
+
+fn read_session_file_inner(
+    s: &SharedState,
+    session: &Session,
+    raw_path: Option<&str>,
+) -> ApiResult<SessionFileResponse> {
+    let (target, rel_path) = resolve_session_path(s, session, raw_path)?;
+    if target.is_dir() {
+        let read = std::fs::read_dir(&target)
+            .map_err(|e| ApiError::bad_request(format!("cannot list directory: {e}")))?;
+        let mut entries = Vec::new();
+        for entry in read {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::debug!(error = %e, "skipping unreadable directory entry");
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok();
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_symlink() => FileKind::Symlink,
+                Ok(t) if t.is_dir() => FileKind::Dir,
+                Ok(t) if t.is_file() => FileKind::File,
+                _ => FileKind::Other,
+            };
+            let entry_path = match rel_path.as_deref() {
+                Some("") => name.clone(),
+                Some(rel) => format!("{rel}/{name}"),
+                None => entry.path().display().to_string(),
+            };
+            entries.push(FileEntry {
+                path: entry_path,
+                name,
+                kind,
+                size: meta
+                    .as_ref()
+                    .map_or(0, |m| i64::try_from(m.len()).unwrap_or(i64::MAX)),
+                modified_at: meta.as_ref().and_then(mtime_ms),
+            });
+        }
+        entries.sort_by(|a, b| {
+            (a.kind != FileKind::Dir)
+                .cmp(&(b.kind != FileKind::Dir))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        return Ok(SessionFileResponse {
+            kind: FileKind::Dir,
+            path: target.display().to_string(),
+            rel_path,
+            size: 0,
+            content: None,
+            entries,
+        });
+    }
+
+    let (content, size) = super::files::read_text(&target)?;
+    Ok(SessionFileResponse {
+        kind: FileKind::File,
+        path: target.display().to_string(),
+        rel_path,
+        size,
+        content: Some(content),
+        entries: Vec::new(),
+    })
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target has no parent directory",
+        )
+    })?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!(".{name}.blirp-tmp-{}", blirp_core::new_id()));
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(target)
+            .ok()
+            .map(|m| m.permissions().mode())
+    };
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        #[cfg(windows)]
+        if let Ok(mut perms) = std::fs::metadata(&tmp).map(|m| m.permissions())
+            && perms.readonly()
+        {
+            // Windows-only: clears FILE_ATTRIBUTE_READONLY so remove_file can unlink tmp.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&tmp, perms);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn save_session_file_inner(
+    s: &SharedState,
+    session: &Session,
+    body: &SaveSessionFileRequest,
+) -> ApiResult<SessionFileResponse> {
+    if body.path.trim().is_empty() {
+        return Err(ApiError::bad_request("path is required"));
+    }
+    if body.content.len() as u64 > super::files::MAX_FILE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "file is larger than 1 MiB",
+        ));
+    }
+    if body.content.as_bytes().contains(&0) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "binary_file",
+            "file content cannot contain NUL bytes",
+        ));
+    }
+    let (target, rel_path) = resolve_session_path(s, session, Some(&body.path))?;
+    let meta = std::fs::metadata(&target)
+        .map_err(|e| ApiError::bad_request(format!("cannot stat file: {e}")))?;
+    if !meta.is_file() {
+        return Err(ApiError::bad_request("path is not a regular file"));
+    }
+    write_file_atomic(&target, body.content.as_bytes())
+        .map_err(|e| ApiError::internal("writing file", e))?;
+    let size = i64::try_from(body.content.len()).unwrap_or(i64::MAX);
+    Ok(SessionFileResponse {
+        kind: FileKind::File,
+        path: target.display().to_string(),
+        rel_path,
+        size,
+        content: None,
+        entries: Vec::new(),
+    })
+}
+
+async fn get_session_file(
+    State(s): State<SharedState>,
+    FilesAccess(principal): FilesAccess,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<SessionFileQuery>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let mut path = format!("/api/sessions/{id}/file");
+        if let Some(ref p) = q.path
+            && let Ok(mut url) = reqwest::Url::parse(&format!("http://blirp.local{path}"))
+        {
+            url.query_pairs_mut().append_pair("path", p);
+            if let Some(qs) = url.query() {
+                path = format!("{path}?{qs}");
+            }
+        }
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let st = s.clone();
+    let raw_path = q.path;
+    let resp = blocking(move || {
+        let session = st
+            .store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        read_session_file_inner(&st, &session, raw_path.as_deref())
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+async fn save_session_file(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<SaveSessionFileRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/file");
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("serializing save file request", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::PUT,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+    let st = s.clone();
+    let resp = blocking(move || {
+        let session = st
+            .store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        save_session_file_inner(&st, &session, &body)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use blirp_core::config::Config;
+    use blirp_core::model::{Machine, MachineRole, SessionOrigin};
+    use blirp_core::paths::Paths;
+    use blirp_core::store::Store;
+
+    fn test_state_and_session() -> (tempfile::TempDir, SharedState, Session, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join(".blirp");
+        let cwd = dir.path().join("proj");
+        let extra_root = dir.path().join("proj-extra");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::create_dir_all(&extra_root).unwrap();
+        std::fs::write(data_dir.join("runtime.json"), r#"{"token":"secret"}"#).unwrap();
+        std::fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(cwd.join("README.md"), "# Hello\n").unwrap();
+        std::fs::write(extra_root.join("extra.txt"), "from extra root").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "top secret").unwrap();
+
+        let paths = Paths::at(&data_dir);
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let machine = Machine {
+            id: "m1".into(),
+            name: "test-machine".into(),
+            os: "test".into(),
+            role: MachineRole::Standalone,
+            last_seen: 0,
+            revoked: false,
+        };
+        store.upsert_machine(&machine).unwrap();
+        let project = store
+            .register_project("m1", &extra_root, Some("proj"))
+            .unwrap();
+        let session = Session {
+            id: "sess1".into(),
+            project_id: project.id,
+            machine_id: "m1".into(),
+            agent: "claude".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: cwd.display().to_string(),
+            title: None,
+            status: SessionStatus::Idle,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 0,
+            ended_at: None,
+            last_activity_at: 0,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Native,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        store.insert_session(&session).unwrap();
+
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(AppState::new(
+            paths,
+            store,
+            Config::default(),
+            machine,
+            "tok".into(),
+            47770,
+            rx,
+        ));
+        (dir, state, session, cwd, extra_root)
+    }
+
+    #[test]
+    fn resolve_session_path_enforces_confinement_and_data_dir_rules() {
+        let (dir, state, session, cwd, extra_root) = test_state_and_session();
+
+        // Empty/omitted resolves to session.cwd
+        let (p_none, rel_none) = resolve_session_path(&state, &session, None).unwrap();
+        assert_eq!(p_none, dunce::canonicalize(&cwd).unwrap());
+        assert_eq!(rel_none.as_deref(), Some(""));
+
+        // Relative file under cwd
+        let (p_rel, rel) = resolve_session_path(&state, &session, Some("src/main.rs")).unwrap();
+        assert_eq!(p_rel, dunce::canonicalize(cwd.join("src/main.rs")).unwrap());
+        assert_eq!(rel.as_deref(), Some("src/main.rs"));
+
+        // Local-absolute file under another project root on this machine
+        let extra_file = extra_root.join("extra.txt");
+        let (p_extra, rel_extra) =
+            resolve_session_path(&state, &session, Some(&extra_file.display().to_string()))
+                .unwrap();
+        assert_eq!(p_extra, dunce::canonicalize(&extra_file).unwrap());
+        assert_eq!(rel_extra, None);
+
+        // `..` escape is blocked
+        let err = resolve_session_path(&state, &session, Some("../outside.txt")).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_outside_root");
+
+        // Outside absolute path is blocked
+        let outside = dir.path().join("outside.txt");
+        let err = resolve_session_path(&state, &session, Some(&outside.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_outside_root");
+
+        // ~/.blirp/runtime.json is blocked with path_in_data_dir
+        let runtime = dir.path().join(".blirp/runtime.json");
+        let err = resolve_session_path(&state, &session, Some(&runtime.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+
+        // ~/.blirp/uploads/<session_id>/... is allowed
+        let upload_dir = state.paths.session_uploads_dir(&session.id).unwrap();
+        std::fs::create_dir_all(&upload_dir).unwrap();
+        let uploaded = upload_dir.join("notes.txt");
+        std::fs::write(&uploaded, "uploaded text").unwrap();
+        let (p_up, rel_up) =
+            resolve_session_path(&state, &session, Some(&uploaded.display().to_string())).unwrap();
+        assert_eq!(p_up, dunce::canonicalize(&uploaded).unwrap());
+        assert_eq!(rel_up, None);
+
+        // Another session's uploads dir is blocked with path_in_data_dir
+        let other_upload_dir = state.paths.session_uploads_dir("other-sess").unwrap();
+        std::fs::create_dir_all(&other_upload_dir).unwrap();
+        let other_file = other_upload_dir.join("secret.txt");
+        std::fs::write(&other_file, "nope").unwrap();
+        let err = resolve_session_path(&state, &session, Some(&other_file.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+    }
+
+    #[test]
+    fn data_dir_confinement_scopes_exemptions_when_cwd_is_home_ancestor() {
+        let (dir, state, mut session, _cwd, _extra_root) = test_state_and_session();
+        // Simulate a session whose cwd is $HOME (an ancestor of ~/.blirp).
+        session.cwd = dir.path().display().to_string();
+
+        // Own session uploads dir -> allowed
+        let own_upload_dir = state.paths.session_uploads_dir(&session.id).unwrap();
+        std::fs::create_dir_all(&own_upload_dir).unwrap();
+        let own_upload = own_upload_dir.join("ok.txt");
+        std::fs::write(&own_upload, "mine").unwrap();
+        let (resolved, _) =
+            resolve_session_path(&state, &session, Some(&own_upload.display().to_string()))
+                .unwrap();
+        assert_eq!(resolved, dunce::canonicalize(&own_upload).unwrap());
+
+        // Another session's uploads dir -> rejected with 403 path_in_data_dir
+        let other_upload_dir = state.paths.session_uploads_dir("other-session-id").unwrap();
+        std::fs::create_dir_all(&other_upload_dir).unwrap();
+        let other_upload = other_upload_dir.join("secret.txt");
+        std::fs::write(&other_upload, "not mine").unwrap();
+        let err = resolve_session_path(&state, &session, Some(&other_upload.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+
+        // Another project's workspace dir -> rejected with 403 path_in_data_dir
+        let other_ws_dir = state.paths.workspace_dir("other-project-id").unwrap();
+        std::fs::create_dir_all(&other_ws_dir).unwrap();
+        let other_ws = other_ws_dir.join("secret.txt");
+        std::fs::write(&other_ws, "other project").unwrap();
+        let err = resolve_session_path(&state, &session, Some(&other_ws.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+
+        // Own project's workspace dir (non-chat project) -> allowed
+        let own_ws_dir = state.paths.workspace_dir(&session.project_id).unwrap();
+        std::fs::create_dir_all(&own_ws_dir).unwrap();
+        let own_ws = own_ws_dir.join("ok.txt");
+        std::fs::write(&own_ws, "own project").unwrap();
+        let (resolved, _) =
+            resolve_session_path(&state, &session, Some(&own_ws.display().to_string())).unwrap();
+        assert_eq!(resolved, dunce::canonicalize(&own_ws).unwrap());
+
+        // Another session's worktree -> rejected with 403 path_in_data_dir
+        let other_wt_dir = state.paths.worktrees_dir().join("other-wt");
+        std::fs::create_dir_all(&other_wt_dir).unwrap();
+        let other_wt = other_wt_dir.join("secret.txt");
+        std::fs::write(&other_wt, "other wt").unwrap();
+        let err = resolve_session_path(&state, &session, Some(&other_wt.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+
+        // Session whose cwd IS its own worktree -> own worktree allowed, other worktree blocked
+        let own_wt_dir = state.paths.worktrees_dir().join("own-wt");
+        std::fs::create_dir_all(&own_wt_dir).unwrap();
+        let own_wt_file = own_wt_dir.join("ok.txt");
+        std::fs::write(&own_wt_file, "own wt").unwrap();
+        session.cwd = own_wt_dir.display().to_string();
+        let (resolved, _) =
+            resolve_session_path(&state, &session, Some(&own_wt_file.display().to_string()))
+                .unwrap();
+        assert_eq!(resolved, dunce::canonicalize(&own_wt_file).unwrap());
+        let err = resolve_session_path(&state, &session, Some(&other_wt.display().to_string()))
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+    }
+
+    #[test]
+    fn session_file_read_save_roundtrip_and_rejections() {
+        let (dir, state, session, cwd, _extra_root) = test_state_and_session();
+
+        // Directory listing sorts dirs first
+        let listing = read_session_file_inner(&state, &session, None).unwrap();
+        assert_eq!(listing.kind, FileKind::Dir);
+        assert_eq!(listing.content, None);
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(listing.entries[0].name, "src");
+        assert_eq!(listing.entries[0].kind, FileKind::Dir);
+        assert_eq!(listing.entries[0].path, "src");
+        assert_eq!(listing.entries[1].name, "README.md");
+        assert_eq!(listing.entries[1].kind, FileKind::File);
+
+        // File read + save roundtrip
+        let file = read_session_file_inner(&state, &session, Some("src/main.rs")).unwrap();
+        assert_eq!(file.kind, FileKind::File);
+        assert_eq!(file.rel_path.as_deref(), Some("src/main.rs"));
+        assert_eq!(file.content.as_deref(), Some("fn main() {}\n"));
+
+        let saved = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: "src/main.rs".into(),
+                content: "fn main() { println!(\"hi\"); }\n".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.kind, FileKind::File);
+        assert_eq!(saved.content, None);
+        assert_eq!(saved.size, "fn main() { println!(\"hi\"); }\n".len() as i64);
+
+        let reread = read_session_file_inner(&state, &session, Some("src/main.rs")).unwrap();
+        assert_eq!(
+            reread.content.as_deref(),
+            Some("fn main() { println!(\"hi\"); }\n")
+        );
+
+        // Reject binary file on read
+        let bin = cwd.join("data.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+        let err = read_session_file_inner(&state, &session, Some("data.bin")).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(err.code, "binary_file");
+
+        // Reject oversized file on read
+        let big = cwd.join("big.txt");
+        std::fs::write(
+            &big,
+            vec![b'a'; super::super::files::MAX_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = read_session_file_inner(&state, &session, Some("big.txt")).unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "file_too_large");
+
+        // Reject NUL bytes on save
+        let err = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: "src/main.rs".into(),
+                content: "bad\0content".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(err.code, "binary_file");
+
+        // Reject oversized content on save
+        let err = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: "src/main.rs".into(),
+                content: "a".repeat(super::super::files::MAX_FILE_BYTES as usize + 1),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "file_too_large");
+
+        // Reject outside-root writes
+        let outside = dir.path().join("outside.txt");
+        let err = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: outside.display().to_string(),
+                content: "hacked".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_outside_root");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "top secret");
+
+        // Reject writing to a directory
+        let err = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: "src".into(),
+                content: "nope".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
 }

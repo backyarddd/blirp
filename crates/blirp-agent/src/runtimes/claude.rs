@@ -1000,27 +1000,53 @@ fn parse_control_request(val: &JsonValue) -> ClaudeControlRequest {
             .and_then(JsonValue::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| request_id.clone());
-        let command_or_path = extract_command_or_path(&input);
-        let summary = req_obj
-            .get("decision_reason")
-            .or_else(|| req_obj.get("description"))
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| truncate_summary(s, 200))
-            .unwrap_or_else(|| match &command_or_path {
-                Some(target) => format!("{tool_name}: {}", truncate_summary(target, 160)),
-                None => format!("Approve {tool_name}"),
-            });
-        let risk = classify_risk(&tool_name, command_or_path.as_deref());
-        Some(PendingApproval {
-            request_id: request_id.clone(),
-            call_id,
-            tool: tool_name.clone(),
-            summary,
-            command_or_path,
-            risk,
-            created_at: blirp_core::now_ms(),
-        })
+        if tool_name == "AskUserQuestion" {
+            let questions = crate::tools::parse_user_questions(&input);
+            let summary = if !questions.is_empty() {
+                crate::tools::summarize_user_questions(&questions)
+            } else {
+                req_obj
+                    .get("decision_reason")
+                    .or_else(|| req_obj.get("description"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| truncate_summary(s, 200))
+                    .unwrap_or_else(|| "Claude has a question".to_string())
+            };
+            Some(PendingApproval {
+                request_id: request_id.clone(),
+                call_id,
+                tool: "ask_user".to_string(),
+                summary,
+                command_or_path: None,
+                risk: blirp_core::model::RiskLevel::Low,
+                created_at: blirp_core::now_ms(),
+                questions,
+            })
+        } else {
+            let command_or_path = extract_command_or_path(&input);
+            let summary = req_obj
+                .get("decision_reason")
+                .or_else(|| req_obj.get("description"))
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| truncate_summary(s, 200))
+                .unwrap_or_else(|| match &command_or_path {
+                    Some(target) => format!("{tool_name}: {}", truncate_summary(target, 160)),
+                    None => format!("Approve {tool_name}"),
+                });
+            let risk = classify_risk(&tool_name, command_or_path.as_deref());
+            Some(PendingApproval {
+                request_id: request_id.clone(),
+                call_id,
+                tool: tool_name.clone(),
+                summary,
+                command_or_path,
+                risk,
+                created_at: blirp_core::now_ms(),
+                questions: Vec::new(),
+            })
+        }
     } else {
         None
     };
@@ -2271,5 +2297,60 @@ mod tests {
                 ok: Some(true),
             }]
         );
+    }
+
+    #[test]
+    fn parse_control_request_maps_ask_user_question() {
+        let val = json!({
+            "type": "control_request",
+            "request_id": "req_ask_1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "toolu_ask_1",
+                "input": {
+                    "questions": [
+                        {
+                            "question": "Which auth provider should we use?",
+                            "header": "Auth",
+                            "options": [
+                                { "label": "Clerk", "description": "Managed auth" },
+                                { "label": "Better Auth", "description": "Self-hosted" }
+                            ],
+                            "multiSelect": false
+                        },
+                        {
+                            "question": "Which targets?",
+                            "options": ["Web", "Desktop"],
+                            "multiSelect": true
+                        }
+                    ]
+                }
+            }
+        });
+
+        let ctrl = parse_control_request(&val);
+        assert_eq!(ctrl.request_id, "req_ask_1");
+        assert_eq!(ctrl.tool_name, "AskUserQuestion");
+        let pending = ctrl.pending.expect("pending approval");
+        assert_eq!(pending.tool, "ask_user");
+        assert_eq!(pending.call_id, "toolu_ask_1");
+        assert_eq!(pending.risk, RiskLevel::Low);
+        assert_eq!(pending.command_or_path, None);
+        assert_eq!(pending.questions.len(), 2);
+        assert_eq!(
+            pending.questions[0].question,
+            "Which auth provider should we use?"
+        );
+        assert_eq!(pending.questions[0].header.as_deref(), Some("Auth"));
+        assert!(!pending.questions[0].multi_select);
+        assert_eq!(pending.questions[0].options.len(), 2);
+        assert_eq!(pending.questions[0].options[0].label, "Clerk");
+        assert_eq!(
+            pending.questions[0].options[0].description.as_deref(),
+            Some("Managed auth")
+        );
+        assert!(pending.questions[1].multi_select);
+        assert_eq!(pending.questions[1].options[1].label, "Desktop");
     }
 }

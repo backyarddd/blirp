@@ -550,6 +550,32 @@ export type FileContent = { root: string, path: string, size: number,
  */
 content: string, };
 
+/**
+ * `GET /api/sessions/:id/file` and `PUT /api/sessions/:id/file` response.
+ */
+export type SessionFileResponse = { kind: FileKind, 
+/**
+ * Canonical absolute path on the session's machine.
+ */
+path: string, 
+/**
+ * Path relative to `session.cwd` (`/`-separated), null when outside `session.cwd`.
+ */
+rel_path: string | null, size: number, 
+/**
+ * UTF-8 file text on `GET` for a regular file; null for directories and `PUT` responses.
+ */
+content: string | null, 
+/**
+ * Sorted directory entries (directories first) when `kind == dir`.
+ */
+entries: Array<FileEntry>, };
+
+/**
+ * `PUT /api/sessions/:id/file`: overwrite an existing UTF-8 text file in session scope.
+ */
+export type SaveSessionFileRequest = { path: string, content: string, };
+
 export type SessionsPage = { items: Array<Session>, 
 /**
  * Pass as `cursor` to fetch the next page; null on the last page.
@@ -737,7 +763,7 @@ force?: boolean, };
  */
 export type OpenTarget = "folder" | "editor";
 
-export type OpenSession = { target: OpenTarget, };
+export type OpenSession = { target: OpenTarget, path?: string, line?: number, };
 
 /**
  * `POST /api/projects/:id/open`: show one of the project's folders on this
@@ -1346,7 +1372,11 @@ export type DiffHunk = { old_start: number, old_lines: number, new_start: number
 
 export type BoardItem = { id: string, title: string, status: BoardStatus, };
 
-export type PendingApproval = { request_id: string, call_id: string, tool: string, summary: string, command_or_path: string | null, risk: RiskLevel, created_at: number, };
+export type UserQuestionOption = { label: string, description: string | null, };
+
+export type UserQuestion = { question: string, header: string | null, options: Array<UserQuestionOption>, multi_select: boolean, };
+
+export type PendingApproval = { request_id: string, call_id: string, tool: string, summary: string, command_or_path: string | null, risk: RiskLevel, created_at: number, questions?: Array<UserQuestion>, };
 
 export type HarnessCheckpoint = { id: string, session_id: string, turn_seq: number, path: string, created_at: number, existed_before: boolean, };
 

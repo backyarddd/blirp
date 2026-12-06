@@ -1034,6 +1034,29 @@ pub struct FileContent {
     pub content: String,
 }
 
+/// `GET /api/sessions/:id/file` and `PUT /api/sessions/:id/file` response.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionFileResponse {
+    pub kind: FileKind,
+    /// Canonical absolute path on the session's machine.
+    pub path: String,
+    /// Path relative to `session.cwd` (`/`-separated), null when outside `session.cwd`.
+    pub rel_path: Option<String>,
+    pub size: i64,
+    /// UTF-8 file text on `GET` for a regular file; null for directories and `PUT` responses.
+    pub content: Option<String>,
+    /// Sorted directory entries (directories first) when `kind == dir`.
+    pub entries: Vec<FileEntry>,
+}
+
+/// `PUT /api/sessions/:id/file`: overwrite an existing UTF-8 text file in session scope.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SaveSessionFileRequest {
+    pub path: String,
+    pub content: String,
+}
+
 /// `GET /api/machines/:id/dirs`: folders on a machine, for picking where a
 /// session runs. Only directories are listed, never file names or contents,
 /// and only inside that machine's user home.
@@ -1237,6 +1260,12 @@ pub enum OpenTarget {
 #[serde(deny_unknown_fields)]
 pub struct OpenSession {
     pub target: OpenTarget,
+    #[serde(default)]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub line: Option<u32>,
 }
 
 /// `POST /api/projects/:id/open`: show one of the project's folders on this
@@ -2103,6 +2132,24 @@ pub struct BoardItem {
     pub status: BoardStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UserQuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UserQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub options: Vec<UserQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct PendingApproval {
     pub request_id: String,
@@ -2112,6 +2159,8 @@ pub struct PendingApproval {
     pub command_or_path: Option<String>,
     pub risk: RiskLevel,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<UserQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2658,7 +2707,7 @@ mod tests {
             ErrorBody, ErrorDetail, Health, UpdateStatus, UpdateOutcome, LocalBuildStatus, SetLocalBuildPathRequest, ProjectPathInfo, ProjectSummary, CreateProject,
             PatchProject, MergeProject, AddProjectFolder, RemoveProjectFolder, MoveSession, ProjectMemory, PutBrief, RevertBrief, CreateRecord,
             PatchRecord, CreateWikiPage, PutWikiPage, RenameWikiPage, CreateResource, PatchResource,
-            GitStatusEntry, GitStatus, GitDiff, FileEntry, DirListing, FileContent, SessionsPage, SessionDetail,
+            GitStatusEntry, GitStatus, GitDiff, FileEntry, DirListing, FileContent, SessionFileResponse, SaveSessionFileRequest, SessionsPage, SessionDetail,
             LaunchSession, PatchSession, RemoveWorktree, OpenTarget, OpenSession, OpenProject, UploadedFile, EventsPage, SearchHit, SearchResults, AgentInfo,
             AgentIntegration, AgentAuth, AgentToken, SetAgentToken, MachineDirs, MachineDir, CloneRepo, CloneJob, Injection, SummaryItem, DistillFailure, SessionSummary,
             SettingsView, SettingsPatch, Capabilities, DistillStatus, DistillPause, SummarizerPick, SummarizerFallback, SyncStatus, SyncInvite, JoinHub, JoinPreviewRequest, JoinPreview, LeftHub, WsTicketRequest, WsTicket, BrowserInvite, PatchDevice,
@@ -2668,7 +2717,7 @@ mod tests {
             DiffLineKind, BoardStatus, PromptQueueMode, ModelPricing, ModelSpec, ProviderInfo,
             McpServerStatus, McpToolInfo, SessionMcpServer, SessionMcpOverview,
             ProvidersOverview, SetProviderSecret, OAuthStartResponse,
-            DiffLine, DiffHunk, BoardItem, PendingApproval, HarnessCheckpoint,
+            DiffLine, DiffHunk, BoardItem, UserQuestionOption, UserQuestion, PendingApproval, HarnessCheckpoint,
             SessionDiffFile, SessionDiff, RevertCheckpointRequest, RevertCheckpointResponse,
             HarnessEvent, SequencedHarnessEvent, HarnessServerMessage, HarnessClientMessage,
             SessionLoop, HookOverviewItem, SessionHooksOverview, SaveHooksRequest,
