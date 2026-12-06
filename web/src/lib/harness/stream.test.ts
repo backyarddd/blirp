@@ -62,6 +62,11 @@ vi.mock('../api/client', () => ({
   socketUrl: async (path: string) => `ws://127.0.0.1${path}`,
 }));
 
+const untrackSpy = vi.hoisted(() => vi.fn(<T>(fn: () => T): T => fn()));
+vi.mock('svelte', () => ({
+  untrack: untrackSpy,
+}));
+
 const toastMock = vi.hoisted(() => vi.fn());
 vi.mock('../app.svelte', () => ({
   app: {
@@ -208,6 +213,7 @@ describe('HarnessStreamStore', () => {
   beforeEach(() => {
     FakeWebSocket.instances = [];
     toastMock.mockReset();
+    untrackSpy.mockClear();
   });
 
   afterEach(() => {
@@ -1646,6 +1652,182 @@ describe('HarnessStreamStore', () => {
 
     expect(usageStore.quotaForProvider('claude')).toEqual(quota);
     expect(usageStore.quotaForProvider('claude_code')).toEqual(quota);
+
+    store.dispose();
+  });
+
+  it('reconnects cleanly and sends prompts after resuming an exited session', async () => {
+    const detached = makeSession({ status: 'detached' });
+    const { store, ws: ws1 } = await openStore(detached);
+
+    ws1.receive({
+      type: 'snapshot',
+      session: detached,
+      board: [],
+      pending_approvals: [],
+      events: [],
+      last_seq: 3,
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+    });
+    ws1.receive({ type: 'exit', status: 'detached' });
+    ws1.close();
+    expect(store.conn).toBe('exited');
+
+    store.updateSessionMeta(makeSession({ status: 'idle' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1]!;
+    expect(ws2.url).toBe('ws://127.0.0.1/api/sessions/sess-1/ws');
+
+    ws2.open();
+    expect(store.conn).toBe('open');
+    expect(store.sendPrompt('hello after resume')).toBe(true);
+    expect(ws2.sent).toHaveLength(1);
+    expect(JSON.parse(ws2.sent[0]!)).toMatchObject({
+      type: 'send_prompt',
+      text: 'hello after resume',
+    });
+    expect(toastMock).not.toHaveBeenCalled();
+
+    store.dispose();
+  });
+
+  it('replaces an in-flight historical socket and ignores its late exit when resumed quickly', async () => {
+    const { store, ws: ws1 } = await openStore(makeSession({ status: 'detached' }));
+
+    store.updateSessionMeta(makeSession({ status: 'idle' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1]!;
+
+    ws1.receive({ type: 'exit', status: 'detached' });
+    expect(store.status).toBe('idle');
+    expect(store.conn).not.toBe('exited');
+
+    ws2.open();
+    expect(store.conn).toBe('open');
+    expect(store.sendPrompt('hi')).toBe(true);
+
+    store.dispose();
+  });
+
+  it('resets lastSeq across stop and resume so lower reconstructed sequences are not dropped', async () => {
+    const idleSession = makeSession({ status: 'idle' });
+    const { store, ws: ws1 } = await openStore(idleSession);
+
+    ws1.receive({
+      type: 'snapshot',
+      session: idleSession,
+      board: [],
+      pending_approvals: [],
+      events: [],
+      last_seq: 50,
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+    });
+    ws1.receive({ type: 'exit', status: 'detached' });
+    ws1.close();
+
+    store.updateSessionMeta(makeSession({ status: 'detached' }));
+    store.updateSessionMeta(makeSession({ status: 'idle' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1]!;
+    expect(ws2.url).toBe('ws://127.0.0.1/api/sessions/sess-1/ws');
+
+    ws2.open();
+    ws2.receive({
+      type: 'snapshot',
+      session: makeSession({ status: 'idle' }),
+      board: [],
+      pending_approvals: [],
+      events: [],
+      last_seq: 2,
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+    });
+    ws2.receive({
+      type: 'event',
+      entry: seqEvent(3, 2000, {
+        type: 'text_delta',
+        turn_id: 't2',
+        text: 'resumed reply',
+      }),
+    });
+
+    expect(store.items).toContainEqual(
+      expect.objectContaining({
+        kind: 'assistant',
+        text: 'resumed reply',
+      }),
+    );
+
+    store.dispose();
+  });
+
+  it('does not double-connect on initial mount or reconnect on non-live metadata updates', async () => {
+    const store = new HarnessStreamStore(makeSession({ status: 'idle' }));
+    store.updateSessionMeta(makeSession({ status: 'idle' }));
+    store.connect();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+
+    store.updateSessionMeta(makeSession({ status: 'working' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    ws1.receive({ type: 'exit', status: 'detached' });
+    ws1.close();
+    expect(store.conn).toBe('exited');
+
+    store.updateSessionMeta(makeSession({ status: 'detached', title: 'Renamed' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    store.dispose();
+  });
+
+  it('wraps updateSessionMeta state reads in svelte untrack to prevent $effect feedback loops', async () => {
+    const { store, ws: ws1 } = await openStore(makeSession({ status: 'idle' }));
+    untrackSpy.mockClear();
+
+    store.updateSessionMeta(makeSession({ status: 'working' }));
+    expect(untrackSpy).toHaveBeenCalledTimes(1);
+
+    ws1.receive({ type: 'exit', status: 'detached' });
+    ws1.close();
+    expect(store.conn).toBe('exited');
+    untrackSpy.mockClear();
+
+    store.updateSessionMeta(makeSession({ status: 'idle' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(untrackSpy).toHaveBeenCalledTimes(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const ws2 = FakeWebSocket.instances[1];
+    if (!ws2) throw new Error('expected reconnect FakeWebSocket');
+    ws2.open();
+    expect(store.conn).toBe('open');
+
+    store.updateSessionMeta(makeSession({ id: 'other-session', status: 'idle' }));
+    expect(untrackSpy).toHaveBeenCalledTimes(1);
 
     store.dispose();
   });

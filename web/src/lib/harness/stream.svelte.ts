@@ -1,3 +1,4 @@
+import { untrack } from 'svelte';
 import { harnessWsPath, socketUrl } from '../api/client';
 import type {
   ApprovalDecision,
@@ -429,6 +430,7 @@ export class HarnessStreamStore {
   #attempt = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
+  #started = false;
   #gen = 0;
   #toolIndexByCall = new Map<string, number>();
   #auditIndexByCall = new Map<string, number>();
@@ -520,26 +522,35 @@ export class HarnessStreamStore {
   /** Called when the global `app.sessions` store receives an updated Session row. */
   updateSessionMeta(s: Session): void {
     if (s.id !== this.sessionId) return;
-    this.session = s;
-    if (!this.hasSnapshot || this.conn !== 'open') {
-      this.#syncFromSession(s);
-    } else {
-      // Keep status/title/branch synchronized even between turn events.
-      this.status = s.status;
-      if (!isLive(s.status)) {
-        this.activeTurnId = null;
-        this.turnStartedAt = null;
+    untrack(() => {
+      const wasLive = isLive(this.status);
+      const nowLive = isLive(s.status);
+      this.session = s;
+      if (!this.hasSnapshot || this.conn !== 'open') {
+        this.#syncFromSession(s);
+      } else {
+        // Keep status/title/branch synchronized even between turn events.
+        this.status = s.status;
+        if (!nowLive) {
+          this.activeTurnId = null;
+          this.turnStartedAt = null;
+        }
       }
-    }
+      if (this.#started && !this.#disposed && nowLive && (!wasLive || this.conn === 'exited')) {
+        this.#reconnectFresh();
+      }
+    });
   }
 
   connect(): void {
     if (this.#disposed) return;
+    this.#started = true;
     this.#connectInternal();
   }
 
   dispose(): void {
     this.#disposed = true;
+    this.#started = false;
     this.#gen++;
     clearTimeout(this.#timer);
     if (this.#ws) {
@@ -547,6 +558,19 @@ export class HarnessStreamStore {
       this.#ws = null;
     }
     this.conn = 'closed';
+  }
+
+  #reconnectFresh(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (this.#ws) {
+      const old = this.#ws;
+      this.#ws = null;
+      old.close(1000);
+    }
+    this.#lastSeq = 0;
+    this.#attempt = 0;
+    this.#connectInternal();
   }
 
   #connectInternal(): void {

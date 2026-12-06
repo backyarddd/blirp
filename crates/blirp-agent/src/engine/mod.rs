@@ -663,6 +663,9 @@ impl LiveHarnessSession {
     pub fn replay_since(&self, after_seq: i64) -> HarnessServerMessage {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let last_seq = st.next_seq.saturating_sub(1);
+        if after_seq > last_seq {
+            return HarnessServerMessage::LagReset;
+        }
         if let Some(first) = st.ring.front()
             && after_seq > 0
             && after_seq + 1 < first.seq
@@ -3789,6 +3792,57 @@ mod tests {
         assert_eq!(replay_events[0].seq, 4_999);
         assert_eq!(replay_events[1].seq, 5_000);
         assert_eq!(replay_events[2].seq, 5_001);
+    }
+
+    #[tokio::test]
+    async fn replay_since_returns_lag_reset_when_after_seq_exceeds_last_seq() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+
+        assert!(matches!(
+            live.replay_since(5),
+            HarnessServerMessage::LagReset
+        ));
+        assert!(matches!(
+            live.replay_since(0),
+            HarnessServerMessage::Replay {
+                ref events,
+                last_seq: 0,
+            } if events.is_empty()
+        ));
+
+        let first = live.emit(HarnessEvent::TextDelta {
+            turn_id: "t1".into(),
+            text: "one".into(),
+        });
+        let second = live.emit(HarnessEvent::TextDelta {
+            turn_id: "t1".into(),
+            text: "two".into(),
+        });
+        assert_eq!(first.seq, 1);
+        assert_eq!(second.seq, 2);
+
+        assert!(matches!(
+            live.replay_since(50),
+            HarnessServerMessage::LagReset
+        ));
+        assert!(matches!(
+            live.replay_since(2),
+            HarnessServerMessage::Replay {
+                ref events,
+                last_seq: 2,
+            } if events.is_empty()
+        ));
+        assert!(matches!(
+            live.replay_since(1),
+            HarnessServerMessage::Replay {
+                ref events,
+                last_seq: 2,
+            } if events.len() == 1 && events[0].seq == 2
+        ));
     }
 
     #[tokio::test]
