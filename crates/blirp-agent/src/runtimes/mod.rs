@@ -25,7 +25,7 @@ use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, EngineKind, HarnessEvent, ModelPricing, ModelSpec,
     PendingApproval, PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, ProviderQuota,
-    RiskLevel, StopReason, ToolCategory,
+    RiskLevel, SessionStatus, StopReason, ToolCategory,
 };
 use blirp_core::paths::Paths;
 use blirp_core::proc_tree::ProcessTree;
@@ -75,7 +75,42 @@ pub enum RuntimeError {
     Cancelled,
 }
 
+/// Lifecycle action routed from an external CLI runtime (such as Claude Code
+/// `parent_tool_use_id` subagent streams) into a real child `Session` +
+/// `LiveHarnessSession`.
 #[derive(Debug, Clone)]
+pub enum ExternalSubagentAction {
+    Start {
+        call_id: String,
+        description: String,
+        agent_type: String,
+        prompt: String,
+        model_id: Option<String>,
+    },
+    Event {
+        call_id: String,
+        event: HarnessEvent,
+    },
+    Progress {
+        call_id: String,
+        tokens_used: Option<i64>,
+        tool_uses: Option<u32>,
+    },
+    Finish {
+        call_id: String,
+        status: SessionStatus,
+        summary: Option<String>,
+        tokens_used: Option<i64>,
+        tool_uses: Option<u32>,
+    },
+}
+
+pub type ExternalSubagentCallback = Arc<dyn Fn(ExternalSubagentAction) + Send + Sync>;
+
+/// Snapshot reader returning the session's live task board from blirp's store.
+pub type BoardReader = Arc<dyn Fn() -> Vec<blirp_core::model::BoardItem> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct RuntimeTurnRequest {
     pub session_id: String,
     pub turn_id: String,
@@ -91,6 +126,36 @@ pub struct RuntimeTurnRequest {
     pub blirp_home: PathBuf,
     pub quota: Option<crate::quota::QuotaTracker>,
     pub steer: Option<RuntimeSteerQueue>,
+    pub external_subagent: Option<ExternalSubagentCallback>,
+    /// Lossless blirp handoff summary injected automatically if an external CLI
+    /// fails to resume its prior `external_session_id` and falls back to a fresh session.
+    pub resume_handoff: Option<String>,
+    /// Live reader for blirp's session task board, used to keep mid-turn steers anchored.
+    pub board_reader: Option<BoardReader>,
+}
+
+impl std::fmt::Debug for RuntimeTurnRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeTurnRequest")
+            .field("session_id", &self.session_id)
+            .field("turn_id", &self.turn_id)
+            .field("cwd", &self.cwd)
+            .field("prompt", &self.prompt)
+            .field("system_prompt", &self.system_prompt)
+            .field("model_id", &self.model_id)
+            .field("effort", &self.effort)
+            .field("permission_mode", &self.permission_mode)
+            .field("external_session_id", &self.external_session_id)
+            .field("extra_env", &self.extra_env)
+            .field("attachments", &self.attachments)
+            .field("blirp_home", &self.blirp_home)
+            .field("quota", &self.quota)
+            .field("steer", &self.steer)
+            .field("external_subagent", &self.external_subagent.is_some())
+            .field("resume_handoff", &self.resume_handoff.is_some())
+            .field("board_reader", &self.board_reader.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +164,7 @@ pub struct RuntimeTurnResult {
     pub final_text: String,
     pub stop_reason: StopReason,
     pub quota_updates: Vec<ProviderQuota>,
+    pub discovered_commands: Vec<blirp_core::model::CustomCommandItem>,
 }
 
 /// Result of a manual compaction performed directly by an external CLI runtime.
@@ -616,17 +682,9 @@ pub(crate) fn format_prompt_with_attachments(prompt: &str, attachments: &[String
 
 /// Classify a runtime tool name into a canonical `ToolCategory`.
 pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
-    let lower = name.to_ascii_lowercase();
+    let lower = name.trim().to_ascii_lowercase();
     if lower.starts_with("mcp__") || lower.contains("mcp") {
         return ToolCategory::Mcp;
-    }
-    if lower.contains("subagent")
-        || lower == "agent"
-        || lower == "task"
-        || lower == "invoke_subagent"
-        || lower == "spawn_subagent"
-    {
-        return ToolCategory::Agent;
     }
     if lower.contains("todo") || lower.contains("plan") {
         return ToolCategory::Plan;
@@ -661,7 +719,10 @@ pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
     {
         return ToolCategory::Search;
     }
-    if lower.contains("agent") || lower.contains("task") {
+    if matches!(
+        lower.as_str(),
+        "spawn_agent" | "spawn_subagent" | "invoke_subagent" | "agent" | "task"
+    ) {
         return ToolCategory::Agent;
     }
     ToolCategory::Shell
@@ -1821,6 +1882,7 @@ pub async fn compact_runtime_session(
     model_id: Option<&str>,
     focus: Option<&str>,
     prior_context_used: i64,
+    extra_env: &[(String, String)],
     quota: Option<crate::quota::QuotaTracker>,
     cancel: CancellationToken,
 ) -> Result<Option<RuntimeCompactResult>, RuntimeError> {
@@ -1835,6 +1897,7 @@ pub async fn compact_runtime_session(
             model_id,
             focus,
             prior_context_used,
+            extra_env,
             quota,
             cancel,
         )
@@ -2001,6 +2064,40 @@ mod tests {
         assert_eq!(classify_risk("Read", Some("src/main.rs")), RiskLevel::Low);
         assert_eq!(classify_risk("Edit", Some(".git/config")), RiskLevel::High);
         assert_eq!(classify_risk("Edit", Some("src/lib.rs")), RiskLevel::Medium);
+    }
+
+    #[test]
+    fn classify_tool_category_does_not_mark_agent_paths_as_agent() {
+        assert_eq!(
+            classify_tool_category("Read crates/blirp-agent/src/quota.rs"),
+            ToolCategory::Read
+        );
+        assert_eq!(
+            classify_tool_category("Read crates/blirp-agent/src/subagent.rs"),
+            ToolCategory::Read
+        );
+        assert_eq!(
+            classify_tool_category("Grep subagent crates/blirp-agent"),
+            ToolCategory::Search
+        );
+        assert_eq!(
+            classify_tool_category("Edit crates/blirp-agent/src/lib.rs"),
+            ToolCategory::Edit
+        );
+        assert_ne!(classify_tool_category("manage_task"), ToolCategory::Agent);
+        assert_ne!(classify_tool_category("agent_status"), ToolCategory::Agent);
+
+        assert_eq!(classify_tool_category("spawn_agent"), ToolCategory::Agent);
+        assert_eq!(
+            classify_tool_category("spawn_subagent"),
+            ToolCategory::Agent
+        );
+        assert_eq!(
+            classify_tool_category("invoke_subagent"),
+            ToolCategory::Agent
+        );
+        assert_eq!(classify_tool_category("Agent"), ToolCategory::Agent);
+        assert_eq!(classify_tool_category("Task"), ToolCategory::Agent);
     }
 
     #[test]

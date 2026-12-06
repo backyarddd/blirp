@@ -151,7 +151,15 @@ cache_read_tokens: number,
 /**
  * Cumulative prompt-cache creation/write tokens across this session.
  */
-cache_write_tokens: number, };
+cache_write_tokens: number, 
+/**
+ * Parent tool call ID that spawned this child subagent session, if any.
+ */
+spawned_by_tool_call_id?: string, 
+/**
+ * Subagent type for child sessions (e.g. `research`, `coder`, `reviewer`, `general`).
+ */
+agent_type?: string, };
 
 export type Event = { session_id: string, seq: number, ts: number, kind: EventKind, 
 /**
@@ -667,7 +675,15 @@ cache_read_tokens: number,
 /**
  * Cumulative prompt-cache creation/write tokens across this session.
  */
-cache_write_tokens: number, };
+cache_write_tokens: number, 
+/**
+ * Parent tool call ID that spawned this child subagent session, if any.
+ */
+spawned_by_tool_call_id?: string, 
+/**
+ * Subagent type for child sessions (e.g. `research`, `coder`, `reviewer`, `general`).
+ */
+agent_type?: string, };
 
 export type LaunchSession = { 
 /**
@@ -1391,12 +1407,12 @@ export type RevertCheckpointResponse = { checkpoint_id: string, path: string, re
 /**
  * Structured live event emitted by both `NativeEngine` and `RuntimeEngine`.
  */
-export type HarnessEvent = { "type": "user_message", turn_id: string, turn_seq: number | null, text: string, attachments: Array<string>, } | { "type": "turn_started", turn_id: string, provider_id: string, model_id: string, effort: EffortLevel, } | { "type": "thinking_delta", turn_id: string, text: string, } | { "type": "thinking_done", turn_id: string, duration_ms: number, } | { "type": "text_delta", turn_id: string, text: string, } | { "type": "tool_call_started", turn_id: string, call_id: string, name: string, category: ToolCategory, input_preview: JsonValue, } | { "type": "tool_output_delta", turn_id: string, call_id: string, stream: OutputStream, chunk: string, } | { "type": "file_diff", turn_id: string, call_id: string, path: string, hunks: Array<DiffHunk>, checkpoint_id: string, lines_added: number, lines_removed: number, } | { "type": "tool_call_finished", turn_id: string, call_id: string, ok: boolean, duration_ms: number, summary: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", request_id: string, decision: ApprovalDecision, } | { "type": "usage_updated", turn_id: string, tokens_in: number, tokens_out: number, cache_read: number, cache_write: number, context_used: number, context_limit: number, cost_usd: number, } | { "type": "board_updated", items: Array<BoardItem>, } | { "type": "queue_updated", queued_prompts: Array<string>, } | { "type": "loops_updated", loops: Array<SessionLoop>, } | { "type": "hook_executed", event: string, tool?: string | null, command: string, blocked: boolean, output?: string | null, duration_ms: number, } | { "type": "subagent_spawned", child_session_id: string, role: string, status: SessionStatus, call_id?: string | null, } | { "type": "subagent_event", call_id: string, kind: string, text: string, tool_name?: string | null, ok?: boolean | null, } | { "type": "quota_updated", quota: ProviderQuota, } | { "type": "model_switched", from_provider: string, from_model: string, to_provider: string, to_model: string, mode: SwitchMode, to_context_limit: number, } | { "type": "permission_mode_changed", mode: PermissionMode, } | { "type": "effort_changed", effort: EffortLevel, } | { "type": "compacted", before_tokens: number, after_tokens: number, summary_preview: string, } | { "type": "turn_rewound", target_turn_seq: number, restored_files: Array<string>, removed_turns: number, } | { "type": "turn_finished", turn_id: string, stop_reason: StopReason, duration_ms: number, } | { "type": "error", code: string, message: string, retryable: boolean, };
+export type HarnessEvent = { "type": "user_message", turn_id: string, turn_seq: number | null, text: string, attachments: Array<string>, } | { "type": "turn_started", turn_id: string, provider_id: string, model_id: string, effort: EffortLevel, } | { "type": "thinking_delta", turn_id: string, text: string, } | { "type": "thinking_done", turn_id: string, duration_ms: number, } | { "type": "text_delta", turn_id: string, text: string, } | { "type": "tool_call_started", turn_id: string, call_id: string, name: string, category: ToolCategory, input_preview: JsonValue, } | { "type": "tool_output_delta", turn_id: string, call_id: string, stream: OutputStream, chunk: string, } | { "type": "file_diff", turn_id: string, call_id: string, path: string, hunks: Array<DiffHunk>, checkpoint_id: string, lines_added: number, lines_removed: number, } | { "type": "tool_call_finished", turn_id: string, call_id: string, ok: boolean, duration_ms: number, summary: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", request_id: string, decision: ApprovalDecision, } | { "type": "usage_updated", turn_id: string, tokens_in: number, tokens_out: number, cache_read: number, cache_write: number, context_used: number, context_limit: number, cost_usd: number, } | { "type": "board_updated", items: Array<BoardItem>, } | { "type": "queue_updated", queued_prompts: Array<string>, } | { "type": "loops_updated", loops: Array<SessionLoop>, } | { "type": "hook_executed", event: string, tool?: string | null, command: string, blocked: boolean, output?: string | null, duration_ms: number, } | { "type": "subagent_spawned", child_session_id: string, role: string, status: SessionStatus, call_id?: string | null, description?: string, agent_type?: string, model_id?: string, tokens_used?: number, tool_uses?: number, summary?: string, started_at?: number, ended_at?: number, } | { "type": "subagent_event", call_id: string, kind: string, text: string, tool_name?: string | null, ok?: boolean | null, } | { "type": "quota_updated", quota: ProviderQuota, } | { "type": "model_switched", from_provider: string, from_model: string, to_provider: string, to_model: string, mode: SwitchMode, to_context_limit: number, } | { "type": "permission_mode_changed", mode: PermissionMode, } | { "type": "effort_changed", effort: EffortLevel, } | { "type": "compacted", before_tokens: number, after_tokens: number, summary_preview: string, } | { "type": "turn_rewound", target_turn_seq: number, restored_files: Array<string>, removed_turns: number, } | { "type": "turn_finished", turn_id: string, stop_reason: StopReason, duration_ms: number, } | { "type": "error", code: string, message: string, retryable: boolean, };
 
 /**
  * Sequenced harness event envelope transmitted on `/api/sessions/:id/ws`.
  */
-export type SequencedHarnessEvent = { seq: number, ts: number, event: HarnessEvent, };
+export type SequencedHarnessEvent = { session_id?: string, seq: number, ts: number, event: HarnessEvent, };
 
 /**
  * Frames sent by the server on `/api/sessions/:id/ws`.
@@ -1513,7 +1529,16 @@ verbose_stream: boolean,
 /**
  * Refresh the `models.dev` catalog cache in the background (at most daily).
  */
-refresh_catalog: boolean, allow_rules: Array<string>, deny_rules: Array<string>, fallback_providers: Array<string>, max_session_usd: number, distill_provider?: string, distill_model?: string, hooks: Array<HarnessHookConfig>, presets: Array<SessionPreset>, trusted_mcp_projects: Array<string>, webhook_url?: string, };
+refresh_catalog: boolean, 
+/**
+ * Apply blirp's built-in harness rules (clear, concise, natural human tone
+ * and grounded engineering discipline) across native and runtime sessions.
+ */
+apply_default_rules: boolean, 
+/**
+ * Optional user-defined custom harness rules injected into every session.
+ */
+custom_rules?: string, allow_rules: Array<string>, deny_rules: Array<string>, fallback_providers: Array<string>, max_session_usd: number, distill_provider?: string, distill_model?: string, hooks: Array<HarnessHookConfig>, presets: Array<SessionPreset>, trusted_mcp_projects: Array<string>, webhook_url?: string, };
 
 /**
  * Per-provider non-secret configuration (`[providers.<id>]`). API keys and

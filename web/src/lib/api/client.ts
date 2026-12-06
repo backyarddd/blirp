@@ -460,8 +460,9 @@ export const api = {
         message: message ?? null,
       }),
   },
-  /** Aggregated spend across sessions plus OpenRouter credit balance when configured. */
-  usage: (): Promise<UsageSummary> => request<UsageSummary>('GET', '/api/usage'),
+  /** Aggregated spend across sessions plus live CLI/API quota windows. */
+  usage: (refresh = false): Promise<UsageSummary> =>
+    request<UsageSummary>('GET', '/api/usage', undefined, refresh ? { refresh: true } : undefined),
   /** Cross-project/machine sessions currently awaiting approval or user input. */
   attention: (): Promise<AttentionItem[]> => request<AttentionItem[]>('GET', '/api/attention'),
   providers: {

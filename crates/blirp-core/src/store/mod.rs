@@ -707,14 +707,15 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                summary_json, distilled_through_seq, tokens_in, tokens_out, cost_usd, parent_session_id,
                stopped_by_user, title_updated_at, project_updated_at, compacted_at,
                context_near_full_at, engine_kind, provider_id, model_id, effort, permission_mode,
-               context_used, context_limit, cache_read_tokens, cache_write_tokens)
+               context_used, context_limit, cache_read_tokens, cache_write_tokens,
+               spawned_by_tool_call_id, agent_type)
              -- A Windows shutdown exit (0x40010004) is an interruption, not
              -- a failure (V20): rows written as failed before that rule, still
              -- in the hub log or sent by an older peer, are stored detached.
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,
                CASE WHEN ?9 = 'failed' AND ?16 = 1073807364 THEN 'detached' ELSE ?9 END,
                ?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,
-               ?28,?29,?30,?31,?32,?33,?34,?35,?36)
+               ?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38)
              ON CONFLICT(id) DO UPDATE SET
                -- Title and project: each keeps its newest edit by its own
                -- time (ties by value), whatever the rest of the row is (§10).
@@ -740,7 +741,9 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                model_id=excluded.model_id, effort=excluded.effort,
                permission_mode=excluded.permission_mode, context_used=excluded.context_used,
                context_limit=excluded.context_limit, cache_read_tokens=excluded.cache_read_tokens,
-               cache_write_tokens=excluded.cache_write_tokens",
+               cache_write_tokens=excluded.cache_write_tokens,
+               spawned_by_tool_call_id=excluded.spawned_by_tool_call_id,
+               agent_type=excluded.agent_type",
             params![
                 s.id, s.project_id, s.machine_id, s.agent, s.agent_session_id, s.origin, s.cwd, s.title,
                 s.status, s.branch, s.worktree, s.transcript_path, s.started_at, s.ended_at,
@@ -748,60 +751,80 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                 s.tokens_in, s.tokens_out, s.cost_usd, s.parent_session_id, s.stopped_by_user,
                 s.title_updated_at, s.project_updated_at, s.compacted_at, s.context_near_full_at,
                 s.engine_kind, s.provider_id, s.model_id, s.effort, s.permission_mode,
-                s.context_used, s.context_limit, s.cache_read_tokens, s.cache_write_tokens
+                s.context_used, s.context_limit, s.cache_read_tokens, s.cache_write_tokens,
+                s.spawned_by_tool_call_id, s.agent_type
             ],
         )?,
         Change::DeleteSession { id } => {
-            // The session and its ingested subagents (§8).
-            const DOOMED: &str = "SELECT id FROM sessions WHERE id = ?1
-                 OR (parent_session_id = ?1 AND (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%'))";
-            // Tombstones first: nothing may bring these rows back.
-            tx.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO deleted_sessions(id, deleted_at)
-                     SELECT id, ?2 FROM ({DOOMED}) UNION SELECT ?1, ?2"
-                ),
-                params![id, crate::now_ms()],
+            // Collect the session and all recursive subagent/review/external descendants (§8).
+            // `UNION` deduplicates and guards against cycles in `parent_session_id`.
+            let doomed: Vec<String> = all(
+                tx,
+                "WITH RECURSIVE descendants(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT s.id FROM sessions s
+                       JOIN descendants d ON s.parent_session_id = d.id
+                      WHERE (s.origin = 'external'
+                         OR s.agent LIKE 'subagent:%'
+                         OR s.agent LIKE 'review:%')
+                 )
+                 SELECT id FROM descendants",
+                params![id],
+                |r| r.get(0),
             )?;
-            // Local-only harness state for doomed sessions.
-            for table in ["harness_turns", "harness_checkpoints", "harness_board"] {
+            let now = crate::now_ms();
+            for sid in &doomed {
+                // Tombstones first: nothing may bring these rows back.
                 tx.execute(
-                    &format!("DELETE FROM {table} WHERE session_id IN ({DOOMED})"),
-                    params![id],
+                    "INSERT OR IGNORE INTO deleted_sessions(id, deleted_at) VALUES (?1, ?2)",
+                    params![sid, now],
+                )?;
+                // Local-only harness state for doomed sessions.
+                for table in [
+                    "harness_turns",
+                    "harness_checkpoints",
+                    "harness_board",
+                    "harness_events",
+                ] {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                        params![sid],
+                    )?;
+                }
+                // The FTS triggers drop the events' full-text rows.
+                tx.execute("DELETE FROM events WHERE session_id = ?1", params![sid])?;
+                tx.execute(
+                    "DELETE FROM event_floors WHERE session_id = ?1",
+                    params![sid],
+                )?;
+                for table in ["records", "suggestions"] {
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table} SET source_session_id = NULL WHERE source_session_id = ?1"
+                        ),
+                        params![sid],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM outbox_deferred WHERE entity = 'sessions' AND key = ?1",
+                    params![sid],
                 )?;
             }
-            // The FTS triggers drop the events' full-text rows.
-            tx.execute(
-                &format!("DELETE FROM events WHERE session_id IN ({DOOMED})"),
-                params![id],
-            )?;
-            tx.execute(
-                &format!("DELETE FROM event_floors WHERE session_id IN ({DOOMED})"),
-                params![id],
-            )?;
-            for table in ["records", "suggestions"] {
+            // Keep user continue/fork sessions alive with their parent link cleared.
+            for sid in &doomed {
                 tx.execute(
-                    &format!(
-                        "UPDATE {table} SET source_session_id = NULL WHERE source_session_id IN ({DOOMED})"
-                    ),
-                    params![id],
+                    "UPDATE sessions SET parent_session_id = NULL
+                      WHERE parent_session_id = ?1
+                        AND NOT (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%')",
+                    params![sid],
                 )?;
             }
-            tx.execute(
-                "UPDATE sessions SET parent_session_id = NULL
-                 WHERE parent_session_id = ?1 AND NOT (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%')",
-                params![id],
-            )?;
-            tx.execute(
-                &format!(
-                    "DELETE FROM outbox_deferred WHERE entity = 'sessions' AND key IN ({DOOMED})"
-                ),
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM sessions WHERE id = ?1 OR (parent_session_id = ?1 AND (origin = 'external' OR agent LIKE 'subagent:%' OR agent LIKE 'review:%'))",
-                params![id],
-            )?
+            let mut deleted = 0usize;
+            for sid in doomed.iter().rev() {
+                deleted += tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+            }
+            deleted
         }
         Change::Event(e) if tombstoned(tx, "deleted_sessions", &e.session_id)? => 0,
         Change::Event(e) if e.seq < event_floor_in(tx, &e.session_id)? => 0,
@@ -1034,6 +1057,7 @@ pub(crate) mod tests {
             "outbox",
             "sync_state",
             "hub_log",
+            "harness_events",
         ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
         }
@@ -1294,5 +1318,100 @@ pub(crate) mod tests {
             Err(StoreError::NotFound(_))
         ));
         assert_eq!(store.outbox_after(0, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn delete_session_recursively_cleans_up_children_and_grandchildren() {
+        let (_d, store) = temp_store();
+        let mut root = super::sessions::tests::session("root", "p1", 10);
+        root.status = SessionStatus::Completed;
+        let mut child = super::sessions::tests::session("child-d1", "p1", 20);
+        child.agent = "subagent:coder".into();
+        child.parent_session_id = Some("root".into());
+        child.status = SessionStatus::Completed;
+        let mut grandchild = super::sessions::tests::session("grandchild-d2", "p1", 30);
+        grandchild.agent = "subagent:research".into();
+        grandchild.parent_session_id = Some("child-d1".into());
+        grandchild.status = SessionStatus::Completed;
+        let mut fork = super::sessions::tests::session("user-fork", "p1", 25);
+        fork.agent = "native".into();
+        fork.origin = SessionOrigin::Blirp;
+        fork.parent_session_id = Some("root".into());
+        fork.status = SessionStatus::Completed;
+
+        store.insert_session(&root).unwrap();
+        store.insert_session(&child).unwrap();
+        store.insert_session(&grandchild).unwrap();
+        store.insert_session(&fork).unwrap();
+
+        for (sid, text) in [
+            ("root", "root ev"),
+            ("child-d1", "child ev"),
+            ("grandchild-d2", "grandchild ev"),
+            ("user-fork", "fork ev"),
+        ] {
+            store
+                .append_harness_event(&SequencedHarnessEvent {
+                    session_id: sid.into(),
+                    seq: 1,
+                    ts: 100,
+                    event: HarnessEvent::TextDelta {
+                        turn_id: "t1".into(),
+                        text: text.into(),
+                    },
+                })
+                .unwrap();
+        }
+
+        store.delete_session("root").unwrap();
+
+        assert!(store.get_session("root").unwrap().is_none());
+        assert!(store.get_session("child-d1").unwrap().is_none());
+        assert!(store.get_session("grandchild-d2").unwrap().is_none());
+        assert!(store.list_harness_events("root").unwrap().is_empty());
+        assert!(store.list_harness_events("child-d1").unwrap().is_empty());
+        assert!(
+            store
+                .list_harness_events("grandchild-d2")
+                .unwrap()
+                .is_empty()
+        );
+
+        let surviving_fork = store.get_session("user-fork").unwrap().unwrap();
+        assert_eq!(surviving_fork.parent_session_id, None);
+        assert_eq!(store.list_harness_events("user-fork").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recent_events_and_user_prompt_events_preserve_first_and_latest() {
+        let (_d, store) = temp_store();
+        let sess = super::sessions::tests::session("s1", "p1", 10);
+        store.insert_session(&sess).unwrap();
+
+        for seq in 0..60_i64 {
+            let kind = if seq % 10 == 0 {
+                EventKind::User
+            } else {
+                EventKind::ToolResult
+            };
+            store
+                .insert_event(Event {
+                    session_id: "s1".into(),
+                    seq,
+                    ts: 1000 + seq,
+                    kind,
+                    text: format!("ev-{seq}"),
+                    meta: None,
+                })
+                .unwrap();
+        }
+
+        let recent = store.recent_events("s1", 5).unwrap();
+        let recent_seqs: Vec<i64> = recent.iter().map(|e| e.seq).collect();
+        assert_eq!(recent_seqs, vec![55, 56, 57, 58, 59]);
+
+        let prompts = store.user_prompt_events("s1", 3).unwrap();
+        let prompt_seqs: Vec<i64> = prompts.iter().map(|e| e.seq).collect();
+        assert_eq!(prompt_seqs, vec![0, 40, 50]);
     }
 }

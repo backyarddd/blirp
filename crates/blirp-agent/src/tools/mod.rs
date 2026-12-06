@@ -24,10 +24,12 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Request passed to [`SubagentSpawner`] by the `spawn_subagent` tool.
+/// Request passed to [`SubagentSpawner`] by the `spawn_agent` tool (and legacy
+/// `spawn_subagent` alias).
 #[derive(Debug, Clone)]
 pub struct SubagentRequest {
-    pub role: String,
+    pub description: String,
+    pub agent_type: String,
     pub prompt: String,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
@@ -37,7 +39,68 @@ pub struct SubagentRequest {
     pub call_id: String,
 }
 
-/// Callback invoked by the `spawn_subagent` tool to launch a child session on
+/// Normalize an arbitrary agent type / role string into one of blirp's four
+/// canonical subagent types: `research`, `reviewer`, `coder`, or `general`.
+pub fn normalize_agent_type(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "research" | "explore" | "researcher" => "research",
+        "reviewer" | "review" => "reviewer",
+        "coder" | "implementer" | "code" => "coder",
+        _ => "general",
+    }
+}
+
+/// Return the allowed built-in tool list for a subagent `agent_type`, or `None`
+/// when all tools (minus `spawn_agent` if `can_spawn_children == false`, which
+/// `NativeEngine` filters automatically when `subagent_spawner` is `None`) are
+/// permitted.
+pub fn allowed_tools_for_agent_type(
+    agent_type: &str,
+    can_spawn_children: bool,
+) -> Option<Vec<String>> {
+    match agent_type.trim().to_ascii_lowercase().as_str() {
+        "research" | "explore" | "researcher" => {
+            let mut tools: Vec<String> = [
+                "read_file",
+                "glob",
+                "grep",
+                "mem_search",
+                "mem_brief",
+                "load_skill",
+                "web_fetch",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            if can_spawn_children {
+                tools.push("spawn_agent".to_string());
+            }
+            Some(tools)
+        }
+        "reviewer" | "review" => {
+            let mut tools: Vec<String> = [
+                "read_file",
+                "glob",
+                "grep",
+                "run_shell",
+                "mem_search",
+                "mem_brief",
+                "load_skill",
+                "web_fetch",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            if can_spawn_children {
+                tools.push("spawn_agent".to_string());
+            }
+            Some(tools)
+        }
+        _ => None,
+    }
+}
+
+/// Callback invoked by the `spawn_agent` tool to launch a child session on
 /// the same model or any other configured provider/model.
 pub type SubagentSpawner = Arc<
     dyn Fn(SubagentRequest) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
@@ -130,7 +193,7 @@ impl ToolRegistry {
             "edit_file" | "write_file" => ToolCategory::Edit,
             "run_shell" => ToolCategory::Shell,
             "update_board" | "mem_record" | "ask_user" => ToolCategory::Plan,
-            "spawn_subagent" => ToolCategory::Agent,
+            "spawn_agent" | "spawn_subagent" => ToolCategory::Agent,
             _ => ToolCategory::Mcp,
         }
     }
@@ -243,28 +306,59 @@ impl ToolRegistry {
             }
             "web_fetch" => web::web_fetch(&ctx.http, args, ctx.cancel.clone()).await,
             "ask_user" => execute_ask_user(ctx, args).await,
-            "spawn_subagent" => {
-                let role = args
-                    .get("role")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("worker")
-                    .to_string();
+            "spawn_agent" | "spawn_subagent" => {
                 let prompt = match args.get("prompt").and_then(JsonValue::as_str) {
                     Some(p) if !p.trim().is_empty() => p.to_string(),
                     _ => return ToolOutput::err("missing required string argument `prompt`"),
                 };
-                let provider_id = args
+                let description = args
+                    .get("description")
+                    .or_else(|| args.get("role"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        prompt
+                            .lines()
+                            .next()
+                            .unwrap_or("Subagent task")
+                            .trim()
+                            .chars()
+                            .take(60)
+                            .collect()
+                    });
+                let agent_type = args
+                    .get("agent_type")
+                    .or_else(|| args.get("role"))
+                    .and_then(JsonValue::as_str)
+                    .map(normalize_agent_type)
+                    .unwrap_or("general")
+                    .to_string();
+                let mut provider_id = args
                     .get("provider_id")
                     .and_then(JsonValue::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                let model_id = args
-                    .get("model_id")
+                let mut model_id = args
+                    .get("model")
+                    .or_else(|| args.get("model_id"))
                     .and_then(JsonValue::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                if provider_id.is_none()
+                    && let Some(ref raw_model) = model_id
+                    && let Some((p, m)) = raw_model.split_once('/')
+                {
+                    let p = p.trim();
+                    let m = m.trim();
+                    if !p.is_empty() && !m.is_empty() {
+                        provider_id = Some(p.to_string());
+                        model_id = Some(m.to_string());
+                    }
+                }
                 let isolated_worktree = args
                     .get("isolated_worktree")
                     .and_then(JsonValue::as_bool)
@@ -292,14 +386,10 @@ impl ToolRegistry {
                 let Some(spawner) = ctx.subagent_spawner.as_ref() else {
                     return ToolOutput::err("subagent spawning is disabled in this context");
                 };
-                let label = match (&provider_id, &model_id) {
-                    (Some(p), Some(m)) => format!("{role} ({p}/{m})"),
-                    (Some(p), None) => format!("{role} ({p})"),
-                    (None, Some(m)) => format!("{role} ({m})"),
-                    (None, None) => role.clone(),
-                };
+                let desc_for_summary = description.clone();
                 match (spawner)(SubagentRequest {
-                    role,
+                    description,
+                    agent_type,
                     prompt,
                     provider_id,
                     model_id,
@@ -310,8 +400,10 @@ impl ToolRegistry {
                 })
                 .await
                 {
-                    Ok(summary) => ToolOutput::ok(summary, format!("subagent `{label}` finished")),
-                    Err(e) => ToolOutput::err(format!("subagent `{label}` failed: {e}")),
+                    Ok(final_message) => {
+                        ToolOutput::ok(final_message, format!("{desc_for_summary} finished"))
+                    }
+                    Err(err_msg) => ToolOutput::err(err_msg),
                 }
             }
             unknown => ToolOutput::err(format!("unknown tool `{unknown}`")),
@@ -694,24 +786,30 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "spawn_subagent".into(),
-            description: "Spawn a focused child subagent session to handle an isolated research, review, or implementation subtask and return its final summary. Optionally pass `provider_id` and `model_id` to delegate to another configured model or CLI runtime (e.g. `deepseek`, `openai`, `anthropic`, `openrouter`, `gemini`, `ollama`, `codex`, `claude_code`, `opencode`), `isolated_worktree: true` for a dedicated git worktree, or `permission_mode` (`plan`, `ask`, `auto_edit`, `bypass`, clamped to parent's ceiling).".into(),
+            name: "spawn_agent".into(),
+            description: "Spawn a focused child agent session with a fresh isolated history to handle a research, review, or implementation subtask and return only its final answer. Multiple `spawn_agent` calls in the same turn run concurrently.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "role": { "type": "string", "description": "Short role label (e.g. `researcher`, `reviewer`, `tester`)." },
-                    "prompt": { "type": "string", "description": "Self-contained task instructions for the subagent." },
-                    "provider_id": { "type": "string", "description": "Optional target provider id (defaults to current session provider)." },
-                    "model_id": { "type": "string", "description": "Optional target model id (defaults to current session model or provider default)." },
-                    "isolated_worktree": { "type": "boolean", "description": "Run the subagent inside a dedicated git worktree branched from HEAD." },
-                    "run_in_background": { "type": "boolean", "description": "If true, launch the subagent asynchronously in the background and return its session_id immediately; it reports back to the parent when finished." },
+                    "description": { "type": "string", "description": "Short 3-6 word summary of the subagent's task (shown in the UI header, e.g. 'Explore quota and runtime')" },
+                    "prompt": { "type": "string", "description": "Complete, self-contained instructions for the child agent. It starts with a fresh history and does NOT see parent messages." },
+                    "agent_type": {
+                        "type": "string",
+                        "enum": ["research", "coder", "reviewer", "general"],
+                        "default": "general",
+                        "description": "Agent type controlling tool access and system prompt: research (read-only), reviewer (read + shell), coder/general (full tools)."
+                    },
+                    "model": { "type": "string", "description": "Optional model override (model id or 'provider/model', e.g. 'claude-haiku-4-5' or 'codex/gpt-5.4')" },
+                    "provider_id": { "type": "string", "description": "Optional provider override" },
+                    "isolated_worktree": { "type": "boolean", "description": "Run in an isolated git worktree" },
+                    "run_in_background": { "type": "boolean", "description": "Return child session id immediately and notify parent when done" },
                     "permission_mode": {
                         "type": "string",
                         "enum": ["plan", "ask", "auto_edit", "bypass"],
-                        "description": "Optional permission ceiling for the subagent (never exceeds parent permission mode)."
+                        "description": "Optional permission ceiling (plan, ask, auto_edit, bypass)"
                     }
                 },
-                "required": ["role", "prompt"]
+                "required": ["description", "prompt"]
             }),
         },
     ]

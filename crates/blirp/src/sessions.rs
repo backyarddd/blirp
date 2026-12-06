@@ -729,6 +729,8 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
         context_limit: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        spawned_by_tool_call_id: None,
+        agent_type: None,
     };
     let store = state.store.clone();
     let row = session.clone();
@@ -874,6 +876,8 @@ async fn launch_harness(
         context_limit,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        spawned_by_tool_call_id: None,
+        agent_type: None,
     };
 
     let store = state.store.clone();

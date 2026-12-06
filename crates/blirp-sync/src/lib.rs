@@ -44,8 +44,9 @@ pub const PROTOCOL_VERSIONS: &[u32] = &[1];
 /// `event_floors`) and 18 (`sessions.context_near_full_at`). 4 = migration 21
 /// (native harness metadata on `sessions`: `engine_kind`, `provider_id`,
 /// `model_id`, `effort`, `permission_mode`, `context_used`, `context_limit`,
-/// `cache_read_tokens`, `cache_write_tokens`).
-pub const SYNC_VERSIONS: &[u32] = &[4];
+/// `cache_read_tokens`, `cache_write_tokens`). 5 = migration 22 (subagent
+/// attribution on `sessions`: `spawned_by_tool_call_id`, `agent_type`).
+pub const SYNC_VERSIONS: &[u32] = &[5];
 
 /// mDNS service name blirp endpoints advertise on the local network.
 pub const MDNS_SERVICE: &str = "blirp";
@@ -136,16 +137,17 @@ mod tests {
     fn sync_refuses_peers_with_another_replicated_schema() {
         // 0.1.0 speaks [1], 0.1.1 to 0.2.0 [1, 2]: none knows the fields of
         // migration 10, so none may pull or push rows here.
-        for old in [&[1][..], &[1, 2], &[3]] {
+        for old in [&[1][..], &[1, 2], &[3], &[4]] {
             assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, old), None);
         }
-        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[4]), Some(4));
-        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[5]), None);
+        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[5]), Some(5));
+        assert_eq!(super::negotiate_from(super::SYNC_VERSIONS, &[6]), None);
         // Which side to update: an old hub sends no versions at all.
         assert!(super::sync_peer_older(&[1, 2]));
         assert!(super::sync_peer_older(&[3]));
+        assert!(super::sync_peer_older(&[4]));
         assert!(super::sync_peer_older(&[]));
-        assert!(!super::sync_peer_older(&[5]));
+        assert!(!super::sync_peer_older(&[6]));
     }
 
     /// Position of `c`'s variant. No wildcard: a new `Change` variant does
@@ -241,6 +243,8 @@ mod tests {
                 context_limit: 0,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                spawned_by_tool_call_id: Some(s()),
+                agent_type: Some(s()),
             }),
             Change::DeleteSession { id: s() },
             Change::Event(Event {
@@ -326,7 +330,8 @@ session (sessions upsert): id project_id machine_id agent agent_session_id origi
 status branch worktree transcript_path started_at ended_at last_activity_at exit_code summary \
 distilled_through_seq tokens_in tokens_out cost_usd parent_session_id stopped_by_user \
 title_updated_at project_updated_at compacted_at context_near_full_at engine_kind provider_id \
-model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens
+model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens \
+spawned_by_tool_call_id agent_type
 delete_session (sessions delete): id
 event (events insert): session_id seq ts kind text meta
 truncate_events (event_floors upsert): session_id below_seq
@@ -353,7 +358,7 @@ project_updated_at: bigint, compacted_at: bigint | null, \
 context_near_full_at: bigint | null, engine_kind: EngineKind, provider_id: string | null, \
 model_id: string | null, effort: EffortLevel | null, permission_mode: PermissionMode | null, \
 context_used: bigint, context_limit: bigint, cache_read_tokens: bigint, \
-cache_write_tokens: bigint, };
+cache_write_tokens: bigint, spawned_by_tool_call_id?: string, agent_type?: string, };
 type Event = { session_id: string, seq: bigint, ts: bigint, kind: EventKind, text: string, \
 meta: JsonValue | null, };
 type Record = { id: string, project_id: string, kind: RecordKind, title: string, body: string, \
@@ -393,7 +398,8 @@ table sessions: id project_id machine_id agent agent_session_id origin cwd title
 worktree transcript_path started_at ended_at last_activity_at exit_code summary_json \
 distilled_through_seq tokens_in tokens_out cost_usd parent_session_id stopped_by_user \
 title_updated_at project_updated_at compacted_at context_near_full_at engine_kind provider_id \
-model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens
+model_id effort permission_mode context_used context_limit cache_read_tokens cache_write_tokens \
+spawned_by_tool_call_id agent_type
 table wiki_pages: id project_id slug title body_md updated_at updated_by deleted
 ";
         let samples = samples();
@@ -472,7 +478,7 @@ table wiki_pages: id project_id slug title body_md updated_at updated_by deleted
         }
         assert_eq!(
             (super::SYNC_VERSIONS, schema.as_str()),
-            (&[4][..], PINNED),
+            (&[5][..], PINNED),
             "the replicated schema changed: bump SYNC_VERSIONS (see its doc)"
         );
     }

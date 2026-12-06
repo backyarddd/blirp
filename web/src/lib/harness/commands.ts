@@ -1,6 +1,12 @@
 import type { CustomCommandItem } from '../api/types.gen';
 
-export type SlashCommandGroup = 'controls' | 'popups' | 'panels' | 'session' | 'custom';
+export type SlashCommandGroup =
+  | 'controls'
+  | 'popups'
+  | 'workflows'
+  | 'panels'
+  | 'session'
+  | 'custom';
 
 export interface SlashCommand {
   name: string;
@@ -10,6 +16,7 @@ export interface SlashCommand {
   aliases?: readonly string[];
   source?: string;
   prompt?: string;
+  needsArg?: boolean;
 }
 
 export type ComposerPopup =
@@ -39,9 +46,23 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
     usage: '/skills',
     desc: 'Browse project & global skills and commands',
     group: 'popups',
-    aliases: ['/commands'],
+    aliases: ['/commands', '/prompts'],
   },
-  { name: '/rewind', usage: '/rewind [turn]', desc: 'Pick a turn to rewind code/chat or fork', group: 'session' },
+  {
+    name: '/rewind',
+    usage: '/rewind [turn]',
+    desc: 'Pick a turn to rewind code/chat or fork',
+    group: 'session',
+    aliases: ['/undo'],
+  },
+  { name: '/doctor', usage: '/doctor', desc: 'Check daemon, CLI providers & workspace health', group: 'popups' },
+  {
+    name: '/config',
+    usage: '/config',
+    desc: 'Open blirp settings',
+    group: 'popups',
+    aliases: ['/settings'],
+  },
   { name: '/help', usage: '/help', desc: 'Show all slash commands and shortcuts', group: 'popups' },
 
   // Controls
@@ -49,6 +70,13 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
     name: '/effort',
     usage: '/effort [low|medium|high|xhigh]',
     desc: 'Cycle or set reasoning effort',
+    group: 'controls',
+    aliases: ['/reasoning'],
+  },
+  {
+    name: '/fast',
+    usage: '/fast [on|off]',
+    desc: 'Toggle fast mode (low effort vs high effort)',
     group: 'controls',
   },
   {
@@ -58,25 +86,95 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
     group: 'controls',
     aliases: ['/permissions'],
   },
-  { name: '/plan', usage: '/plan', desc: 'Toggle plan permission mode', group: 'controls' },
+  { name: '/plan', usage: '/plan [task]', desc: 'Toggle plan mode or plan a task', group: 'controls' },
   { name: '/compact', usage: '/compact [focus]', desc: 'Compact conversation context', group: 'controls' },
   {
     name: '/loop',
     usage: '/loop [interval] <prompt>',
     desc: 'Schedule a recurring prompt (e.g. /loop 5m check CI, /loop stop)',
     group: 'controls',
-    aliases: ['/loops'],
+    aliases: ['/loops', '/schedule'],
   },
   { name: '/verbose', usage: '/verbose', desc: 'Toggle verbose vs compact tool stream', group: 'controls' },
+
+  // CLI Workflows (Antigravity, Claude Code, Codex)
+  {
+    name: '/init',
+    usage: '/init',
+    desc: 'Generate or update project AGENTS.md / CLAUDE.md',
+    group: 'workflows',
+  },
+  {
+    name: '/btw',
+    usage: '/btw <question>',
+    desc: 'Ask a quick side question without derailing the task',
+    group: 'workflows',
+    aliases: ['/side'],
+    needsArg: true,
+  },
+  {
+    name: '/code-review',
+    usage: '/code-review [focus]',
+    desc: 'Review uncommitted git diff for bugs & regressions',
+    group: 'workflows',
+  },
+  {
+    name: '/goal',
+    usage: '/goal <objective>',
+    desc: 'Run thoroughly until the goal is completely finished',
+    group: 'workflows',
+    needsArg: true,
+  },
+  {
+    name: '/grill-me',
+    usage: '/grill-me [topic]',
+    desc: 'Interactive interview to align on a plan & decisions',
+    group: 'workflows',
+  },
+  {
+    name: '/teamwork',
+    usage: '/teamwork <task>',
+    desc: 'Coordinate parallel subagents on a multi-part task',
+    group: 'workflows',
+    needsArg: true,
+  },
+  {
+    name: '/boost',
+    usage: '/boost <task>',
+    desc: 'Deep reasoning, planning & multi-angle verification',
+    group: 'workflows',
+    needsArg: true,
+  },
+  {
+    name: '/learn',
+    usage: '/learn [note]',
+    desc: 'Capture recent fixes into project rules or skills',
+    group: 'workflows',
+  },
+  {
+    name: '/browser',
+    usage: '/browser <task>',
+    desc: 'Run a web or browser verification task',
+    group: 'workflows',
+    needsArg: true,
+  },
+  {
+    name: '/add-dir',
+    usage: '/add-dir <path>',
+    desc: 'Include an extra directory in session context',
+    group: 'workflows',
+    needsArg: true,
+  },
 
   // Panels
   {
     name: '/review',
-    usage: '/review',
-    desc: 'Toggle file diffs & ship drawer',
+    usage: '/review [focus]',
+    desc: 'Toggle file diffs drawer, or review changes with focus',
     group: 'panels',
     aliases: ['/diff'],
   },
+  { name: '/files', usage: '/files', desc: 'Toggle workspace file editor drawer', group: 'panels' },
   { name: '/audit', usage: '/audit', desc: 'Toggle tool & permission audit log', group: 'panels' },
   { name: '/board', usage: '/board', desc: 'Toggle task checklist & subagents', group: 'panels' },
   { name: '/details', usage: '/details', desc: 'Toggle session telemetry & memory drawer', group: 'panels' },
@@ -85,12 +183,28 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
   { name: '/terminal', usage: '/terminal', desc: 'Toggle inline auxiliary shell', group: 'panels' },
 
   // Session
-  { name: '/fork', usage: '/fork', desc: 'Fork session into a new session', group: 'session' },
+  {
+    name: '/fork',
+    usage: '/fork',
+    desc: 'Fork session into a new session',
+    group: 'session',
+    aliases: ['/branch'],
+  },
   { name: '/new', usage: '/new', desc: 'Start a new session in this project', group: 'session' },
   { name: '/rename', usage: '/rename [title]', desc: 'Rename current session', group: 'session' },
+  { name: '/copy', usage: '/copy [n]', desc: 'Copy last (or Nth-last) assistant reply to clipboard', group: 'session' },
+  { name: '/pin', usage: '/pin', desc: 'Pin or unpin this session', group: 'session' },
+  { name: '/resume', usage: '/resume', desc: 'Resume this session or open session list', group: 'session' },
+  { name: '/worktree', usage: '/worktree', desc: 'Start a new session in a fresh git worktree', group: 'session' },
   { name: '/export', usage: '/export [md|json]', desc: 'Export session transcript', group: 'session' },
   { name: '/cancel', usage: '/cancel', desc: 'Cancel active turn', group: 'session' },
-  { name: '/stop', usage: '/stop', desc: 'Stop this session', group: 'session' },
+  {
+    name: '/stop',
+    usage: '/stop',
+    desc: 'Stop this session',
+    group: 'session',
+    aliases: ['/quit', '/exit'],
+  },
   { name: '/clear', usage: '/clear', desc: 'Clear visible stream viewport', group: 'session' },
 ];
 
@@ -181,8 +295,90 @@ export function parseSlashInput(raw: string): { cmd: string; arg: string } {
 }
 
 export function commandNeedsArg(cmd: SlashCommand): boolean {
-  if (cmd.name === '/loop') return true;
-  return Boolean(cmd.prompt && cmd.prompt.includes('$ARGUMENTS'));
+  return Boolean(cmd.needsArg || cmd.name === '/loop' || (cmd.prompt && cmd.prompt.includes('$ARGUMENTS')));
+}
+
+const ANTIGRAVITY_NATIVE_COMMANDS: ReadonlySet<string> = new Set([
+  '/goal',
+  '/grill-me',
+  '/teamwork',
+  '/boost',
+  '/learn',
+  '/browser',
+]);
+
+const WORKFLOW_REQUIRES_ARG: ReadonlySet<string> = new Set([
+  '/goal',
+  '/btw',
+  '/side',
+  '/teamwork',
+  '/boost',
+  '/browser',
+  '/add-dir',
+]);
+
+export function buildWorkflowPrompt(
+  cmd: string,
+  arg: string,
+  providerId: string,
+): string | null {
+  const normalizedCmd = cmd.trim().toLowerCase();
+  const provider = providerId.trim().toLowerCase();
+  const trimmedArg = arg.trim();
+
+  if (WORKFLOW_REQUIRES_ARG.has(normalizedCmd) && !trimmedArg) {
+    return null;
+  }
+
+  const isAntigravity = provider === 'antigravity' || provider === 'agy';
+  if (
+    isAntigravity &&
+    (ANTIGRAVITY_NATIVE_COMMANDS.has(normalizedCmd) ||
+      (normalizedCmd === '/plan' && trimmedArg.length > 0))
+  ) {
+    return trimmedArg ? `${normalizedCmd} ${trimmedArg}` : normalizedCmd;
+  }
+
+  switch (normalizedCmd) {
+    case '/init':
+      return trimmedArg
+        ? `Inspect this repository and create or update its project guidance file (AGENTS.md / CLAUDE.md) with accurate architecture, build/test commands, conventions, and workflows. Focus: ${trimmedArg}`
+        : 'Inspect this repository and create or update its project guidance file (AGENTS.md / CLAUDE.md) with accurate architecture, build/test commands, conventions, and workflows.';
+    case '/btw':
+    case '/side':
+      return `Quick side question (answer concisely without modifying files or derailing the active task): ${trimmedArg}`;
+    case '/code-review':
+      return trimmedArg
+        ? `Review the uncommitted git diff and recent changes in this workspace for bugs, edge cases, security issues, and regressions. Focus specifically on: ${trimmedArg}. Cite concrete file paths and line numbers.`
+        : 'Review the uncommitted git diff and recent changes in this workspace for bugs, edge cases, security issues, and regressions. Cite concrete file paths and line numbers.';
+    case '/review':
+    case '/diff':
+      if (!trimmedArg) return null;
+      return `Review the uncommitted git diff and recent changes in this workspace for bugs, edge cases, security issues, and regressions. Focus specifically on: ${trimmedArg}. Cite concrete file paths and line numbers.`;
+    case '/plan':
+      if (!trimmedArg) return null;
+      return `Create a concrete, step-by-step implementation plan before editing files (list affected files, interfaces, edge cases, and verification commands) for: ${trimmedArg}`;
+    case '/goal':
+      return `Work thoroughly and end-to-end until the following objective is completely finished, verified with tests/checks, and free of regressions: ${trimmedArg}`;
+    case '/grill-me':
+      return trimmedArg
+        ? `Interview me interactively about "${trimmedArg}" to clarify requirements, edge cases, tradeoffs, and design decisions. Ask focused questions a few at a time until we align on a clear plan.`
+        : 'Interview me interactively about the current task to clarify requirements, edge cases, tradeoffs, and design decisions. Ask focused questions a few at a time until we align on a clear plan.';
+    case '/teamwork':
+      return `Decompose this multi-part task into clean workstreams, coordinate parallel subagents where appropriate, integrate the changes, and verify the complete result: ${trimmedArg}`;
+    case '/boost':
+      return `Apply deep reasoning, careful upfront planning, and multi-angle verification (types, edge cases, tests, and regressions) to solve this task thoroughly: ${trimmedArg}`;
+    case '/learn':
+      return trimmedArg
+        ? `Capture the following lesson into durable project rules, documentation, or reusable skills so future sessions retain it: ${trimmedArg}`
+        : 'Review recent fixes and discoveries in this session and capture reusable lessons into project rules, documentation, or skills.';
+    case '/browser':
+      return `Run the following web or browser verification task and report observed behavior, any console/network issues, and clear findings: ${trimmedArg}`;
+    case '/add-dir':
+      return `Include the extra directory "${trimmedArg}" in session context: inspect its relevant structure and files as needed for the current task.`;
+    default:
+      return null;
+  }
 }
 
 export interface ParsedLoopInput {

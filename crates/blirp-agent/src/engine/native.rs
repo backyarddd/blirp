@@ -13,8 +13,8 @@ use crate::providers::{self, ProviderError};
 use crate::tools::{SubagentSpawner, ToolContext, ToolOutput, ToolRegistry};
 use blirp_core::config::{Config, HookEvent};
 use blirp_core::model::{
-    ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, OutputStream, PendingApproval,
-    PermissionMode, RecordStatus, Session, StopReason, SwitchMode,
+    ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, PendingApproval, PermissionMode,
+    RecordStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::{redact, redact_json};
@@ -31,12 +31,6 @@ use tokio_util::sync::CancellationToken;
 const MAX_REACT_STEPS: usize = 40;
 const MAX_PARALLEL_READ_TOOLS: usize = 8;
 const MAX_RETRY_ATTEMPTS: usize = 3;
-const STATIC_SYSTEM_PROMPT: &str = "\
-You are blirp's native coding agent running directly inside the user's workspace.\n\
-Be concise, accurate, and grounded in actual files and command output.\n\
-Always read relevant files before editing them. Prefer targeted `edit_file` changes over rewriting whole files.\n\
-Use `update_board` to track multi-step tasks and `mem_record` to capture durable decisions or gotchas.\n\
-Verify changes with tests or build commands when appropriate, and never fabricate outputs.";
 
 /// A user steering message queued mid-turn for [`NativeEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +55,8 @@ pub struct NativeTurnParams {
     pub handoff_prefix: Option<String>,
     pub steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     pub subagent_spawner: Option<SubagentSpawner>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub system_prompt_override: Option<String>,
 }
 
 /// Result of one completed turn in [`NativeEngine`].
@@ -234,7 +230,17 @@ impl NativeEngine {
             &params.cwd,
             params.inject_memory,
         );
-        let tool_specs = self.tools.specs_for_cwd(Some(&params.cwd)).await;
+        let mut tool_specs = self.tools.specs_for_cwd(Some(&params.cwd)).await;
+        if let Some(ref allowed) = params.allowed_tools {
+            tool_specs.retain(|spec| allowed.iter().any(|name| name == &spec.name));
+        }
+        if params.subagent_spawner.is_none() {
+            tool_specs.retain(|spec| !is_spawn_agent_tool(&spec.name));
+        }
+        let system_static = params
+            .system_prompt_override
+            .clone()
+            .unwrap_or_else(|| crate::harness_rules::native_static_system_prompt(config));
         let mut active_provider = params.provider_id.clone();
         let mut active_model = params.model_id.clone();
         let mut model_spec = lookup_model(&active_provider, &active_model);
@@ -280,7 +286,13 @@ impl NativeEngine {
                 break;
             }
 
-            // Inject any user steering messages queued mid-turn before calling the model.
+            // Inject any user steering messages queued mid-turn before calling the model,
+            // framed with blirp's continuation header + live task checklist so the model
+            // treats them as addenda without dropping earlier uncompleted items.
+            let board_items = self
+                .store
+                .get_harness_board(&params.session_id)
+                .unwrap_or_default();
             let steered: Vec<SteeringMessage> = {
                 let mut q = params
                     .steering_queue
@@ -289,10 +301,12 @@ impl NativeEngine {
                 std::mem::take(&mut *q)
             };
             for s in steered {
+                let framed_text =
+                    crate::context::format_mid_turn_steer(&s.text, None, &board_items, false);
                 let steer_msg = self.build_user_message(
                     &params.session_id,
                     &params.cwd,
-                    &s.text,
+                    &framed_text,
                     &s.attachments,
                     None,
                 );
@@ -308,19 +322,25 @@ impl NativeEngine {
                     &params.session_id,
                     EventKind::User,
                     &s.text,
-                    if s.attachments.is_empty() {
-                        None
+                    Some(if s.attachments.is_empty() {
+                        json!({ "steer": true })
                     } else {
-                        Some(json!({ "attachments": s.attachments }))
-                    },
+                        json!({ "attachments": s.attachments, "steer": true })
+                    }),
                 );
             }
 
+            let step_system_dynamic = match crate::context::render_board_reminder(&board_items) {
+                Some(reminder) => format!("{system_dynamic}\n\n{reminder}"),
+                None => system_dynamic.clone(),
+            };
+            let request_messages = crate::context::microcompact_messages(&messages);
+
             let req = CompletionRequest {
                 model_id: active_model.clone(),
-                system_static: STATIC_SYSTEM_PROMPT.to_string(),
-                system_dynamic: system_dynamic.clone(),
-                messages: messages.clone(),
+                system_static: system_static.clone(),
+                system_dynamic: step_system_dynamic,
+                messages: request_messages,
                 tools: tool_specs.clone(),
                 max_tokens: max_output_tokens,
                 effort: params.effort,
@@ -900,6 +920,18 @@ impl NativeEngine {
                     });
                     self.persist_tool_call_event(&params.session_id, &params.turn_id, call);
 
+                    if let Err(reason) = check_tool_allowed(params, &call.name) {
+                        let out = ToolOutput::err(reason);
+                        self.finish_tool_call(params, call, &out, 0, tx);
+                        results[pos] = Some(ContentPart::ToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: out.content,
+                            is_error: out.is_error,
+                        });
+                        continue;
+                    }
+
                     let target_path = ToolRegistry::target_path(&call.name, &call.arguments);
                     let decision = self.policy.evaluate_with_rules(
                         &self.store,
@@ -992,12 +1024,12 @@ impl NativeEngine {
                         });
                     }
                 }
-            } else if calls[idx].name == "spawn_subagent" {
-                // Batch consecutive `spawn_subagent` calls concurrently via `JoinSet`.
+            } else if is_spawn_agent_tool(&calls[idx].name) {
+                // Batch consecutive `spawn_agent` / `spawn_subagent` calls concurrently via `JoinSet`.
                 let max_sub = (config.harness.max_subagents as usize).clamp(1, 8);
                 let batch_start = idx;
                 while idx < calls.len()
-                    && calls[idx].name == "spawn_subagent"
+                    && is_spawn_agent_tool(&calls[idx].name)
                     && (idx - batch_start) < max_sub
                 {
                     idx += 1;
@@ -1018,6 +1050,18 @@ impl NativeEngine {
                         input_preview: call.arguments.clone(),
                     });
                     self.persist_tool_call_event(&params.session_id, &params.turn_id, call);
+
+                    if let Err(reason) = check_tool_allowed(params, &call.name) {
+                        let out = ToolOutput::err(reason);
+                        self.finish_tool_call(params, call, &out, 0, tx);
+                        results[pos] = Some(ContentPart::ToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: out.content,
+                            is_error: out.is_error,
+                        });
+                        continue;
+                    }
 
                     match self
                         .authorize_tool_call(config, params, call, category, gate, tx, &cancel)
@@ -1117,43 +1161,48 @@ impl NativeEngine {
 
                 let start = Instant::now();
                 let mut executed = false;
-                let mut out = match self
-                    .authorize_tool_call(config, params, call, category, gate, tx, &cancel)
-                    .await
-                {
-                    Ok(()) => {
-                        let eff_hooks =
-                            collect_effective_hooks(&params.cwd, self.paths.home(), config);
-                        let pre = run_hooks_detailed(
-                            &eff_hooks,
-                            HookEvent::PreToolUse,
-                            Some(&call.name),
-                            &params.cwd,
-                            json!({
-                                "session_id": params.session_id,
-                                "turn_id": params.turn_id,
-                                "call_id": call.id,
-                                "tool": call.name,
-                                "arguments": call.arguments,
-                            }),
-                        )
-                        .await;
-                        for rec in pre.records {
-                            let _ = tx.send(rec.into_harness_event());
-                        }
-                        match pre.outcome {
-                            HookOutcome::Block(reason) => ToolOutput::err(reason),
-                            HookOutcome::Allow => {
-                                executed = true;
-                                let ctx = self.make_tool_context(
-                                    params, &call.id, turn_seq, gate, tx, &cancel,
-                                );
-                                let args = pre.updated_input.as_ref().unwrap_or(&call.arguments);
-                                self.tools.execute(&ctx, &call.name, args).await
+                let mut out = if let Err(reason) = check_tool_allowed(params, &call.name) {
+                    ToolOutput::err(reason)
+                } else {
+                    match self
+                        .authorize_tool_call(config, params, call, category, gate, tx, &cancel)
+                        .await
+                    {
+                        Ok(()) => {
+                            let eff_hooks =
+                                collect_effective_hooks(&params.cwd, self.paths.home(), config);
+                            let pre = run_hooks_detailed(
+                                &eff_hooks,
+                                HookEvent::PreToolUse,
+                                Some(&call.name),
+                                &params.cwd,
+                                json!({
+                                    "session_id": params.session_id,
+                                    "turn_id": params.turn_id,
+                                    "call_id": call.id,
+                                    "tool": call.name,
+                                    "arguments": call.arguments,
+                                }),
+                            )
+                            .await;
+                            for rec in pre.records {
+                                let _ = tx.send(rec.into_harness_event());
+                            }
+                            match pre.outcome {
+                                HookOutcome::Block(reason) => ToolOutput::err(reason),
+                                HookOutcome::Allow => {
+                                    executed = true;
+                                    let ctx = self.make_tool_context(
+                                        params, &call.id, turn_seq, gate, tx, &cancel,
+                                    );
+                                    let args =
+                                        pre.updated_input.as_ref().unwrap_or(&call.arguments);
+                                    self.tools.execute(&ctx, &call.name, args).await
+                                }
                             }
                         }
+                        Err(denied) => denied,
                     }
-                    Err(denied) => denied,
                 };
 
                 if executed {
@@ -1360,18 +1409,6 @@ impl NativeEngine {
         duration_ms: i64,
         tx: &mpsc::UnboundedSender<HarnessEvent>,
     ) {
-        if call.name == "spawn_subagent" && !out.content.trim().is_empty() {
-            let _ = tx.send(HarnessEvent::ToolOutputDelta {
-                turn_id: params.turn_id.clone(),
-                call_id: call.id.clone(),
-                stream: if out.is_error {
-                    OutputStream::Stderr
-                } else {
-                    OutputStream::Stdout
-                },
-                chunk: out.content.clone(),
-            });
-        }
         let _ = tx.send(HarnessEvent::ToolCallFinished {
             turn_id: params.turn_id.clone(),
             call_id: call.id.clone(),
@@ -1493,6 +1530,12 @@ impl NativeEngine {
             sections.push(mem_block);
         }
 
+        if let Some(rules) =
+            crate::harness_rules::render_custom_rules_section(config, cwd, Some(self.paths.home()))
+        {
+            sections.push(rules);
+        }
+
         sections.extend(crate::skills::render_blirp_context_sections(
             cwd,
             Some(self.paths.home()),
@@ -1501,6 +1544,22 @@ impl NativeEngine {
 
         sections.join("\n\n")
     }
+}
+
+fn is_spawn_agent_tool(name: &str) -> bool {
+    matches!(name, "spawn_agent" | "spawn_subagent")
+}
+
+fn check_tool_allowed(params: &NativeTurnParams, name: &str) -> Result<(), String> {
+    if params.subagent_spawner.is_none() && is_spawn_agent_tool(name) {
+        return Err("subagent spawning is disabled at this nesting depth".into());
+    }
+    if let Some(ref allowed) = params.allowed_tools
+        && !allowed.iter().any(|a| a == name)
+    {
+        return Err(format!("tool `{name}` is not allowed for this agent type"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1535,34 +1594,7 @@ impl Default for StepOutput {
     }
 }
 
-/// Build a structured handoff summary markdown from a session's stored turns/events
-/// when switching between Native and Runtime engines.
-pub fn build_handoff_markdown(store: &Store, session: &Session) -> String {
-    let mut out =
-        String::from("[Cross-engine model handoff — continuing the same session seamlessly]\n");
-    if let Some(ref title) = session.title {
-        out.push_str(&format!("Session title: {title}\n"));
-    }
-    if let Ok(board) = store.get_harness_board(&session.id)
-        && !board.is_empty()
-    {
-        out.push_str("\nTask board:\n");
-        for item in board {
-            out.push_str(&format!("- [{}] {}\n", item.status, item.title));
-        }
-    }
-    if let Ok((events, _)) = store.events_page(&session.id, -1, 40)
-        && !events.is_empty()
-    {
-        out.push_str("\nRecent conversation transcript:\n");
-        let start = events.len().saturating_sub(16);
-        for ev in &events[start..] {
-            let snippet: String = ev.text.chars().take(400).collect();
-            out.push_str(&format!("[{}] {}\n", ev.kind, snippet));
-        }
-    }
-    out
-}
+pub use crate::context::build_handoff_markdown;
 
 #[cfg(test)]
 mod tests {
@@ -1570,7 +1602,7 @@ mod tests {
     use crate::tools::mcp::McpManager;
     use axum::{Router, extract::State, response::IntoResponse, routing::post};
     use blirp_core::config::ProviderConfig;
-    use blirp_core::model::{EngineKind, SessionOrigin, SessionStatus};
+    use blirp_core::model::{EngineKind, Session, SessionOrigin, SessionStatus};
     use blirp_core::secrets::{ProviderSecretPayload, store_provider_secret};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1683,6 +1715,8 @@ mod tests {
             context_limit: 1_000_000,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         };
         store.insert_session(&session).unwrap();
 
@@ -1724,6 +1758,8 @@ mod tests {
                     handoff_prefix: None,
                     steering_queue: Arc::new(Mutex::new(Vec::new())),
                     subagent_spawner: None,
+                    allowed_tools: None,
+                    system_prompt_override: None,
                 },
                 gate,
                 tx,
@@ -1897,6 +1933,8 @@ mod tests {
             context_limit: 1_000_000,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         };
         store.insert_session(&session).unwrap();
 
@@ -1938,6 +1976,8 @@ mod tests {
                     handoff_prefix: None,
                     steering_queue: steering_queue.clone(),
                     subagent_spawner: None,
+                    allowed_tools: None,
+                    system_prompt_override: None,
                 },
                 gate,
                 tx,
@@ -1952,6 +1992,7 @@ mod tests {
 
         let bodies = captured_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("Mid-turn user update (blirp harness)"));
         assert!(bodies[1].contains("Follow up with the screenshot"));
         assert!(bodies[1].contains("uploads/pic.png"));
 

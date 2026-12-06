@@ -10,6 +10,7 @@
   import { untrack } from 'svelte';
   import type { ProvidersOverview, Session } from '../api/types.gen';
   import { hasTerminal, isHarnessSession, sessionTitle } from '../status';
+  import type { UnifiedHeaderProps } from '../harness/HarnessHeader.svelte';
   import HarnessPane from '../harness/HarnessPane.svelte';
   import Terminal from '../terminal/Terminal.svelte';
   import SessionDetail from '../../screens/SessionDetail.svelte';
@@ -20,12 +21,14 @@
     focused = true,
     inSplit = false,
     sharedOverview,
+    unifiedHeader,
   }: {
     session: Session;
     autofocus?: boolean;
     focused?: boolean;
     inSplit?: boolean;
     sharedOverview?: ProvidersOverview | null;
+    unifiedHeader?: UnifiedHeaderProps;
   } = $props();
 
   const harness = $derived(isHarnessSession(session));
@@ -52,7 +55,7 @@
 <div class="pane-body">
   {#if harness}
     {#key session.id}
-      <HarnessPane {session} {autofocus} {focused} {inSplit} {sharedOverview} />
+      <HarnessPane {session} {autofocus} {focused} {inSplit} {sharedOverview} {unifiedHeader} />
     {/key}
   {:else if showTerminal}
     {#key `${session.id}:${epoch}`}

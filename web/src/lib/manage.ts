@@ -19,6 +19,7 @@ import {
   type ExportFormat,
 } from './export';
 import { bulkSummary, type ActionEnv, type BulkFailure, type ProjectOps, type RecordOps, type SessionOps } from './actions';
+import { draftStore } from './harness/drafts.svelte';
 import { projectKey, sessionKey, type MarkKind } from './marks';
 import { splitWith } from './panes';
 import { navigate, nav } from './router.svelte';
@@ -257,7 +258,10 @@ async function deleteSession(s: Session): Promise<boolean> {
     await api.sessions.delete(s.id);
     return true;
   });
-  if (done) app.removeSession(s.id);
+  if (done) {
+    app.removeSession(s.id);
+    draftStore.clear(s.id, true);
+  }
   return done === true;
 }
 
@@ -334,8 +338,10 @@ export async function deleteSessions(list: readonly Session[]): Promise<boolean>
   for (const [i, r] of results.entries()) {
     const s = list[i];
     if (!s) continue;
-    if (r.status === 'fulfilled') app.removeSession(s.id);
-    else failures.push({ title: sessionTitle(s), reason: await sessionFailure(s, r.reason) });
+    if (r.status === 'fulfilled') {
+      app.removeSession(s.id);
+      draftStore.clear(s.id, true);
+    } else failures.push({ title: sessionTitle(s), reason: await sessionFailure(s, r.reason) });
   }
   app.toast(bulkSummary('Deleted', 'Not deleted', list.length, failures), failures.length > 0 ? 'error' : 'info');
   return true;

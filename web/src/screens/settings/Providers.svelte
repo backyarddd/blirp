@@ -51,6 +51,36 @@
   let busyProvider: string | null = $state(null);
   let oauthBusy = $state(false);
 
+  // Custom harness rules draft state (synced when config reloads)
+  let customRulesDraft = $state(untrack(() => settings.config.harness.custom_rules ?? ''));
+  let syncedCustomRules = $state(untrack(() => settings.config.harness.custom_rules ?? ''));
+
+  $effect(() => {
+    const serverRules = settings.config.harness.custom_rules ?? '';
+    if (serverRules !== syncedCustomRules) {
+      syncedCustomRules = serverRules;
+      customRulesDraft = serverRules;
+    }
+  });
+
+  const customRulesDirty = $derived(
+    customRulesDraft.trim() !== (settings.config.harness.custom_rules ?? '').trim(),
+  );
+
+  async function saveCustomRules(): Promise<void> {
+    const trimmed = customRulesDraft.trim();
+    const ok = await saveConfig((c) => {
+      const nextHarness: HarnessConfig = { ...c.harness };
+      if (trimmed) nextHarness.custom_rules = trimmed;
+      else delete nextHarness.custom_rules;
+      return { ...c, harness: nextHarness };
+    }, 'Custom harness rules saved');
+    if (ok) {
+      syncedCustomRules = trimmed;
+      customRulesDraft = trimmed;
+    }
+  }
+
   // Safety, Fallback & Alerts draft state
   let maxSessionUsd = $state(untrack(() => settings.config.harness.max_session_usd));
   let fallbackText = $state(untrack(() => settings.config.harness.fallback_providers.join('\n')));
@@ -147,7 +177,7 @@
     try {
       const [data, usageData] = await Promise.all([
         api.providers.list(force),
-        api.usage().catch(() => null),
+        api.usage(force).catch(() => null),
       ]);
       overview = data;
       usage = usageData;
@@ -428,7 +458,7 @@
     if (refreshingUsage) return;
     refreshingUsage = true;
     try {
-      usage = await api.usage();
+      usage = await api.usage(true);
     } catch (e) {
       app.toast(`Could not refresh usage: ${errorMessage(e)}`);
     } finally {
@@ -910,6 +940,56 @@
               />
               <span>Refresh model pricing &amp; context catalog in the background (daily)</span>
             </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                disabled={!app.admin || savingDefaults}
+                checked={settings.config.harness.apply_default_rules ?? true}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const on = el.checked;
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, apply_default_rules: on } }),
+                      'Harness rules preference saved',
+                    ))
+                  ) {
+                    el.checked = settings.config.harness.apply_default_rules ?? true;
+                  }
+                }}
+              />
+              <span>Use blirp's built-in harness rules (clear, concise, natural human tone &amp; engineering bar)</span>
+            </label>
+          </div>
+
+          <div class="rules-box">
+            <label class="field">
+              <span>Custom harness rules</span>
+              <span class="hint">
+                Extra rules injected into every session (also reads <code>.blirp/rules.md</code> and <code>~/.blirp/rules.md</code>).
+              </span>
+              <textarea
+                class="textarea"
+                rows="4"
+                disabled={!app.admin || savingDefaults}
+                bind:value={customRulesDraft}
+                placeholder="e.g. Keep answers brief, explain tradeoffs in plain English, always run tests before finishing…"
+              ></textarea>
+            </label>
+            {#if app.admin}
+              <div class="rules-actions">
+                {#if customRulesDirty}<span class="faint small">Unsaved changes</span>{/if}
+                <span class="spacer"></span>
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  disabled={!app.admin || savingDefaults || !customRulesDirty}
+                  onclick={() => void saveCustomRules()}
+                >
+                  {savingDefaults ? 'Saving…' : 'Save rules'}
+                </button>
+              </div>
+            {/if}
           </div>
         </div>
       </details>
@@ -1500,6 +1580,21 @@
     display: grid;
     gap: 8px;
     margin-top: 4px;
+  }
+  .rules-box {
+    display: grid;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .rules-box .field {
+    margin-bottom: 0;
+  }
+  .rules-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .uninstalled-list {
     margin-top: 8px;

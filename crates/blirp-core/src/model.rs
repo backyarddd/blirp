@@ -469,6 +469,14 @@ pub struct Session {
     /// Cumulative prompt-cache creation/write tokens across this session.
     #[serde(default)]
     pub cache_write_tokens: i64,
+    /// Parent tool call ID that spawned this child subagent session, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub spawned_by_tool_call_id: Option<String>,
+    /// Subagent type for child sessions (e.g. `research`, `coder`, `reviewer`, `general`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2303,6 +2311,30 @@ pub enum HarnessEvent {
         status: SessionStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tokens_used: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tool_uses: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        started_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ended_at: Option<i64>,
     },
     SubagentEvent {
         call_id: String,
@@ -2356,6 +2388,8 @@ pub enum HarnessEvent {
 /// Sequenced harness event envelope transmitted on `/api/sessions/:id/ws`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SequencedHarnessEvent {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
     pub seq: i64,
     pub ts: i64,
     pub event: HarnessEvent,

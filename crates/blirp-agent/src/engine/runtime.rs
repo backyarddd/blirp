@@ -37,6 +37,7 @@ pub struct RuntimeTurnParams {
     pub attachments: Vec<String>,
     pub blirp_home: PathBuf,
     pub steer: Option<crate::runtimes::RuntimeSteerQueue>,
+    pub external_subagent: Option<crate::runtimes::ExternalSubagentCallback>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub struct RuntimeEngineResult {
     pub external_session_id: Option<String>,
     pub final_text: String,
     pub stop_reason: StopReason,
+    pub discovered_commands: Vec<blirp_core::model::CustomCommandItem>,
 }
 
 /// Bridge from `HarnessManager` into `crate::runtimes::run_runtime_turn`.
@@ -72,6 +74,23 @@ impl RuntimeEngine {
             model_id: params.model_id.clone(),
             effort: params.effort,
         });
+
+        // Capture a lossless handoff snapshot *before* persisting this turn's prompt
+        // so that if an external CLI runtime fails to resume its `external_session_id`
+        // (e.g. ACP `session/load` or Codex `thread/resume` falling back to a fresh
+        // session after a restart), blirp automatically injects prior session context.
+        let resume_handoff = self
+            .store
+            .get_session(&params.session_id)
+            .ok()
+            .flatten()
+            .filter(|_| {
+                self.store
+                    .recent_events(&params.session_id, 1)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+            })
+            .map(|sess| crate::context::build_handoff_markdown(&self.store, &sess));
 
         let segment_id = blirp_core::new_id();
         let user_turn_seq = self.persist_canonical_turn(
@@ -134,6 +153,7 @@ impl RuntimeEngine {
                     external_session_id: params.external_session_id,
                     final_text: String::new(),
                     stop_reason: StopReason::Cancelled,
+                    discovered_commands: Vec::new(),
                 };
             }
             if let Some(extra_ctx) = report.additional_context {
@@ -217,6 +237,14 @@ impl RuntimeEngine {
             },
         ));
 
+        let board_store = self.store.clone();
+        let board_sid = params.session_id.clone();
+        let board_reader: crate::runtimes::BoardReader = Arc::new(move || {
+            board_store
+                .get_harness_board(&board_sid)
+                .unwrap_or_default()
+        });
+
         let req_cwd_for_hooks = params.cwd.clone();
         let req_provider_for_hooks = params.provider_id.clone();
         let req = RuntimeTurnRequest {
@@ -234,6 +262,9 @@ impl RuntimeEngine {
             blirp_home: params.blirp_home,
             quota: Some(self.quota.clone()),
             steer: params.steer,
+            external_subagent: params.external_subagent,
+            resume_handoff,
+            board_reader: Some(board_reader),
         };
 
         let (
@@ -476,6 +507,10 @@ impl RuntimeEngine {
                             }
                         }
                     }
+                    HarnessEvent::BoardUpdated { ref items } => {
+                        let _ = fwd_store.put_harness_board(&fwd_sid, items);
+                        let _ = fwd_tx.send(ev);
+                    }
                     other => {
                         let _ = fwd_tx.send(other);
                     }
@@ -493,8 +528,10 @@ impl RuntimeEngine {
         match result {
             Ok(rt) => {
                 for quota in rt.quota_updates {
+                    let pid = quota.provider_id.clone();
                     self.quota.record(quota.clone());
-                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota });
+                    let merged = self.quota.get(&pid).unwrap_or(quota);
+                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota: merged });
                 }
                 if let Some(ref ext_id) = rt.external_session_id {
                     let _ = self.store.modify_session(&params.session_id, |s| {
@@ -546,6 +583,7 @@ impl RuntimeEngine {
                     external_session_id: rt.external_session_id,
                     final_text: rt.final_text,
                     stop_reason,
+                    discovered_commands: rt.discovered_commands,
                 }
             }
             Err(RuntimeError::Cancelled) => {
@@ -558,6 +596,7 @@ impl RuntimeEngine {
                     external_session_id: params.external_session_id,
                     final_text: String::new(),
                     stop_reason: StopReason::Cancelled,
+                    discovered_commands: Vec::new(),
                 }
             }
             Err(err) => {
@@ -582,6 +621,7 @@ impl RuntimeEngine {
                     external_session_id: params.external_session_id,
                     final_text: String::new(),
                     stop_reason: StopReason::Error,
+                    discovered_commands: Vec::new(),
                 }
             }
         }

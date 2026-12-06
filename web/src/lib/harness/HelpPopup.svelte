@@ -19,6 +19,7 @@
   const GROUP_ORDER: readonly { id: SlashCommandGroup; label: string }[] = [
     { id: 'popups', label: 'Inspect & Popups' },
     { id: 'controls', label: 'Model & Controls' },
+    { id: 'workflows', label: 'CLI Workflows' },
     { id: 'panels', label: 'Panels & Views' },
     { id: 'session', label: 'Session Actions' },
     { id: 'custom', label: 'Custom & Skills' },

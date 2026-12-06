@@ -43,6 +43,8 @@ pub(super) fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         context_limit: r.get("context_limit")?,
         cache_read_tokens: r.get("cache_read_tokens")?,
         cache_write_tokens: r.get("cache_write_tokens")?,
+        spawned_by_tool_call_id: r.get("spawned_by_tool_call_id")?,
+        agent_type: r.get("agent_type")?,
     })
 }
 
@@ -535,6 +537,14 @@ impl Store {
         self.read(|c| all(c, &sql, params![parent_id], |r| r.get(0)))
     }
 
+    /// Child sessions recorded under `parent_id`, ordered oldest first.
+    pub fn list_child_sessions(&self, parent_id: &str) -> Result<Vec<Session>> {
+        let sql = format!(
+            "SELECT * FROM sessions WHERE parent_session_id = ?1 AND {IS_CHILD} ORDER BY started_at ASC, id ASC"
+        );
+        self.read(|c| all(c, &sql, params![parent_id], session_row))
+    }
+
     pub fn insert_event(&self, e: Event) -> Result<bool> {
         self.apply(Change::Event(e))
     }
@@ -562,6 +572,54 @@ impl Store {
             None
         };
         Ok((items, next))
+    }
+
+    /// Most recent `limit` events for `session_id`, returned in ascending `seq` order.
+    pub fn recent_events(&self, session_id: &str, limit: i64) -> Result<Vec<Event>> {
+        let limit = limit.clamp(1, 1000);
+        let mut items = self.read(|c| {
+            all(
+                c,
+                "SELECT * FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+                params![session_id, limit],
+                event_row,
+            )
+        })?;
+        items.reverse();
+        Ok(items)
+    }
+
+    /// User prompt events (`kind = 'user'`) for `session_id` in ascending `seq` order.
+    /// When more than `limit` exist, preserves the first prompt plus the latest `limit - 1`
+    /// prompts so the session's original goal and most recent steers are never lost.
+    pub fn user_prompt_events(&self, session_id: &str, limit: i64) -> Result<Vec<Event>> {
+        let limit = limit.clamp(1, 500);
+        self.read(|c| {
+            let mut recent = all(
+                c,
+                "SELECT * FROM events WHERE session_id = ?1 AND kind = 'user' ORDER BY seq DESC LIMIT ?2",
+                params![session_id, limit],
+                event_row,
+            )?;
+            recent.reverse();
+            let first = all(
+                c,
+                "SELECT * FROM events WHERE session_id = ?1 AND kind = 'user' ORDER BY seq ASC LIMIT 1",
+                params![session_id],
+                event_row,
+            )?
+            .into_iter()
+            .next();
+            if let Some(first_ev) = first
+                && recent.first().is_none_or(|r| r.seq != first_ev.seq)
+            {
+                if recent.len() as i64 >= limit && !recent.is_empty() {
+                    recent.remove(0);
+                }
+                recent.insert(0, first_ev);
+            }
+            Ok(recent)
+        })
     }
 
     /// FTS5 search over events and records, ranked by bm25 (lower is better).
@@ -788,6 +846,8 @@ pub(super) mod tests {
             context_limit: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         }
     }
 

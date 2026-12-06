@@ -16,6 +16,7 @@
   import Square from '@lucide/svelte/icons/square';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import X from '@lucide/svelte/icons/x';
+  import { untrack } from 'svelte';
   import { api, errorMessage } from '../api/client';
   import type {
     CustomCommandItem,
@@ -29,10 +30,14 @@
   } from '../api/types.gen';
   import { app } from '../app.svelte';
   import { resumeSession, sessionOps } from '../manage';
+  import { sessionKey } from '../marks';
   import { isMac } from '../prefs';
+  import { href } from '../router';
+  import { navigate } from '../router.svelte';
   import { canResume, isLive } from '../status';
   import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
   import {
+    buildWorkflowPrompt,
     commandNeedsArg,
     formatLoopInterval,
     matchCommands,
@@ -43,6 +48,7 @@
     type SlashCommand,
   } from './commands';
   import CommandsPopup from './CommandsPopup.svelte';
+  import { draftStore, type ComposerAttachment } from './drafts.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
   import HelpPopup from './HelpPopup.svelte';
   import HooksPopup from './HooksPopup.svelte';
@@ -52,7 +58,6 @@
     insertInlineToken,
     mediaKindFromMime,
     removeAndRenumberImageToken,
-    type MediaKind,
   } from './media';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import ModelPicker from './ModelPicker.svelte';
@@ -83,6 +88,7 @@
     overview: ProvidersOverview | null;
     autofocus?: boolean;
     compact?: boolean;
+    isChildSession?: boolean;
     activePopup: ComposerPopup | null;
     onpopupchange: (popup: ComposerPopup | null) => void;
     ontoggledrawer: (tab: DrawerTab) => void;
@@ -103,6 +109,7 @@
     overview,
     autofocus = false,
     compact = false,
+    isChildSession = false,
     activePopup,
     onpopupchange,
     ontoggledrawer,
@@ -159,19 +166,13 @@
 
   const speechCtor = getSpeechRecognitionCtor();
 
-  interface ComposerAttachment {
-    name: string;
-    path: string;
-    kind: MediaKind;
-    size: number;
-    previewUrl: string | null;
-    imageIndex?: number;
-  }
+  const initialDraft = untrack(() => draftStore.load(session.id));
+  let loadedSessionId = untrack(() => session.id);
 
-  let draft = $state('');
-  let caretPos = $state(0);
-  let attachments: ComposerAttachment[] = $state([]);
-  let nextImageIndex = $state(1);
+  let draft = $state(initialDraft.text);
+  let caretPos = $state(initialDraft.text.length);
+  let attachments: ComposerAttachment[] = $state(initialDraft.attachments);
+  let nextImageIndex = $state(initialDraft.nextImageIndex);
   let uploading = $state(false);
   let dragOver = $state(false);
   let resuming = $state(false);
@@ -191,15 +192,36 @@
   let listening = $state(false);
   let recognition: SpeechRecognitionLike | null = null;
 
-  function revokeAttachments(list: readonly ComposerAttachment[]): void {
-    for (const a of list) {
-      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+  // Hydrate persisted draft whenever the active session changes.
+  $effect(() => {
+    const sid = session.id;
+    if (sid !== loadedSessionId) {
+      const loaded = draftStore.load(sid);
+      loadedSessionId = sid;
+      draft = loaded.text;
+      attachments = loaded.attachments;
+      nextImageIndex = loaded.nextImageIndex;
+      caretPos = loaded.text.length;
     }
-  }
+  });
 
+  // Persist draft text changes for the currently hydrated session.
+  $effect(() => {
+    const currentDraft = draft;
+    const sid = session.id;
+    if (loadedSessionId === sid) {
+      draftStore.saveText(sid, currentDraft);
+    }
+  });
+
+  let unmounted = false;
+  let commandsReqSeq = 0;
+
+  // Stop voice dictation on unmount; keep attachment preview URLs alive in draftStore.
   $effect(() => {
     return () => {
-      revokeAttachments(attachments);
+      unmounted = true;
+      commandsReqSeq++;
       if (recognition) {
         recognition.stop();
         recognition = null;
@@ -208,29 +230,59 @@
   });
 
   async function refreshCommands(): Promise<void> {
+    const sid = session.id;
+    const seq = ++commandsReqSeq;
     try {
-      customCommands = await api.sessions.commands(session.id);
+      const list = await api.sessions.commands(sid);
+      if (!unmounted && seq === commandsReqSeq && session.id === sid) {
+        customCommands = list;
+      }
     } catch {
       // Older or remote daemons may not expose /commands yet.
     }
   }
 
-  // Load custom slash commands / skills for the active session.
+  // Load custom slash commands / skills for the active session and whenever the provider changes.
   $effect(() => {
     const sid = session.id;
+    void stream.providerId;
+    const seq = ++commandsReqSeq;
     let cancelled = false;
     customCommands = [];
     api.sessions
       .commands(sid)
       .then((list) => {
-        if (!cancelled) customCommands = list;
+        if (!cancelled && !unmounted && seq === commandsReqSeq) {
+          customCommands = list;
+        }
       })
       .catch(() => {
         // Older or remote daemons may not expose /commands yet.
       });
     return () => {
       cancelled = true;
+      commandsReqSeq++;
     };
+  });
+
+  // Refresh CLI slash commands once after the first turn completes for a session/provider.
+  let prevCommandsKey = untrack(() => `${session.id}::${stream.providerId}`);
+  let prevWorking = untrack(() => stream.isWorking);
+  let refreshedAfterTurn = false;
+  $effect(() => {
+    const key = `${session.id}::${stream.providerId}`;
+    const working = stream.isWorking;
+    if (key !== prevCommandsKey) {
+      prevCommandsKey = key;
+      prevWorking = working;
+      refreshedAfterTurn = false;
+      return;
+    }
+    if (prevWorking && !working && !refreshedAfterTurn) {
+      refreshedAfterTurn = true;
+      void refreshCommands();
+    }
+    prevWorking = working;
   });
 
   const live = $derived(isLive(stream.status));
@@ -532,22 +584,25 @@
     }
   }
 
-  function runSlashCommand(raw: string): boolean {
+  type SlashCommandOutcome = 'unhandled' | 'failed' | 'ui' | 'sent';
+
+  function runSlashCommand(raw: string, attachmentPaths: string[] = []): SlashCommandOutcome {
     const { cmd, arg } = parseSlashInput(raw);
 
     switch (cmd) {
       case '/mcp':
         onpopupchange({ kind: 'mcp' });
-        return true;
+        return 'ui';
       case '/hooks':
         onpopupchange({ kind: 'hooks' });
-        return true;
+        return 'ui';
       case '/loop':
-      case '/loops': {
+      case '/loops':
+      case '/schedule': {
         const parsed = parseLoopCommandArg(arg);
         if (!parsed) {
           app.toast('Usage: /loop [interval] <prompt> · /loop list · /loop stop [id|all]');
-          return true;
+          return 'ui';
         }
         if (parsed.action === 'list') {
           if (stream.loops.length === 0) {
@@ -558,22 +613,22 @@
               .join(' | ');
             app.toast(`${stream.loops.length} active loop(s): ${summary}`, 'info');
           }
-          return true;
+          return 'ui';
         }
         if (parsed.action === 'stop') {
-          stream.cancelLoop(parsed.loopId ?? null);
+          if (!stream.cancelLoop(parsed.loopId ?? null)) return 'failed';
           app.toast(parsed.loopId ? 'Stopped loop' : 'Stopped all loops', 'info');
-          return true;
+          return 'ui';
         }
         if (parsed.prompt) {
-          stream.createLoop(parsed.intervalSecs ?? 600, parsed.prompt);
+          if (!stream.createLoop(parsed.intervalSecs ?? 600, parsed.prompt)) return 'failed';
           app.toast(
             `Loop started (every ${formatLoopInterval(parsed.intervalSecs ?? 600)}): ${parsed.prompt.slice(0, 60)}`,
             'info',
           );
           onsent?.();
         }
-        return true;
+        return 'ui';
       }
       case '/model': {
         if (arg && overview) {
@@ -597,67 +652,114 @@
             (x) => `${x.pid}/${x.mid}`.toLowerCase() === q || x.mid.toLowerCase() === q,
           );
           if (exact) {
-            stream.switchModel(exact.pid, exact.mid);
+            if (!stream.switchModel(exact.pid, exact.mid)) return 'failed';
             app.toast(`Switched model to ${exact.name}`, 'info');
-            return true;
+            return 'ui';
           }
           if (matches.length === 1 && matches[0]) {
-            stream.switchModel(matches[0].pid, matches[0].mid);
+            if (!stream.switchModel(matches[0].pid, matches[0].mid)) return 'failed';
             app.toast(`Switched model to ${matches[0].name}`, 'info');
-            return true;
+            return 'ui';
           }
         }
         onpopupchange({ kind: 'model', query: arg || undefined });
-        return true;
+        return 'ui';
       }
       case '/status':
         onpopupchange({ kind: 'status', tab: 'overview' });
-        return true;
+        return 'ui';
       case '/cost':
       case '/usage':
       case '/context':
         onpopupchange({ kind: 'status', tab: 'cost' });
-        return true;
+        return 'ui';
       case '/skills':
       case '/commands':
+      case '/prompts':
         onpopupchange({ kind: 'commands' });
-        return true;
+        return 'ui';
+      case '/doctor': {
+        onpopupchange({ kind: 'status', tab: 'overview' });
+        const daemonState =
+          app.auth === 'ok' && app.conn === 'open'
+            ? 'daemon ok'
+            : `daemon ${app.auth === 'offline' ? 'offline' : app.conn}`;
+        const activeProvider = stream.providerId || session.provider_id || 'default';
+        const activeModel = stream.modelId || session.model_id || 'unset';
+        const installedClis = app.agents.filter((a) => a.installed).length;
+        const quotaSummary = activeQuota
+          ? activeQuotaLabel
+            ? `quota ${activeQuotaLabel}`
+            : `quota ${activeQuota.status}`
+          : 'quota n/a';
+        app.toast(
+          `${daemonState} · ${activeProvider}/${activeModel} · ${installedClis} CLIs installed · ${quotaSummary}`,
+          'info',
+        );
+        return 'ui';
+      }
+      case '/config':
+      case '/settings':
+        navigate(href.settings());
+        return 'ui';
       case '/help':
         onpopupchange({ kind: 'help' });
-        return true;
-      case '/rewind': {
+        return 'ui';
+      case '/rewind':
+      case '/undo': {
         if (arg) {
           if (!/^\d+$/.test(arg)) {
             app.toast('Usage: /rewind [turn_number]');
-            return true;
+            return 'ui';
           }
           const parsed = Number.parseInt(arg, 10);
           if (!Number.isInteger(parsed) || parsed < 0) {
             app.toast('Usage: /rewind [turn_number]');
-            return true;
+            return 'ui';
           }
           void rewindFromSlash(parsed);
-          return true;
+          return 'ui';
         }
         onpopupchange({ kind: 'rewind' });
-        return true;
+        return 'ui';
       }
-      case '/effort': {
+      case '/effort':
+      case '/reasoning': {
         if (arg) {
           const lower = arg.toLowerCase();
           if (!(EFFORT_ORDER as readonly string[]).includes(lower)) {
             app.toast(`Unknown effort "${arg}". Use: ${EFFORT_ORDER.join(', ')}`);
-            return true;
+            return 'ui';
           }
           const target = lower as EffortLevel;
-          stream.setEffort(target);
+          if (!stream.setEffort(target)) return 'failed';
           app.toast(`Reasoning effort: ${target}`, 'info');
-          return true;
+          return 'ui';
         }
         const target = nextEffort(stream.effort, activeModelSpec?.effort_levels);
-        stream.setEffort(target);
+        if (!stream.setEffort(target)) return 'failed';
         app.toast(`Reasoning effort: ${target}`, 'info');
-        return true;
+        return 'ui';
+      }
+      case '/fast': {
+        const lower = arg.toLowerCase();
+        let target: EffortLevel;
+        if (lower === 'on') {
+          target = 'low';
+        } else if (lower === 'off') {
+          target = 'high';
+        } else if (!lower) {
+          target = stream.effort === 'low' ? 'high' : 'low';
+        } else {
+          app.toast('Usage: /fast [on|off]');
+          return 'ui';
+        }
+        if (!stream.setEffort(target)) return 'failed';
+        app.toast(
+          target === 'low' ? 'Fast mode enabled (effort: low)' : 'Fast mode disabled (effort: high)',
+          'info',
+        );
+        return 'ui';
       }
       case '/mode':
       case '/permissions': {
@@ -665,63 +767,165 @@
           const lower = arg.toLowerCase();
           if (!(PERMISSION_ORDER as readonly string[]).includes(lower)) {
             app.toast(`Unknown mode "${arg}". Use: ${PERMISSION_ORDER.join(', ')}`);
-            return true;
+            return 'ui';
           }
           const target = lower as PermissionMode;
-          stream.setPermissionMode(target);
+          if (!stream.setPermissionMode(target)) return 'failed';
           app.toast(`Permission mode: ${permissionLabel(target)}`, 'info');
-          return true;
+          return 'ui';
         }
         const target = nextPermissionMode(stream.permissionMode);
-        stream.setPermissionMode(target);
+        if (!stream.setPermissionMode(target)) return 'failed';
         app.toast(`Permission mode: ${permissionLabel(target)}`, 'info');
-        return true;
+        return 'ui';
       }
       case '/plan': {
-        const next: PermissionMode = stream.permissionMode === 'plan' ? 'ask' : 'plan';
-        stream.setPermissionMode(next);
-        app.toast(`Permission mode: ${permissionLabel(next)}`, 'info');
-        return true;
+        if (!arg) {
+          const next: PermissionMode = stream.permissionMode === 'plan' ? 'ask' : 'plan';
+          if (!stream.setPermissionMode(next)) return 'failed';
+          app.toast(`Permission mode: ${permissionLabel(next)}`, 'info');
+          return 'ui';
+        }
+        const activeProvider = stream.providerId || session.provider_id || '';
+        const prompt = buildWorkflowPrompt('/plan', arg, activeProvider);
+        if (!prompt) {
+          app.toast('Usage: /plan [task]');
+          return 'ui';
+        }
+        if (!stream.setPermissionMode('plan')) return 'failed';
+        if (!stream.sendPrompt(prompt, attachmentPaths, 'queue')) return 'failed';
+        onsent?.();
+        return 'sent';
       }
       case '/compact':
-        stream.compact(arg || null);
+        if (!stream.compact(arg || null)) return 'failed';
         app.toast('Compacting conversation context…', 'info');
-        return true;
+        return 'ui';
       case '/verbose':
         ontoggleverbose();
-        return true;
+        return 'ui';
       case '/review':
-      case '/diff':
-        ontoggledrawer('review');
-        return true;
+      case '/diff': {
+        if (!arg) {
+          ontoggledrawer('review');
+          return 'ui';
+        }
+        const activeProvider = stream.providerId || session.provider_id || '';
+        const prompt = buildWorkflowPrompt('/code-review', arg, activeProvider);
+        if (!prompt) return 'ui';
+        if (!stream.sendPrompt(prompt, attachmentPaths, 'queue')) return 'failed';
+        onsent?.();
+        return 'sent';
+      }
+      case '/init':
+      case '/btw':
+      case '/side':
+      case '/code-review':
+      case '/goal':
+      case '/grill-me':
+      case '/teamwork':
+      case '/boost':
+      case '/learn':
+      case '/browser':
+      case '/add-dir': {
+        const activeProvider = stream.providerId || session.provider_id || '';
+        const prompt = buildWorkflowPrompt(cmd, arg, activeProvider);
+        if (!prompt) {
+          const meta = allCommands.find(
+            (c) => c.name === cmd || (c.aliases?.includes(cmd) ?? false),
+          );
+          app.toast(`Usage: ${meta?.usage ?? `${cmd} <args>`}`);
+          return 'ui';
+        }
+        if (!stream.sendPrompt(prompt, attachmentPaths, 'queue')) return 'failed';
+        onsent?.();
+        return 'sent';
+      }
+      case '/files':
+        ontoggledrawer('file');
+        return 'ui';
       case '/audit':
         ontoggledrawer('audit');
-        return true;
+        return 'ui';
       case '/board':
         ontoggledrawer('board');
-        return true;
+        return 'ui';
       case '/details':
         ontoggledrawer('details');
-        return true;
+        return 'ui';
       case '/memory':
         onopenmemory();
-        return true;
+        return 'ui';
       case '/agents':
         ontoggleagents?.();
-        return true;
+        return 'ui';
       case '/terminal':
         ontoggleterminal();
-        return true;
+        return 'ui';
       case '/fork':
+      case '/branch':
         sessionOps.fork(session);
-        return true;
+        return 'ui';
       case '/new':
         app.openNewSession(session.project_id, session.machine_id);
-        return true;
+        return 'ui';
       case '/rename':
         if (arg) void renameFromSlash(arg);
         else sessionOps.rename(session);
-        return true;
+        return 'ui';
+      case '/copy': {
+        let nth = 1;
+        if (arg) {
+          if (!/^\d+$/.test(arg)) {
+            app.toast('Usage: /copy [n]');
+            return 'ui';
+          }
+          const parsed = Number.parseInt(arg, 10);
+          if (!Number.isInteger(parsed) || parsed < 1) {
+            app.toast('Usage: /copy [n]');
+            return 'ui';
+          }
+          nth = parsed;
+        }
+        let foundCount = 0;
+        let targetText: string | null = null;
+        for (let i = stream.items.length - 1; i >= 0; i--) {
+          const it = stream.items[i];
+          if (it && it.kind === 'assistant' && it.text.trim()) {
+            foundCount++;
+            if (foundCount === nth) {
+              targetText = it.text;
+              break;
+            }
+          }
+        }
+        if (!targetText) {
+          app.toast(
+            nth > 1 ? `No assistant reply #${nth} found to copy.` : 'No assistant reply to copy yet.',
+            'info',
+          );
+          return 'ui';
+        }
+        sessionOps.copy(targetText, nth > 1 ? `Reply #${nth}` : 'Last reply');
+        return 'ui';
+      }
+      case '/pin': {
+        const pinned = app.pinned.has(sessionKey(session.id));
+        sessionOps.setPinned(session, !pinned);
+        return 'ui';
+      }
+      case '/resume': {
+        if (!live && canResume(session)) {
+          void handleResume();
+        } else {
+          navigate(href.sessions());
+        }
+        return 'ui';
+      }
+      case '/worktree':
+        app.openNewSession(session.project_id, session.machine_id);
+        app.toast('Pick Worktree in New Session to start on an isolated branch', 'info');
+        return 'ui';
       case '/export': {
         const fmt = arg.toLowerCase();
         if (!fmt || fmt === 'md' || fmt === 'markdown') {
@@ -731,40 +935,40 @@
         } else {
           app.toast('Usage: /export [md|json]');
         }
-        return true;
+        return 'ui';
       }
       case '/cancel':
         if (stream.isWorking) {
-          stream.cancelTurn();
+          if (!stream.cancelTurn()) return 'failed';
           app.toast('Cancelling active turn…', 'info');
         } else {
           app.toast('No active turn to cancel.', 'info');
         }
-        return true;
+        return 'ui';
       case '/stop':
+      case '/quit':
+      case '/exit':
         sessionOps.stop(session);
-        return true;
+        return 'ui';
       case '/clear':
         stream.clearLocalView();
         app.toast('Cleared viewport (history preserved on reload)', 'info');
-        return true;
+        return 'ui';
       default: {
         const custom = customCommands.find((c) => {
           const rawName = c.name.trim();
           const normalized = (rawName.startsWith('/') ? rawName : `/${rawName}`).toLowerCase();
           return normalized === cmd;
         });
-        if (!custom) return false;
+        if (!custom) return 'unhandled';
         const expanded = custom.prompt.includes('$ARGUMENTS')
           ? custom.prompt.replaceAll('$ARGUMENTS', arg)
           : arg
             ? `${custom.prompt}\n\n${arg}`
             : custom.prompt;
-        if (stream.sendPrompt(expanded, [], 'queue')) {
-          onsent?.();
-          return true;
-        }
-        return false;
+        if (!stream.sendPrompt(expanded, attachmentPaths, 'queue')) return 'failed';
+        onsent?.();
+        return 'sent';
       }
     }
   }
@@ -774,8 +978,11 @@
       draft = `${cmd.name} `;
       caretPos = draft.length;
     } else {
-      draft = '';
-      runSlashCommand(cmd.name);
+      const outcome = runSlashCommand(cmd.name, []);
+      if (outcome === 'sent' || outcome === 'ui') {
+        draft = '';
+        caretPos = 0;
+      }
     }
     textareaEl?.focus();
   }
@@ -785,21 +992,35 @@
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
 
-    if (text.startsWith('/') && attachments.length === 0) {
-      if (runSlashCommand(text)) {
+    const paths = attachments.map((a) => a.path);
+
+    if (text.startsWith('/')) {
+      const outcome = runSlashCommand(text, paths);
+      if (outcome === 'sent') {
         draft = '';
+        caretPos = 0;
+        attachments = [];
+        nextImageIndex = 1;
+        draftStore.clear(session.id, true);
+        return;
+      }
+      if (outcome === 'ui') {
+        draft = '';
+        caretPos = 0;
+        return;
+      }
+      if (outcome === 'failed') {
         return;
       }
     }
 
-    const paths = attachments.map((a) => a.path);
     const mode = steer ? 'steer' : 'queue';
     if (stream.sendPrompt(text, paths, mode)) {
       draft = '';
       caretPos = 0;
-      revokeAttachments(attachments);
       attachments = [];
       nextImageIndex = 1;
+      draftStore.clear(session.id, true);
       onsent?.();
     }
   }
@@ -911,6 +1132,7 @@
       return false;
     });
     if (fits.length === 0) return;
+    const targetSessionId = session.id;
     uploading = true;
     try {
       for (const rawFile of fits) {
@@ -929,10 +1151,42 @@
             ? rawFile
             : new File([rawFile], displayName, { type: rawFile.type });
         try {
-          const uploaded = await api.sessions.upload(session.id, file);
+          const uploaded = await api.sessions.upload(targetSessionId, file);
           const kind = mediaKindFromMime(file.type, displayName);
           const previewUrl =
             kind === 'image' || kind === 'video' ? URL.createObjectURL(file) : null;
+          if (unmounted || session.id !== targetSessionId) {
+            const stored = draftStore.load(targetSessionId);
+            let storedNextIdx = stored.nextImageIndex;
+            let imageIndex: number | undefined;
+            let nextText = stored.text;
+            if (kind === 'image') {
+              imageIndex = storedNextIdx++;
+              const inserted = insertInlineToken(
+                stored.text,
+                stored.text.length,
+                `[Image #${imageIndex}]`,
+              );
+              nextText = inserted.text;
+            }
+            draftStore.saveText(targetSessionId, nextText);
+            draftStore.saveAttachments(
+              targetSessionId,
+              [
+                ...stored.attachments,
+                {
+                  name: displayName,
+                  path: uploaded.path,
+                  kind,
+                  size: file.size,
+                  previewUrl,
+                  imageIndex,
+                },
+              ],
+              storedNextIdx,
+            );
+            continue;
+          }
           let imageIndex: number | undefined;
           if (kind === 'image') {
             imageIndex = nextImageIndex++;
@@ -962,12 +1216,14 @@
               imageIndex,
             },
           ];
+          draftStore.saveText(targetSessionId, draft);
+          draftStore.saveAttachments(targetSessionId, attachments, nextImageIndex);
         } catch (e) {
           app.toast(`Could not upload ${displayName}: ${errorMessage(e)}`);
         }
       }
     } finally {
-      uploading = false;
+      if (!unmounted) uploading = false;
     }
   }
 
@@ -991,6 +1247,8 @@
         nextImageIndex = 1;
       }
     }
+    draftStore.saveText(session.id, draft);
+    draftStore.saveAttachments(session.id, attachments, nextImageIndex);
   }
 
   function onPaste(e: ClipboardEvent): void {
@@ -1001,6 +1259,7 @@
   }
 
   function onDragOver(e: DragEvent): void {
+    if (isChildSession) return;
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
     dragOver = true;
@@ -1009,12 +1268,46 @@
 
   function onDrop(e: DragEvent): void {
     dragOver = false;
+    if (isChildSession) return;
     const action = dropAction(e.dataTransfer);
     if (action.kind !== 'upload') return;
     e.preventDefault();
     e.stopPropagation();
     onfiledrop?.();
     void uploadFiles(action.files, action.folders);
+  }
+
+  const canControlChild = $derived(
+    isLive(stream.status) && app.control && !stream.readonly && session.origin !== 'external',
+  );
+
+  const childReadonlyText = $derived.by(() => {
+    if (stream.status === 'failed') return 'Failed · Read-only transcript';
+    if (stream.status === 'detached' || session.stopped_by_user) {
+      return 'Stopped · Partial transcript kept';
+    }
+    if (!live) return 'Completed · Read-only transcript';
+    if (session.origin === 'external') return 'Running inside parent CLI · Live transcript';
+    return 'Running · Read-only view';
+  });
+
+  function submitChildSteer(): void {
+    if (!canControlChild) return;
+    const text = draft.trim();
+    if (!text) return;
+    if (stream.sendPrompt(text, [], 'steer')) {
+      draft = '';
+      caretPos = 0;
+      draftStore.clear(session.id, true);
+      onsent?.();
+    }
+  }
+
+  function onChildKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submitChildSteer();
+    }
   }
 
   function cycleEffort(): void {
@@ -1127,6 +1420,29 @@
   </div>
 {/snippet}
 
+{#snippet quotaPill()}
+  {#if activeQuotaLabel}
+    <button
+      type="button"
+      class="quota-mini-pill tone-{activeQuotaTone}"
+      title={activeQuotaTooltip}
+      onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+    >
+      {#if highestQuotaWindow !== null}
+        <span class="quota-mini-track" aria-hidden="true">
+          <span
+            class="quota-mini-fill"
+            style:width="{Math.min(100, Math.round(activeQuotaMaxPct))}%"
+          ></span>
+        </span>
+      {:else}
+        <Gauge size={11} aria-hidden="true" />
+      {/if}
+      <span class="quota-mini-text num">{activeQuotaLabel}</span>
+    </button>
+  {/if}
+{/snippet}
+
 <div
   class="composer-shell"
   class:compact
@@ -1138,6 +1454,40 @@
   ondrop={onDrop}
 >
   <div class="composer-inner">
+    {#if isChildSession}
+      {#if canControlChild}
+        <div class="child-steer-wrap">
+          <div class="child-steer-frame">
+            <textarea
+              bind:this={textareaEl}
+              class="child-steer-input"
+              rows="1"
+              bind:value={draft}
+              placeholder="Steer this agent..."
+              aria-label="Steer this agent"
+              onkeydown={onChildKeydown}
+            ></textarea>
+            <button
+              type="button"
+              class="child-steer-send"
+              title="Send steering message (Enter)"
+              aria-label="Send steering message"
+              disabled={!draft.trim()}
+              onclick={submitChildSteer}
+            >
+              <ArrowUp size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <p class="child-steer-hint">
+            Delivered at its next turn. The parent keeps waiting and is not interrupted.
+          </p>
+        </div>
+      {:else}
+        <div class="child-readonly-bar" role="status">
+          <span class="muted small">{childReadonlyText}</span>
+        </div>
+      {/if}
+    {:else}
     {#if showQuotaWarning && activeQuota}
       <div
         class="quota-warn-banner tone-{activeQuotaTone === 'crit' ? 'crit' : 'warn'}"
@@ -1312,17 +1662,7 @@
             {#if ctxLimit > 0 || stream.contextUsed > 0}
               {@render ctxMeter()}
             {/if}
-            {#if compact && activeQuotaLabel}
-              <button
-                type="button"
-                class="quota-mini-pill tone-{activeQuotaTone}"
-                title={activeQuotaTooltip}
-                onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
-              >
-                <Gauge size={11} aria-hidden="true" />
-                <span class="num">{activeQuotaLabel}</span>
-              </button>
-            {/if}
+            {@render quotaPill()}
             {#if app.control && canResume(session)}
               <button type="button" class="btn sm primary" disabled={resuming} onclick={handleResume}>
                 <Play size={11} fill="currentColor" aria-hidden="true" />{resuming ? 'Resuming…' : 'Resume session'}
@@ -1506,17 +1846,7 @@
           <div class="bar-right">
             {@render ctxMeter()}
 
-            {#if compact && activeQuotaLabel}
-              <button
-                type="button"
-                class="quota-mini-pill tone-{activeQuotaTone}"
-                title={activeQuotaTooltip}
-                onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
-              >
-                <Gauge size={11} aria-hidden="true" />
-                <span class="num">{activeQuotaLabel}</span>
-              </button>
-            {/if}
+            {@render quotaPill()}
 
             <input
               bind:this={fileInputEl}
@@ -1554,20 +1884,29 @@
               <Paperclip size={14} />
             </button>
 
+            {#if stream.runningSubagentsCount > 0}
+              <span class="agents-running-note">
+                {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'} running
+              </span>
+            {/if}
+
             {#if stream.isWorking}
               <button
                 type="button"
                 class="btn sm danger stop-btn"
                 title="Cancel active turn"
+                aria-label="Cancel active turn"
                 disabled={!app.control || stream.readonly}
                 onclick={() => stream.cancelTurn()}
               >
-                <Square size={10} fill="currentColor" aria-hidden="true" />Stop
+                <Square size={10} fill="currentColor" aria-hidden="true" />
+                <span>Stop</span>
               </button>
               <button
                 type="button"
                 class="btn sm steer-btn"
                 title="Steer current turn without restarting ({isMac ? '⌘' : 'Ctrl+'}Enter)"
+                aria-label="Steer current turn"
                 disabled={disabled || (!draft.trim() && attachments.length === 0)}
                 onclick={() => submit(true)}
               >
@@ -1591,6 +1930,7 @@
       </div>
       {/if}
     </div>
+    {/if}
   </div>
 </div>
 
@@ -1997,7 +2337,8 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
     flex-wrap: nowrap;
   }
   .ctrl-pill {
@@ -2033,8 +2374,8 @@
   }
   .model-pill {
     flex: 0 1 auto;
-    min-width: 72px;
-    max-width: 210px;
+    min-width: 60px;
+    max-width: 185px;
     background: var(--panel-2);
     border-color: var(--border);
     color: var(--text);
@@ -2064,9 +2405,10 @@
   .ctx-pill {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
+    flex: none;
     height: 28px;
-    padding: 0 10px;
+    padding: 0 8px;
     border-radius: var(--radius-sm);
     background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
@@ -2081,8 +2423,8 @@
     background: var(--panel-3);
   }
   .ctx-track {
-    width: 64px;
-    height: 6px;
+    width: 44px;
+    height: 5px;
     border-radius: 999px;
     background: var(--panel-3);
     overflow: hidden;
@@ -2258,15 +2600,20 @@
   .quota-mini-pill {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: 999px;
-    background: var(--panel);
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
     color: var(--text-2);
-    font-size: 11px;
+    font-size: 11.5px;
+    font-weight: 500;
     white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 175px;
+    overflow: hidden;
     cursor: pointer;
     transition:
       border-color 0.12s ease,
@@ -2275,23 +2622,140 @@
   }
   .quota-mini-pill:hover {
     border-color: var(--border-strong);
-    background: var(--panel-2);
+    background: var(--panel-3);
     color: var(--text);
+  }
+  .quota-mini-track {
+    width: 26px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--panel-3);
+    overflow: hidden;
+    flex: none;
+  }
+  .quota-mini-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-2);
+    transition: width 0.2s ease;
+  }
+  .quota-mini-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
   .quota-mini-pill.tone-warn {
     border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
     background: var(--waiting-bg);
     color: var(--warn);
   }
+  .quota-mini-pill.tone-warn .quota-mini-fill {
+    background: var(--waiting);
+  }
   .quota-mini-pill.tone-crit {
     border-color: color-mix(in srgb, var(--failed) 50%, var(--border));
     background: var(--failed-bg);
     color: var(--failed);
   }
+  .quota-mini-pill.tone-crit .quota-mini-fill {
+    background: var(--failed);
+  }
 
+  .bar-right :global(.icon-btn) {
+    flex: none;
+  }
+  .agents-running-note {
+    font-size: 11.5px;
+    color: var(--text-3);
+    white-space: nowrap;
+    flex: none;
+    margin-right: 2px;
+  }
+  .child-steer-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .child-steer-frame {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 8px 8px 8px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    background: var(--panel);
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
+    transition:
+      border-color 0.14s ease,
+      box-shadow 0.14s ease;
+  }
+  .child-steer-frame:focus-within {
+    border-color: color-mix(in srgb, var(--focus) 55%, var(--border-strong));
+    box-shadow:
+      0 2px 12px rgb(0 0 0 / 0.1),
+      0 0 0 2px color-mix(in srgb, var(--focus) 14%, transparent);
+  }
+  .child-steer-input {
+    flex: 1;
+    min-width: 0;
+    min-height: 24px;
+    max-height: 160px;
+    padding: 2px 0;
+    border: 0;
+    background: transparent;
+    resize: none;
+    outline: none;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--text);
+  }
+  .child-steer-input::placeholder {
+    color: var(--text-3);
+  }
+  .child-steer-send {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--primary);
+    color: var(--on-primary);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    transition:
+      background-color 0.12s ease,
+      opacity 0.12s ease;
+  }
+  .child-steer-send:hover:not(:disabled) {
+    background: var(--primary-hover);
+  }
+  .child-steer-send:disabled {
+    opacity: 0.32;
+    cursor: default;
+  }
+  .child-steer-hint {
+    margin: 0;
+    padding: 0 4px;
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+  .child-readonly-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 9px 14px;
+    border: 1px solid var(--hairline-soft);
+    border-radius: var(--radius);
+    background: var(--panel-2);
+  }
   .send-btn,
   .steer-btn,
   .stop-btn {
+    flex: none;
     height: 28px;
     padding: 0 11px;
     border-radius: var(--radius-sm);
@@ -2353,6 +2817,16 @@
     width: 42px;
     height: 5px;
   }
+  .composer-shell.compact .quota-mini-pill {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+    border-radius: 999px;
+    max-width: 150px;
+  }
+  .composer-shell.compact .quota-mini-track {
+    display: none;
+  }
   .composer-shell.compact .send-btn,
   .composer-shell.compact .steer-btn,
   .composer-shell.compact .stop-btn {
@@ -2361,7 +2835,43 @@
     font-size: 11.5px;
   }
 
-  @container composer (max-width: 540px) {
+  @container composer (max-width: 680px) {
+    .ctx-track {
+      width: 28px;
+    }
+    .quota-mini-track {
+      display: none;
+    }
+    .ctrl-pill {
+      padding: 0 6px;
+      font-size: 11.5px;
+    }
+    .model-pill {
+      max-width: 135px;
+    }
+  }
+
+  @container composer (max-width: 580px) {
+    .composer-shell:not(.compact) .steer-btn span,
+    .composer-shell:not(.compact) .stop-btn span {
+      display: none;
+    }
+    .composer-shell:not(.compact) .steer-btn,
+    .composer-shell:not(.compact) .stop-btn {
+      padding: 0 7px;
+    }
+    .composer-shell:not(.compact) .send-btn {
+      padding: 0 8px;
+    }
+    .composer-shell:not(.compact) .ctrl-pill {
+      padding: 0 5px;
+    }
+    .composer-shell:not(.compact) .quota-mini-pill {
+      max-width: 115px;
+    }
+  }
+
+  @container composer (max-width: 440px) {
     .composer-bar {
       flex-wrap: wrap;
     }
@@ -2379,7 +2889,7 @@
       padding: 0 10px 10px;
     }
   }
-  @media (max-width: 520px) {
+  @media (max-width: 440px) {
     .composer-bar {
       flex-wrap: wrap;
     }

@@ -36,13 +36,14 @@
   import type { LightboxItem } from './MediaLightbox.svelte';
   import QuestionPopup from './QuestionPopup.svelte';
   import { extractAssistantQuestions, type InteractiveQuestion } from './questions';
-  import SubagentCard from './SubagentCard.svelte';
+  import { consumeScrollPos, saveScrollPos } from './nav.svelte';
+  import SubagentBlock from './SubagentBlock.svelte';
   import {
     extractShellCommand,
     formatDurationMs,
+    formatSubagentToolLine,
     formatTokens,
-    isSubagentTool,
-    summarizeInput,
+    formatWholeSeconds,
     type HarnessStreamStore,
     type StreamItem,
     type SubagentEntry,
@@ -54,11 +55,12 @@
     verbose: boolean;
     compact?: boolean;
     focused?: boolean;
+    isChildSession?: boolean;
     onreverted?: (restoredPrompt?: string) => void;
     onopenmedia?: (item: LightboxItem) => void;
     onopenfile?: (target: OpenFileTarget) => void;
     onquickprompt?: (prompt: string) => void;
-    oninspectsubagent?: (subId: string) => void;
+    onopensubagent?: (childSessionId: string) => void;
   }
 
   let {
@@ -67,11 +69,12 @@
     verbose,
     compact = false,
     focused = true,
+    isChildSession = false,
     onreverted,
     onopenmedia,
     onopenfile,
     onquickprompt,
-    oninspectsubagent,
+    onopensubagent,
   }: Props = $props();
 
   const QUICK_PROMPTS: readonly string[] = [
@@ -158,34 +161,25 @@
     return map;
   });
 
-  const subagentByCallId = $derived.by(() => {
-    const map = new Map<string, SubagentEntry>();
-    for (const s of stream.subagents) {
-      if (s.toolCallId) map.set(s.toolCallId, s);
-    }
-    return map;
-  });
+  const SPAWN_TOOL_NAMES = new Set(['spawn_agent', 'spawn_subagent', 'Agent', 'Task']);
 
-  const toolItemByCallId = $derived.by(() => {
-    const map = new Map<string, ToolItem>();
-    for (const it of stream.items) {
-      if (it.kind === 'tool') map.set(it.callId, it);
-    }
-    return map;
-  });
-
-  // Hide raw `spawn_subagent` tool rows when a dedicated session SubagentCard exists for that call.
+  // Hide raw spawn tool rows when a dedicated SubagentBlock exists for that call.
   const hiddenSpawnCallIds = $derived.by(() => {
     const set = new Set<string>();
     for (const s of stream.subagents) {
-      if (s.kind === 'session' && s.toolCallId) set.add(s.toolCallId);
+      if (s.toolCallId) set.add(s.toolCallId);
     }
     return set;
   });
 
   const entries: RenderEntry[] = $derived.by(() => {
     const raw = stream.visibleItems.filter(
-      (it) => !(it.kind === 'tool' && it.name === 'spawn_subagent' && hiddenSpawnCallIds.has(it.callId)),
+      (it) =>
+        !(
+          it.kind === 'tool' &&
+          SPAWN_TOOL_NAMES.has(it.name) &&
+          hiddenSpawnCallIds.has(it.callId)
+        ),
     );
     if (verbose) return raw.map((item) => ({ kind: 'item', item }));
 
@@ -211,6 +205,32 @@
     }
     flush();
     return out;
+  });
+
+  const lastSubagentEntryIdx = $derived.by(() => {
+    if (stream.runningSubagentsCount <= 0) return -1;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e && e.kind === 'item' && e.item.kind === 'subagent') return i;
+    }
+    return -1;
+  });
+
+  const firstUserItemId = $derived.by(() => {
+    if (!isChildSession) return null;
+    for (const it of stream.visibleItems) {
+      if (it.kind === 'user') return it.id;
+    }
+    return null;
+  });
+
+  const lastAssistantItemId = $derived.by(() => {
+    if (!stream.isStreamingAssistant) return null;
+    for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
+      const it = stream.visibleItems[i];
+      if (it && it.kind === 'assistant') return it.id;
+    }
+    return null;
   });
 
   function groupSummary(tools: readonly ToolItem[]): string {
@@ -261,6 +281,42 @@
       }
     });
   }
+
+  export function saveScroll(): void {
+    if (scrollEl) saveScrollPos(session.id, scrollEl.scrollTop);
+  }
+
+  // Restore saved scroll position when returning from a child session once items render.
+  let prevScrollSessionId: string | null = null;
+  let restoredForSessionId: string | null = null;
+  $effect(() => {
+    const sid = session.id;
+    const itemCount = entries.length;
+    const hasSnap = stream.hasSnapshot;
+    const el = scrollEl;
+    if (sid !== prevScrollSessionId) {
+      prevScrollSessionId = sid;
+      restoredForSessionId = null;
+      pinnedToBottom = true;
+    }
+    if (!el || restoredForSessionId === sid) return;
+    if (itemCount === 0 && !hasSnap) return;
+    restoredForSessionId = sid;
+    const saved = consumeScrollPos(sid);
+    if (saved !== null) {
+      pinnedToBottom = false;
+      void tick().then(() => {
+        requestAnimationFrame(() => {
+          if (scrollEl && session.id === sid) {
+            scrollEl.scrollTop = saved;
+            lastClientHeight = scrollEl.clientHeight;
+            lastScrollHeight = scrollEl.scrollHeight;
+            lastScrollTop = scrollEl.scrollTop;
+          }
+        });
+      });
+    }
+  });
 
   // Keep pinned to bottom when new stream content or approvals arrive.
   $effect(() => {
@@ -563,7 +619,8 @@
     stream.pendingApprovals.some((a) => a.tool === 'ask_user'),
   );
   const showDetectedQuestions = $derived(
-    lastAssistantForQuestions !== null &&
+    !isChildSession &&
+      lastAssistantForQuestions !== null &&
       detectedQuestions.length > 0 &&
       dismissedQuestionItemId !== lastAssistantForQuestions.id &&
       !hasAskUserApproval,
@@ -627,6 +684,15 @@
   <div class="stream" bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
     <div class="stream-inner" bind:this={innerEl}>
       {#if entries.length === 0}
+        {#if isChildSession}
+          <div class="child-empty muted small">
+            {#if isLive(stream.status)}
+              Starting subagent…
+            {:else}
+              No transcript entries recorded.
+            {/if}
+          </div>
+        {:else}
         <div class="welcome">
           <div class="welcome-icon" aria-hidden="true">
             <Sparkles size={20} />
@@ -667,8 +733,9 @@
             Type <code class="mono">/</code> for slash commands or <code class="mono">@</code> to reference project files.
           </p>
         </div>
+        {/if}
       {:else}
-      {#each entries as entry (entry.kind === 'item' ? entry.item.id : entry.id)}
+      {#each entries as entry, entryIdx (entry.kind === 'item' ? entry.item.id : entry.id)}
         {#if entry.kind === 'tool_group'}
           {@const open = expandedGroups.has(entry.id)}
           {@const running = entry.tools.some((t) => !t.finished)}
@@ -689,6 +756,7 @@
               <div class="group-children">
                 {#each entry.tools as t (t.id)}
                   {@const tOpen = expandedTools.has(t.id)}
+                  {@const formatted = formatSubagentToolLine(t.name, t.inputPreview)}
                   <div class="tool-block" data-call-id={t.callId}>
                     <button
                       type="button"
@@ -698,11 +766,13 @@
                     >
                       {#if tOpen}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
                       <span class="tool-dot" class:running={!t.finished} class:ok={t.ok === true} class:fail={t.ok === false}></span>
-                      <span class="mono tool-name">{t.name}</span>
-                      <span class="mono faint ellipsis">{summarizeInput(t.inputPreview)}</span>
+                      <span class="tool-verb">{formatted.verb}</span>
+                      {#if formatted.target}
+                        <span class="mono tool-target ellipsis" title={formatted.target}>{formatted.target}</span>
+                      {/if}
                       <span class="spacer"></span>
                       {#if t.summary}<span class="faint mono small ellipsis max-sum">{t.summary}</span>{/if}
-                      {#if t.durationMs !== null}<span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>{/if}
+                      {#if !isChildSession && t.durationMs !== null}<span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>{/if}
                     </button>
                     {#if tOpen}
                       <div class="tool-detail mono">
@@ -721,11 +791,17 @@
           </div>
         {:else if entry.item.kind === 'user'}
           {@const u = entry.item}
+          {#if isChildSession && u.id === firstUserItemId}
+            <div class="parent-prompt-box">
+              <div class="parent-prompt-lbl mono">Prompt from parent</div>
+              <div class="parent-prompt-body">{u.text}</div>
+            </div>
+          {:else}
           {@const segments = parseInlineImageTokens(u.text, u.attachments)}
           <div class="user-prompt">
             <div class="user-head">
               <span class="user-text">{#each segments as seg, segIdx (segIdx)}{#if seg.kind === 'text'}{seg.text}{:else if seg.path}<button type="button" class="inline-img-pill mono" title="Preview {seg.label} ({baseName(seg.path)})" onclick={() => void openInlineImage(seg.path!, `${seg.label} · ${baseName(seg.path!)}`)}>{seg.label}</button>{:else}<span class="inline-img-pill mono muted">{seg.label}</span>{/if}{/each}</span>
-              {#if app.control && !stream.readonly && u.turnSeq >= 0}
+              {#if !isChildSession && app.control && !stream.readonly && u.turnSeq >= 0}
                 <div class="rewind-anchor">
                   <button
                     type="button"
@@ -788,6 +864,7 @@
               </div>
             {/if}
           </div>
+          {/if}
         {:else if entry.item.kind === 'thinking'}
           {@const th = entry.item}
           {@const open = isThinkingOpen(th.id, th.done)}
@@ -801,9 +878,9 @@
             >
               {#if open}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
               {#if th.done}
-                <span>Thought for {formatDurationMs(elapsedMs)}</span>
+                <span>Thought for {formatWholeSeconds(elapsedMs)}</span>
               {:else}
-                <span class="thinking-live">Thinking… {formatDurationMs(elapsedMs)}</span>
+                <span class="thinking-live">Thinking… {formatWholeSeconds(elapsedMs)}</span>
               {/if}
             </button>
             {#if open && th.text}
@@ -813,10 +890,11 @@
         {:else if entry.item.kind === 'assistant'}
           {@const asst = entry.item}
           {@const mediaRefs = extractMediaPaths(asst.text)}
+          {@const isStreaming = stream.isStreamingAssistant && asst.id === lastAssistantItemId}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="assistant-block" onclick={onAssistantClick}>
-            {#if app.control && !stream.readonly && asst.turnSeq >= 0}
+          <div class="assistant-block" class:streaming={isStreaming} onclick={onAssistantClick}>
+            {#if !isChildSession && app.control && !stream.readonly && asst.turnSeq >= 0}
               <div class="asst-tools">
                 <div class="rewind-anchor">
                   <button
@@ -878,7 +956,9 @@
                 </div>
               </div>
             {/if}
-            <Markdown source={asst.text} />
+            <div class="assistant-body">
+              <Markdown source={asst.text} />{#if isStreaming}<span class="stream-caret" aria-hidden="true"></span>{/if}
+            </div>
             {#if mediaRefs.length > 0}
               <div class="media-gallery">
                 {#each mediaRefs as mr (mr.path)}
@@ -907,7 +987,7 @@
               <span class="spacer"></span>
               {#if diff.reverted}
                 <span class="badge small">Reverted</span>
-              {:else if app.control && !stream.readonly && diff.checkpointId}
+              {:else if !isChildSession && app.control && !stream.readonly && diff.checkpointId}
                 <button
                   type="button"
                   class="btn sm ghost revert-btn"
@@ -950,7 +1030,7 @@
                 class:ok={sh.finished && sh.ok === true}
                 class:fail={sh.finished && sh.ok === false}
               >
-                {exitLabel(sh)}{sh.durationMs !== null ? ` · ${formatDurationMs(sh.durationMs)}` : ''}
+                {exitLabel(sh)}{!isChildSession && sh.durationMs !== null ? ` · ${formatDurationMs(sh.durationMs)}` : ''}
               </span>
             </header>
             {#if disp.text}
@@ -974,32 +1054,10 @@
               <pre class="shell-out mono">{#each spans as sp, sIdx (sIdx)}<span class={ansiClasses(sp.style)} style={ansiInlineStyle(sp.style)}>{sp.text}</span>{/each}</pre>
             {/if}
           </section>
-        {:else if entry.item.kind === 'tool' && isSubagentTool(entry.item.name, entry.item.category, entry.item.inputPreview)}
-          {@const t = entry.item}
-          {@const matchedSub =
-            subagentByCallId.get(t.callId) ??
-            subagentById.get(`tool:${t.callId}`) ?? {
-              id: `tool:${t.callId}`,
-              role: t.name,
-              status: t.finished ? (t.ok ? 'completed' : 'failed') : 'working',
-              ts: t.ts,
-              kind: 'tool' as const,
-              toolCallId: t.callId,
-              output: t.output || undefined,
-              summary: t.summary ?? undefined,
-              durationMs: t.durationMs,
-            }}
-          <SubagentCard
-            subagent={matchedSub}
-            toolItem={t}
-            canControl={app.control && !stream.readonly}
-            oninspect={oninspectsubagent}
-            oncancel={(sid) => stream.cancelSubagent(sid)}
-            onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
-          />
         {:else if entry.item.kind === 'tool'}
           {@const t = entry.item}
           {@const open = expandedTools.has(t.id)}
+          {@const formatted = formatSubagentToolLine(t.name, t.inputPreview)}
           <div class="tool-block" data-call-id={t.callId}>
             <button
               type="button"
@@ -1009,17 +1067,18 @@
             >
               {#if open}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
               <span class="tool-dot" class:running={!t.finished} class:ok={t.ok === true} class:fail={t.ok === false}></span>
-              <span class="mono tool-name">{t.name}</span>
-              <span class="mono faint ellipsis">{summarizeInput(t.inputPreview)}</span>
-              {#if t.summary}
-                <span class="arrow faint">→</span>
-                <span class="mono small muted ellipsis max-sum">{t.summary}</span>
+              <span class="tool-verb">{formatted.verb}</span>
+              {#if formatted.target}
+                <span class="mono tool-target ellipsis" title={formatted.target}>{formatted.target}</span>
               {/if}
               <span class="spacer"></span>
-              {#if t.durationMs !== null}
-                <span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>
+              {#if t.summary}
+                <span class="faint mono small ellipsis max-sum">{t.summary}</span>
               {:else if !t.finished}
                 <span class="faint mono small">running…</span>
+              {/if}
+              {#if !isChildSession && t.durationMs !== null}
+                <span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>
               {/if}
             </button>
             {#if open}
@@ -1071,24 +1130,16 @@
             <span class="line"></span>
           </div>
         {:else if entry.item.kind === 'subagent'}
-          {@const sub = entry.item}
-          {@const fullSub =
-            subagentById.get(sub.childSessionId) ?? {
-              id: sub.childSessionId,
-              role: sub.role,
-              status: sub.status,
-              ts: sub.ts,
-              kind: 'session' as const,
-            }}
-          {@const linkedTool = fullSub.toolCallId ? (toolItemByCallId.get(fullSub.toolCallId) ?? null) : null}
-          <SubagentCard
-            subagent={fullSub}
-            toolItem={linkedTool}
-            canControl={app.control && !stream.readonly}
-            oninspect={oninspectsubagent}
-            oncancel={(sid) => stream.cancelSubagent(sid)}
-            onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
-          />
+          {@const sub = subagentById.get(entry.item.childSessionId)}
+          {#if sub}
+            <SubagentBlock subagent={sub} onopen={(id) => onopensubagent?.(id)} />
+          {/if}
+          {#if stream.runningSubagentsCount > 0 && entryIdx === lastSubagentEntryIdx}
+            <div class="waiting-agents">
+              <span class="wait-dot pulse" aria-hidden="true"></span>
+              <span>Waiting on {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'}</span>
+            </div>
+          {/if}
         {:else if entry.item.kind === 'error'}
           <div class="error-strip" role="alert">
             <span class="mono err-code">{entry.item.code}</span>
@@ -1099,7 +1150,14 @@
       {/each}
     {/if}
 
-      {#if stream.isWorking && entries.length > 0 && !hasActiveThinking}
+      {#if stream.runningSubagentsCount > 0 && lastSubagentEntryIdx === -1}
+        <div class="waiting-agents">
+          <span class="wait-dot pulse" aria-hidden="true"></span>
+          <span>Waiting on {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'}</span>
+        </div>
+      {/if}
+
+      {#if stream.isWorking && entries.length > 0 && !hasActiveThinking && stream.runningSubagentsCount === 0 && !stream.isStreamingAssistant}
         <div class="working-foot mono small faint">
           <span class="spin-dot"></span>
           <span>Working…</span>
@@ -1361,6 +1419,51 @@
     font-size: 12px;
     color: var(--text-3);
   }
+  .child-empty {
+    padding: 16px 2px;
+  }
+
+  .parent-prompt-box {
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel);
+    display: grid;
+    gap: 6px;
+  }
+  .parent-prompt-lbl {
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-3);
+  }
+  .parent-prompt-body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-2);
+  }
+
+  .waiting-agents {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 2px;
+    font-size: 12.5px;
+    color: var(--text-3);
+  }
+  .wait-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+  }
+  .wait-dot.pulse {
+    animation: pulse 1.6s ease-in-out infinite;
+  }
 
   .user-prompt {
     padding: 12px 14px;
@@ -1464,6 +1567,32 @@
     padding: 2px 4px;
     font-size: 14px;
     line-height: 1.62;
+  }
+  .assistant-body {
+    min-width: 0;
+  }
+  .assistant-block.streaming .assistant-body :global(.md),
+  .assistant-block.streaming .assistant-body :global(.md > p:last-child) {
+    display: inline;
+  }
+  .stream-caret {
+    display: inline-block;
+    width: 7px;
+    height: 15px;
+    margin-left: 3px;
+    vertical-align: -2px;
+    border-radius: 1px;
+    background: var(--text);
+    animation: caret-blink 1s steps(2, start) infinite;
+  }
+  @keyframes caret-blink {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.15;
+    }
   }
   .asst-tools {
     position: absolute;
@@ -1759,14 +1888,15 @@
   .tool-dot.fail {
     background: var(--failed);
   }
-  .tool-name,
+  .tool-verb,
   .tool-summary {
     font-weight: 600;
     color: var(--text);
     flex: none;
   }
-  .arrow {
-    flex: none;
+  .tool-target {
+    color: var(--text-3);
+    min-width: 0;
   }
   .max-sum {
     max-width: 240px;

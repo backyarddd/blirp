@@ -512,7 +512,7 @@
           {:else}
             <div class="quota-card quota-empty">
               <p class="faint small m0">
-                No CLI rate-limit data yet. Antigravity &amp; Codex probe automatically; Claude Code reports limits on its first turn; OpenRouter reports when an API key is set.
+                No CLI rate-limit data yet. Antigravity, Claude Code &amp; Codex probe automatically; OpenRouter reports when an API key is set.
               </p>
               <div>
                 <button

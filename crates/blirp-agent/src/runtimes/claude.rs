@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
-    ProviderQuota, StopReason,
+    ApprovalDecision, CustomCommandItem, EffortLevel, HarnessEvent, OutputStream, PendingApproval,
+    PermissionMode, ProviderQuota, SessionStatus, StopReason,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -22,10 +22,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
-    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
-    format_prompt_with_attachments, load_runtime_image_attachment, spawn_runtime_stdio,
-    spawn_stderr_drain, truncate_summary, write_json_line,
+    ApprovalResponder, ExternalSubagentAction, ExternalSubagentCallback, RuntimeChild,
+    RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue, RuntimeTurnRequest, RuntimeTurnResult,
+    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Captured Edit/Write/MultiEdit tool input so we can emit a syntax-highlighted
@@ -35,6 +36,38 @@ pub struct PendingClaudeEdit {
     pub path: String,
     pub old_text: String,
     pub new_text: String,
+}
+
+/// Captured parent `Agent`/`Task` tool call metadata used to seed a real child
+/// session once `system:task_started` or `parent_tool_use_id` frames arrive.
+#[derive(Debug, Clone)]
+pub struct PendingClaudeSubagent {
+    pub description: String,
+    pub agent_type: Option<String>,
+    pub prompt: String,
+    pub model_id: Option<String>,
+}
+
+/// Mutable parser state for one Claude Code child subagent keyed by `parent_tool_use_id`.
+#[derive(Debug, Default)]
+pub struct ClaudeSubagentState {
+    pub turn_id: String,
+    pub started: bool,
+    pub has_prompt: bool,
+    pub finished: bool,
+    pub streamed_text_in_msg: bool,
+    pub streamed_thinking_in_msg: bool,
+    pub started_tools: HashSet<String>,
+    pub tool_input_empty: HashSet<String>,
+    pub tool_starts: HashMap<String, Instant>,
+    pub thinking_started: Option<Instant>,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub context_limit: i64,
+    pub tool_uses: u32,
+    pub final_text: String,
 }
 
 /// Mutable per-turn parser state for Claude Code NDJSON streaming.
@@ -54,6 +87,10 @@ pub struct ClaudeStreamState {
     pub last_context_used: i64,
     pub compact_pre_tokens: Option<i64>,
     pub quota_updates: Vec<ProviderQuota>,
+    pub discovered_commands: Vec<CustomCommandItem>,
+    pub pending_subagents: HashMap<String, PendingClaudeSubagent>,
+    pub subagents: HashMap<String, ClaudeSubagentState>,
+    pub task_id_to_call_id: HashMap<String, String>,
 }
 
 fn initial_context_limit(model_id: Option<&str>) -> i64 {
@@ -80,6 +117,7 @@ pub struct ClaudeControlRequest {
 #[derive(Debug)]
 pub struct ClaudeParsedLine {
     pub events: Vec<HarnessEvent>,
+    pub subagent_actions: Vec<ExternalSubagentAction>,
     pub control_request: Option<ClaudeControlRequest>,
     /// `Some(Ok(()))` on normal `result` frame, `Some(Err(msg))` on `is_error: true`.
     pub turn_completed: Option<Result<(), String>>,
@@ -191,22 +229,26 @@ pub fn build_claude_user_message(
     })
 }
 
+const CLAUDE_INLINE_SYSTEM_PROMPT_MAX_CHARS: usize = 4096;
+
 /// Build the CLI argument list for spawning Claude Code in bidirectional stream-json mode.
 pub fn build_claude_args(
     req: &RuntimeTurnRequest,
     extra_args: &[String],
     mcp_config_path: Option<&Path>,
 ) -> Vec<String> {
-    build_claude_args_with_settings(req, extra_args, mcp_config_path, None)
+    build_claude_args_with_settings(req, extra_args, mcp_config_path, None, None)
 }
 
-/// Build the CLI argument list for spawning Claude Code with an optional
-/// `--settings <path>` file (used to project blirp hooks into Claude CLI).
+/// Build the CLI argument list for spawning Claude Code with optional
+/// `--settings <path>` (blirp hooks) and `--append-system-prompt-file <path>`
+/// files.
 pub fn build_claude_args_with_settings(
     req: &RuntimeTurnRequest,
     extra_args: &[String],
     mcp_config_path: Option<&Path>,
     settings_path: Option<&Path>,
+    system_prompt_file: Option<&Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -220,12 +262,16 @@ pub fn build_claude_args_with_settings(
         "--setting-sources".to_string(),
         String::new(),
         "--strict-mcp-config".to_string(),
-        "--disable-slash-commands".to_string(),
+    ];
+    if !req.prompt.trim_start().starts_with('/') {
+        args.push("--disable-slash-commands".to_string());
+    }
+    args.extend([
         "--permission-mode".to_string(),
         map_claude_permission_mode(req.permission_mode).to_string(),
         "--effort".to_string(),
         map_claude_effort(req.effort).to_string(),
-    ];
+    ]);
     if let Some(spath) = settings_path {
         args.push("--settings".to_string());
         args.push(spath.to_string_lossy().into_owned());
@@ -247,7 +293,10 @@ pub fn build_claude_args_with_settings(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
-    if let Some(sys) = req
+    if let Some(sys_file) = system_prompt_file {
+        args.push("--append-system-prompt-file".to_string());
+        args.push(sys_file.to_string_lossy().into_owned());
+    } else if let Some(sys) = req
         .system_prompt
         .as_deref()
         .filter(|s| !s.trim().is_empty())
@@ -300,8 +349,548 @@ pub fn build_claude_control_response(
     }
 }
 
+fn is_claude_subagent_tool_name(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "agent" | "task")
+}
+
+fn record_pending_claude_subagent(
+    state: &mut ClaudeStreamState,
+    call_id: &str,
+    name: &str,
+    input: &JsonValue,
+    subagent_actions: &mut Vec<ExternalSubagentAction>,
+) {
+    if !is_claude_subagent_tool_name(name) {
+        return;
+    }
+    let prompt = input
+        .get("prompt")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let raw_type = input
+        .get("subagent_type")
+        .or_else(|| input.get("agent_type"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent_type = raw_type.map(|t| crate::tools::normalize_agent_type(t).to_string());
+    let description = input
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !prompt.is_empty() {
+                Some(truncate_summary(
+                    prompt.lines().next().unwrap_or(&prompt),
+                    60,
+                ))
+            } else {
+                raw_type.map(str::to_string)
+            }
+        })
+        .unwrap_or_else(|| "Subagent".to_string());
+    let model_id = input
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Don't overwrite a richer pending entry with an empty `{}` stub from content_block_start.
+    if is_empty_json_object(input) && state.pending_subagents.contains_key(call_id) {
+        return;
+    }
+    state.pending_subagents.insert(
+        call_id.to_string(),
+        PendingClaudeSubagent {
+            description,
+            agent_type,
+            prompt: prompt.clone(),
+            model_id,
+        },
+    );
+    if !prompt.is_empty()
+        && let Some(sub) = state.subagents.get_mut(call_id)
+        && sub.started
+        && !sub.has_prompt
+    {
+        sub.has_prompt = true;
+        subagent_actions.push(ExternalSubagentAction::Event {
+            call_id: call_id.to_string(),
+            event: HarnessEvent::UserMessage {
+                turn_id: sub.turn_id.clone(),
+                turn_seq: Some(0),
+                text: prompt,
+                attachments: Vec::new(),
+            },
+        });
+    }
+}
+
+fn ensure_claude_subagent_started(
+    call_id: &str,
+    desc_hint: Option<&str>,
+    type_hint: Option<&str>,
+    prompt_hint: Option<&str>,
+    state: &mut ClaudeStreamState,
+    actions: &mut Vec<ExternalSubagentAction>,
+) {
+    let default_ctx = state.context_limit;
+    let default_model = state.active_model.clone();
+    let pending = state.pending_subagents.get(call_id).cloned();
+
+    let sub = state.subagents.entry(call_id.to_string()).or_default();
+    if sub.started {
+        if !sub.has_prompt
+            && let Some(p) = prompt_hint.map(str::trim).filter(|s| !s.is_empty())
+        {
+            sub.has_prompt = true;
+            actions.push(ExternalSubagentAction::Event {
+                call_id: call_id.to_string(),
+                event: HarnessEvent::UserMessage {
+                    turn_id: sub.turn_id.clone(),
+                    turn_seq: Some(0),
+                    text: p.to_string(),
+                    attachments: Vec::new(),
+                },
+            });
+        }
+        return;
+    }
+    sub.started = true;
+    sub.turn_id = format!("sub-{call_id}");
+    sub.context_limit = default_ctx;
+
+    let description = pending
+        .as_ref()
+        .map(|p| p.description.as_str())
+        .filter(|s| !s.trim().is_empty() && *s != "Subagent")
+        .or_else(|| desc_hint.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| pending.as_ref().map(|p| p.description.as_str()))
+        .unwrap_or("Subagent")
+        .to_string();
+    let agent_type = pending
+        .as_ref()
+        .and_then(|p| p.agent_type.clone())
+        .or_else(|| {
+            type_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| crate::tools::normalize_agent_type(t).to_string())
+        })
+        .unwrap_or_else(|| "general".to_string());
+    let prompt = pending
+        .as_ref()
+        .map(|p| p.prompt.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prompt_hint.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_string();
+    sub.has_prompt = !prompt.is_empty();
+    let model_id = pending.and_then(|p| p.model_id).or(default_model);
+
+    actions.push(ExternalSubagentAction::Start {
+        call_id: call_id.to_string(),
+        description,
+        agent_type,
+        prompt,
+        model_id,
+    });
+}
+
+fn flush_subagent_thinking(
+    call_id: &str,
+    sub: &mut ClaudeSubagentState,
+    actions: &mut Vec<ExternalSubagentAction>,
+) {
+    if let Some(started) = sub.thinking_started.take() {
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+        actions.push(ExternalSubagentAction::Event {
+            call_id: call_id.to_string(),
+            event: HarnessEvent::ThinkingDone {
+                turn_id: sub.turn_id.clone(),
+                duration_ms,
+            },
+        });
+    }
+}
+
+fn parse_claude_subagent_frame(
+    call_id: &str,
+    msg_type: &str,
+    val: &JsonValue,
+    state: &mut ClaudeStreamState,
+    actions: &mut Vec<ExternalSubagentAction>,
+) {
+    ensure_claude_subagent_started(call_id, None, None, None, state, actions);
+    let Some(sub) = state.subagents.get_mut(call_id) else {
+        return;
+    };
+    let turn_id = sub.turn_id.clone();
+
+    match msg_type {
+        "stream_event" => {
+            let Some(ev) = val.get("event") else {
+                return;
+            };
+            let ev_type = ev
+                .get("type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            match ev_type {
+                "content_block_start" => {
+                    if let Some(block) = ev.get("content_block") {
+                        let block_type = block
+                            .get("type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default();
+                        match block_type {
+                            "tool_use" => {
+                                flush_subagent_thinking(call_id, sub, actions);
+                                let tool_id = block
+                                    .get("id")
+                                    .and_then(JsonValue::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(blirp_core::new_id);
+                                let name = block
+                                    .get("name")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let input =
+                                    block.get("input").cloned().unwrap_or_else(|| json!({}));
+                                if sub.started_tools.insert(tool_id.clone()) {
+                                    if is_empty_json_object(&input) {
+                                        sub.tool_input_empty.insert(tool_id.clone());
+                                    }
+                                    sub.tool_starts.insert(tool_id.clone(), Instant::now());
+                                    sub.tool_uses = sub.tool_uses.saturating_add(1);
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::ToolCallStarted {
+                                            turn_id,
+                                            call_id: tool_id,
+                                            category: classify_tool_category(&name),
+                                            name,
+                                            input_preview: input,
+                                        },
+                                    });
+                                }
+                            }
+                            "thinking" => {
+                                sub.thinking_started = Some(Instant::now());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(delta) = ev.get("delta") {
+                        let delta_type = delta
+                            .get("type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default();
+                        match delta_type {
+                            "text_delta" => {
+                                if let Some(text) = delta.get("text").and_then(JsonValue::as_str)
+                                    && !text.is_empty()
+                                {
+                                    flush_subagent_thinking(call_id, sub, actions);
+                                    sub.streamed_text_in_msg = true;
+                                    sub.final_text.push_str(text);
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::TextDelta {
+                                            turn_id,
+                                            text: text.to_string(),
+                                        },
+                                    });
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(text) = delta
+                                    .get("thinking")
+                                    .or_else(|| delta.get("text"))
+                                    .and_then(JsonValue::as_str)
+                                    && !text.is_empty()
+                                {
+                                    if sub.thinking_started.is_none() {
+                                        sub.thinking_started = Some(Instant::now());
+                                    }
+                                    sub.streamed_thinking_in_msg = true;
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::ThinkingDelta {
+                                            turn_id,
+                                            text: text.to_string(),
+                                        },
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "content_block_stop" => {
+                    flush_subagent_thinking(call_id, sub, actions);
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            if let Some(message) = val.get("message") {
+                if let Some(blocks) = message.get("content").and_then(JsonValue::as_array) {
+                    for block in blocks {
+                        let block_type = block
+                            .get("type")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_default();
+                        match block_type {
+                            "thinking" => {
+                                if !sub.streamed_thinking_in_msg
+                                    && let Some(t) = block
+                                        .get("thinking")
+                                        .or_else(|| block.get("text"))
+                                        .and_then(JsonValue::as_str)
+                                    && !t.is_empty()
+                                {
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::ThinkingDelta {
+                                            turn_id: turn_id.clone(),
+                                            text: t.to_string(),
+                                        },
+                                    });
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::ThinkingDone {
+                                            turn_id: turn_id.clone(),
+                                            duration_ms: 0,
+                                        },
+                                    });
+                                }
+                            }
+                            "text" => {
+                                if !sub.streamed_text_in_msg
+                                    && let Some(text) =
+                                        block.get("text").and_then(JsonValue::as_str)
+                                    && !text.is_empty()
+                                {
+                                    sub.final_text.push_str(text);
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::TextDelta {
+                                            turn_id: turn_id.clone(),
+                                            text: text.to_string(),
+                                        },
+                                    });
+                                }
+                            }
+                            "tool_use" => {
+                                let tool_id = block
+                                    .get("id")
+                                    .and_then(JsonValue::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(blirp_core::new_id);
+                                let name = block
+                                    .get("name")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let input =
+                                    block.get("input").cloned().unwrap_or_else(|| json!({}));
+                                let first_start = sub.started_tools.insert(tool_id.clone());
+                                let enriched = !first_start
+                                    && input.as_object().is_some_and(|m| !m.is_empty())
+                                    && sub.tool_input_empty.remove(&tool_id);
+                                if first_start || enriched {
+                                    if first_start {
+                                        sub.tool_starts.insert(tool_id.clone(), Instant::now());
+                                        sub.tool_uses = sub.tool_uses.saturating_add(1);
+                                    }
+                                    actions.push(ExternalSubagentAction::Event {
+                                        call_id: call_id.to_string(),
+                                        event: HarnessEvent::ToolCallStarted {
+                                            turn_id: turn_id.clone(),
+                                            call_id: tool_id,
+                                            category: classify_tool_category(&name),
+                                            name,
+                                            input_preview: input,
+                                        },
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                sub.streamed_text_in_msg = false;
+                sub.streamed_thinking_in_msg = false;
+
+                if let Some(usage) = message.get("usage") {
+                    let ti = usage
+                        .get("input_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    let to = usage
+                        .get("output_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    let cr = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    let cw = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(JsonValue::as_i64)
+                        .unwrap_or(0);
+                    if ti > 0 || to > 0 || cr > 0 || cw > 0 {
+                        sub.tokens_in = sub.tokens_in.saturating_add(ti);
+                        sub.tokens_out = sub.tokens_out.saturating_add(to);
+                        sub.cache_read = sub.cache_read.saturating_add(cr);
+                        sub.cache_write = sub.cache_write.saturating_add(cw);
+                        let ctx = ti.saturating_add(cr).saturating_add(cw);
+                        actions.push(ExternalSubagentAction::Event {
+                            call_id: call_id.to_string(),
+                            event: HarnessEvent::UsageUpdated {
+                                turn_id,
+                                tokens_in: sub.tokens_in,
+                                tokens_out: sub.tokens_out,
+                                cache_read: sub.cache_read,
+                                cache_write: sub.cache_write,
+                                context_used: ctx,
+                                context_limit: sub.context_limit,
+                                cost_usd: 0.0,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        "user" => {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(JsonValue::as_array)
+            {
+                for block in blocks {
+                    if block.get("type").and_then(JsonValue::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let tool_id = block
+                        .get("tool_use_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("claude-child-tool")
+                        .to_string();
+                    let is_error = block
+                        .get("is_error")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let text = extract_tool_result_text(block.get("content"));
+                    let duration_ms = sub
+                        .tool_starts
+                        .remove(&tool_id)
+                        .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
+                        .unwrap_or(0);
+                    if !text.is_empty() {
+                        actions.push(ExternalSubagentAction::Event {
+                            call_id: call_id.to_string(),
+                            event: HarnessEvent::ToolOutputDelta {
+                                turn_id: turn_id.clone(),
+                                call_id: tool_id.clone(),
+                                stream: if is_error {
+                                    OutputStream::Stderr
+                                } else {
+                                    OutputStream::Stdout
+                                },
+                                chunk: text.clone(),
+                            },
+                        });
+                    }
+                    let summary = if text.is_empty() {
+                        if is_error {
+                            "tool error".to_string()
+                        } else {
+                            "completed".to_string()
+                        }
+                    } else {
+                        truncate_summary(&text, 240)
+                    };
+                    actions.push(ExternalSubagentAction::Event {
+                        call_id: call_id.to_string(),
+                        event: HarnessEvent::ToolCallFinished {
+                            turn_id: turn_id.clone(),
+                            call_id: tool_id,
+                            ok: !is_error,
+                            duration_ms,
+                            summary,
+                        },
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Finalize any external Claude Code subagents that started during a turn and
+/// have not yet received a terminal `system:task_notification`.
+pub fn finalize_open_subagents(
+    state: &mut ClaudeStreamState,
+    interrupted: bool,
+) -> Vec<ExternalSubagentAction> {
+    let mut actions = Vec::new();
+    let open_ids: Vec<String> = state
+        .subagents
+        .iter()
+        .filter(|(_, s)| s.started && !s.finished)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for call_id in open_ids {
+        if let Some(sub) = state.subagents.get_mut(&call_id) {
+            sub.finished = true;
+            flush_subagent_thinking(&call_id, sub, &mut actions);
+            let total_tokens = sub
+                .tokens_in
+                .saturating_add(sub.tokens_out)
+                .saturating_add(sub.cache_read)
+                .saturating_add(sub.cache_write);
+            let summary = (!sub.final_text.trim().is_empty())
+                .then(|| truncate_summary(&sub.final_text, 16_000));
+            actions.push(ExternalSubagentAction::Finish {
+                call_id,
+                status: if interrupted {
+                    SessionStatus::Detached
+                } else {
+                    SessionStatus::Completed
+                },
+                summary,
+                tokens_used: (total_tokens > 0).then_some(total_tokens),
+                tool_uses: Some(sub.tool_uses),
+            });
+        }
+    }
+    actions
+}
+
+fn dispatch_subagent_actions(
+    cb: Option<&ExternalSubagentCallback>,
+    actions: Vec<ExternalSubagentAction>,
+) {
+    if let Some(cb) = cb {
+        for action in actions {
+            cb(action);
+        }
+    }
+}
+
 /// Parse a single NDJSON line from Claude Code stdout into `HarnessEvent`s,
-/// optional `control_request`, and optional turn completion signal.
+/// external subagent lifecycle actions, optional `control_request`, and
+/// optional turn completion signal.
 pub fn parse_claude_line(
     turn_id: &str,
     line: &str,
@@ -311,6 +900,7 @@ pub fn parse_claude_line(
         .map_err(|e| RuntimeError::Protocol(format!("invalid claude NDJSON line: {e}")))?;
 
     let mut events = Vec::new();
+    let mut subagent_actions = Vec::new();
     let mut control_request = None;
     let mut turn_completed = None;
 
@@ -332,121 +922,46 @@ pub fn parse_claude_line(
         .and_then(JsonValue::as_str)
         .unwrap_or_default();
 
-    if let Some(call_id) = parent_tool_use_id {
-        match msg_type {
-            "assistant" => {
-                if let Some(blocks) = val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(JsonValue::as_array)
-                {
-                    for block in blocks {
-                        let block_type = block
-                            .get("type")
-                            .and_then(JsonValue::as_str)
-                            .unwrap_or_default();
-                        match block_type {
-                            "text" => {
-                                if let Some(text) = block.get("text").and_then(JsonValue::as_str)
-                                    && !text.is_empty()
-                                {
-                                    events.push(HarnessEvent::SubagentEvent {
-                                        call_id: call_id.to_string(),
-                                        kind: "text".to_string(),
-                                        text: text.to_string(),
-                                        tool_name: None,
-                                        ok: None,
-                                    });
-                                }
-                            }
-                            "thinking" => {
-                                if let Some(t) = block
-                                    .get("thinking")
-                                    .or_else(|| block.get("text"))
-                                    .and_then(JsonValue::as_str)
-                                    && !t.is_empty()
-                                {
-                                    events.push(HarnessEvent::SubagentEvent {
-                                        call_id: call_id.to_string(),
-                                        kind: "thinking".to_string(),
-                                        text: truncate_summary(t, 400),
-                                        tool_name: None,
-                                        ok: None,
-                                    });
-                                }
-                            }
-                            "tool_use" => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(JsonValue::as_str)
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let input =
-                                    block.get("input").cloned().unwrap_or_else(|| json!({}));
-                                events.push(HarnessEvent::SubagentEvent {
-                                    call_id: call_id.to_string(),
-                                    kind: "tool_start".to_string(),
-                                    text: extract_command_or_path(&input).unwrap_or_default(),
-                                    tool_name: Some(name),
-                                    ok: None,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                return Ok(ClaudeParsedLine {
-                    events,
-                    control_request,
-                    turn_completed,
-                });
-            }
-            "user" => {
-                if let Some(blocks) = val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(JsonValue::as_array)
-                {
-                    for block in blocks {
-                        if block.get("type").and_then(JsonValue::as_str) != Some("tool_result") {
-                            continue;
-                        }
-                        let is_error = block
-                            .get("is_error")
-                            .and_then(JsonValue::as_bool)
-                            .unwrap_or(false);
-                        let text =
-                            truncate_summary(&extract_tool_result_text(block.get("content")), 240);
-                        events.push(HarnessEvent::SubagentEvent {
-                            call_id: call_id.to_string(),
-                            kind: "tool_end".to_string(),
-                            text,
-                            tool_name: None,
-                            ok: Some(!is_error),
-                        });
-                    }
-                }
-                return Ok(ClaudeParsedLine {
-                    events,
-                    control_request,
-                    turn_completed,
-                });
-            }
-            "stream_event" => {
-                return Ok(ClaudeParsedLine {
-                    events,
-                    control_request,
-                    turn_completed,
-                });
-            }
-            _ => {}
-        }
+    if let Some(call_id) = parent_tool_use_id
+        && matches!(msg_type, "assistant" | "user" | "stream_event")
+    {
+        parse_claude_subagent_frame(call_id, msg_type, &val, state, &mut subagent_actions);
+        return Ok(ClaudeParsedLine {
+            events,
+            subagent_actions,
+            control_request,
+            turn_completed,
+        });
     }
 
     match msg_type {
         "system" => {
             // `{"type":"system","subtype":"init","session_id":...}` already captured above.
             let subtype = val.get("subtype").and_then(JsonValue::as_str);
+            if subtype == Some("init")
+                && let Some(cmds) = val.get("slash_commands").and_then(JsonValue::as_array)
+            {
+                for raw in cmds.iter().filter_map(JsonValue::as_str) {
+                    let clean = raw.trim().trim_start_matches('/').trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let name = format!("/{clean}");
+                    if state
+                        .discovered_commands
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&name))
+                    {
+                        continue;
+                    }
+                    state.discovered_commands.push(CustomCommandItem {
+                        name,
+                        description: "Claude Code CLI command".to_string(),
+                        source: "cli:claude".to_string(),
+                        prompt: format!("/{clean} $ARGUMENTS"),
+                    });
+                }
+            }
             if subtype == Some("compact_boundary") {
                 let pre_tokens = val
                     .pointer("/compact_metadata/pre_tokens")
@@ -469,55 +984,168 @@ pub fn parse_claude_line(
             if matches!(
                 subtype,
                 Some("task_started" | "task_progress" | "task_notification")
-            ) && let Some(call_id) = parent_tool_use_id
-                .or_else(|| {
+            ) {
+                let task_id = val
+                    .get("task_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty());
+                let explicit_call_id = parent_tool_use_id.or_else(|| {
                     val.get("tool_use_id")
                         .and_then(JsonValue::as_str)
                         .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    val.get("task_id")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.is_empty())
-                })
-            {
-                let text = ["description", "summary", "message"]
-                    .iter()
-                    .find_map(|k| {
-                        val.get(*k)
-                            .and_then(JsonValue::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .or(subtype)
-                    .unwrap_or_default()
-                    .to_string();
-                let tool_name = val
-                    .get("last_tool_name")
-                    .and_then(JsonValue::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let ok = if subtype == Some("task_notification") {
-                    Some(val.get("status").and_then(JsonValue::as_str) != Some("failed"))
-                } else {
-                    None
-                };
-                events.push(HarnessEvent::SubagentEvent {
-                    call_id: call_id.to_string(),
-                    kind: "progress".to_string(),
-                    text,
-                    tool_name,
-                    ok,
                 });
+                let resolved_call_id = explicit_call_id
+                    .map(str::to_string)
+                    .or_else(|| task_id.and_then(|tid| state.task_id_to_call_id.get(tid).cloned()))
+                    .or_else(|| task_id.map(str::to_string));
+
+                if let Some(call_id) = resolved_call_id {
+                    if let (Some(tid), Some(cid)) = (task_id, explicit_call_id)
+                        && tid != cid
+                    {
+                        state
+                            .task_id_to_call_id
+                            .insert(tid.to_string(), cid.to_string());
+                    }
+                    let desc_hint = val
+                        .get("description")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let type_hint = val
+                        .get("task_type")
+                        .or_else(|| val.get("subagent_type"))
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let prompt_hint = val
+                        .get("prompt")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty());
+
+                    let parse_tokens = || -> Option<i64> {
+                        val.pointer("/usage/total_tokens")
+                            .or_else(|| val.get("total_tokens"))
+                            .or_else(|| val.get("tokens_used"))
+                            .and_then(JsonValue::as_i64)
+                    };
+                    let parse_tool_uses = || -> Option<u32> {
+                        val.pointer("/usage/tool_uses")
+                            .or_else(|| val.get("tool_uses"))
+                            .and_then(JsonValue::as_u64)
+                            .and_then(|n| u32::try_from(n).ok())
+                    };
+
+                    match subtype {
+                        Some("task_started") => {
+                            ensure_claude_subagent_started(
+                                &call_id,
+                                desc_hint,
+                                type_hint,
+                                prompt_hint,
+                                state,
+                                &mut subagent_actions,
+                            );
+                        }
+                        Some("task_progress") => {
+                            ensure_claude_subagent_started(
+                                &call_id,
+                                desc_hint,
+                                type_hint,
+                                prompt_hint,
+                                state,
+                                &mut subagent_actions,
+                            );
+                            let sub_fallback = state.subagents.get(&call_id).map(|s| {
+                                (
+                                    s.tokens_in
+                                        .saturating_add(s.tokens_out)
+                                        .saturating_add(s.cache_read)
+                                        .saturating_add(s.cache_write),
+                                    s.tool_uses,
+                                )
+                            });
+                            let tokens_used = parse_tokens()
+                                .or_else(|| sub_fallback.and_then(|(t, _)| (t > 0).then_some(t)));
+                            let tool_uses =
+                                parse_tool_uses().or_else(|| sub_fallback.map(|(_, u)| u));
+                            subagent_actions.push(ExternalSubagentAction::Progress {
+                                call_id,
+                                tokens_used,
+                                tool_uses,
+                            });
+                        }
+                        Some("task_notification") => {
+                            ensure_claude_subagent_started(
+                                &call_id,
+                                desc_hint,
+                                type_hint,
+                                prompt_hint,
+                                state,
+                                &mut subagent_actions,
+                            );
+                            let status = match val
+                                .get("status")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("completed")
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "failed" | "error" => SessionStatus::Failed,
+                                "stopped" | "cancelled" | "canceled" => SessionStatus::Detached,
+                                _ => SessionStatus::Completed,
+                            };
+                            let summary = ["summary", "result", "message"].iter().find_map(|k| {
+                                val.get(*k)
+                                    .and_then(JsonValue::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| truncate_summary(s, 16_000))
+                            });
+                            let (summary, fallback_tokens, fallback_tools) =
+                                if let Some(sub) = state.subagents.get_mut(&call_id) {
+                                    sub.finished = true;
+                                    flush_subagent_thinking(&call_id, sub, &mut subagent_actions);
+                                    let sum = summary.or_else(|| {
+                                        (!sub.final_text.trim().is_empty())
+                                            .then(|| truncate_summary(&sub.final_text, 16_000))
+                                    });
+                                    let tok = sub
+                                        .tokens_in
+                                        .saturating_add(sub.tokens_out)
+                                        .saturating_add(sub.cache_read)
+                                        .saturating_add(sub.cache_write);
+                                    (sum, (tok > 0).then_some(tok), Some(sub.tool_uses))
+                                } else {
+                                    (summary, None, None)
+                                };
+                            let tokens_used = parse_tokens().or(fallback_tokens);
+                            let tool_uses = parse_tool_uses().or(fallback_tools);
+                            subagent_actions.push(ExternalSubagentAction::Finish {
+                                call_id,
+                                status,
+                                summary,
+                                tokens_used,
+                                tool_uses,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         "stream_event" => {
             if let Some(ev) = val.get("event") {
-                parse_stream_event(turn_id, ev, state, &mut events);
+                parse_stream_event(turn_id, ev, state, &mut events, &mut subagent_actions);
             }
         }
         "assistant" => {
             if let Some(message) = val.get("message") {
-                parse_assistant_message(turn_id, message, state, &mut events);
+                parse_assistant_message(
+                    turn_id,
+                    message,
+                    state,
+                    &mut events,
+                    &mut subagent_actions,
+                );
             }
         }
         "user" => {
@@ -680,6 +1308,7 @@ pub fn parse_claude_line(
 
     Ok(ClaudeParsedLine {
         events,
+        subagent_actions,
         control_request,
         turn_completed,
     })
@@ -690,6 +1319,7 @@ fn parse_stream_event(
     ev: &JsonValue,
     state: &mut ClaudeStreamState,
     events: &mut Vec<HarnessEvent>,
+    subagent_actions: &mut Vec<ExternalSubagentAction>,
 ) {
     let ev_type = ev
         .get("type")
@@ -716,6 +1346,13 @@ fn parse_stream_event(
                             .unwrap_or("tool")
                             .to_string();
                         let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        record_pending_claude_subagent(
+                            state,
+                            &call_id,
+                            &name,
+                            &input,
+                            subagent_actions,
+                        );
                         if state.started_tool_calls.insert(call_id.clone()) {
                             if is_empty_json_object(&input) {
                                 state.tool_input_empty.insert(call_id.clone());
@@ -795,6 +1432,7 @@ fn parse_assistant_message(
     message: &JsonValue,
     state: &mut ClaudeStreamState,
     events: &mut Vec<HarnessEvent>,
+    subagent_actions: &mut Vec<ExternalSubagentAction>,
 ) {
     if let Some(blocks) = message.get("content").and_then(JsonValue::as_array) {
         for block in blocks {
@@ -845,6 +1483,13 @@ fn parse_assistant_message(
                         .unwrap_or("tool")
                         .to_string();
                     let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                    record_pending_claude_subagent(
+                        state,
+                        &call_id,
+                        &name,
+                        &input,
+                        subagent_actions,
+                    );
                     let first_start = state.started_tool_calls.insert(call_id.clone());
                     let enriched = !first_start
                         && input.as_object().is_some_and(|m| !m.is_empty())
@@ -1178,6 +1823,7 @@ async fn cancel_claude_turn(
     child: &mut RuntimeChild,
     stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
     state: &mut ClaudeStreamState,
+    external_subagent: Option<&ExternalSubagentCallback>,
 ) -> Result<RuntimeTurnResult, RuntimeError> {
     let interrupt = json!({
         "type": "control_request",
@@ -1191,14 +1837,17 @@ async fn cancel_claude_turn(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(parsed) = parse_claude_line(turn_id, trimmed, state)
-                && parsed.turn_completed.is_some()
-            {
-                break;
+            if let Ok(parsed) = parse_claude_line(turn_id, trimmed, state) {
+                dispatch_subagent_actions(external_subagent, parsed.subagent_actions);
+                if parsed.turn_completed.is_some() {
+                    break;
+                }
             }
         }
     })
     .await;
+    dispatch_subagent_actions(external_subagent, finalize_open_subagents(state, true));
+
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(400)).await;
     if let Some(handle) = stderr_task.take() {
@@ -1210,6 +1859,7 @@ async fn cancel_claude_turn(
             final_text: std::mem::take(&mut state.final_text),
             stop_reason: StopReason::Cancelled,
             quota_updates: std::mem::take(&mut state.quota_updates),
+            discovered_commands: std::mem::take(&mut state.discovered_commands),
         })
     } else {
         Err(RuntimeError::Cancelled)
@@ -1232,7 +1882,11 @@ pub async fn run_turn(
     let extra_args: &[String] = provider_cfg.map_or(&[], |p| p.args.as_slice());
     let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
     let effective_hooks = crate::hooks::collect_effective_hooks(&req.cwd, &req.blirp_home, config);
-    let (mcp_config_path, settings_path) =
+    let sys_prompt = req
+        .system_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let (mcp_config_path, settings_path, system_prompt_file) =
         match blirp_core::paths::Paths::at(&req.blirp_home).launch_dir(&req.session_id) {
             Ok(dir) => {
                 if std::fs::create_dir_all(&dir).is_ok() {
@@ -1252,18 +1906,25 @@ pub async fn run_turn(
                                 .and_then(|bytes| std::fs::write(&path, bytes).ok())
                                 .map(|()| path)
                         });
-                    (mcp_path, s_path)
+                    let sys_path = sys_prompt
+                        .filter(|sys| sys.chars().count() > CLAUDE_INLINE_SYSTEM_PROMPT_MAX_CHARS)
+                        .and_then(|sys| {
+                            let path = dir.join("claude-system-prompt.md");
+                            std::fs::write(&path, sys).ok().map(|()| path)
+                        });
+                    (mcp_path, s_path, sys_path)
                 } else {
-                    (None, None)
+                    (None, None, None)
                 }
             }
-            Err(_) => (None, None),
+            Err(_) => (None, None, None),
         };
     let args = build_claude_args_with_settings(
         &req,
         extra_args,
         mcp_config_path.as_deref(),
         settings_path.as_deref(),
+        system_prompt_file.as_deref(),
     );
 
     let mut child = spawn_runtime_stdio(binary, &args, &req.cwd, &req.extra_env)?;
@@ -1315,12 +1976,29 @@ pub async fn run_turn(
                     &mut child,
                     &mut stderr_task,
                     &mut state,
+                    req.external_subagent.as_ref(),
                 )
                 .await;
             }
             steer_msg = recv_steer(req.steer.as_ref()) => {
-                let msg = build_claude_user_message(
+                let board = req
+                    .board_reader
+                    .as_ref()
+                    .map(|reader| reader())
+                    .unwrap_or_default();
+                let framed = crate::context::format_mid_turn_steer(
                     &steer_msg.text,
+                    None,
+                    &board,
+                    false,
+                );
+                let steer_text = if framed.is_empty() {
+                    steer_msg.text.as_str()
+                } else {
+                    framed.as_str()
+                };
+                let msg = build_claude_user_message(
+                    steer_text,
                     &req.cwd,
                     &req.blirp_home,
                     &req.session_id,
@@ -1335,6 +2013,10 @@ pub async fn run_turn(
         };
 
         let Some(line) = next_line else {
+            dispatch_subagent_actions(
+                req.external_subagent.as_ref(),
+                finalize_open_subagents(&mut state, true),
+            );
             let detail = collect_exit_detail(&mut child, &mut stderr_task).await;
             return Err(RuntimeError::Exited(format!(
                 "claude exited before emitting result: {detail}"
@@ -1363,6 +2045,7 @@ pub async fn run_turn(
         for ev in parsed.events {
             let _ = tx.send(ev);
         }
+        dispatch_subagent_actions(req.external_subagent.as_ref(), parsed.subagent_actions);
 
         if let Some(ctrl) = parsed.control_request {
             if let Some(pending) = ctrl.pending {
@@ -1381,6 +2064,7 @@ pub async fn run_turn(
                             &mut child,
                             &mut stderr_task,
                             &mut state,
+                            req.external_subagent.as_ref(),
                         )
                         .await;
                     }
@@ -1415,6 +2099,11 @@ pub async fn run_turn(
         }
     }
 
+    dispatch_subagent_actions(
+        req.external_subagent.as_ref(),
+        finalize_open_subagents(&mut state, matches!(turn_outcome, Some(Err(_)) | None)),
+    );
+
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(800)).await;
     if let Some(handle) = stderr_task.take() {
@@ -1427,6 +2116,7 @@ pub async fn run_turn(
             final_text: state.final_text,
             stop_reason: StopReason::EndTurn,
             quota_updates: state.quota_updates,
+            discovered_commands: state.discovered_commands,
         }),
         Some(Err(err)) => Err(RuntimeError::Protocol(err)),
         None => Err(RuntimeError::Exited(
@@ -1508,6 +2198,7 @@ pub async fn compact_session(
     model_id: Option<&str>,
     focus: Option<&str>,
     prior_context_used: i64,
+    extra_env: &[(String, String)],
     quota: Option<crate::quota::QuotaTracker>,
     cancel: CancellationToken,
 ) -> Result<super::RuntimeCompactResult, RuntimeError> {
@@ -1536,7 +2227,7 @@ pub async fn compact_session(
         args.extend(cfg.args.iter().cloned());
     }
 
-    let mut child = spawn_runtime_stdio(binary, &args, cwd, &[])?;
+    let mut child = spawn_runtime_stdio(binary, &args, cwd, extra_env)?;
     let mut stdin = child
         .child
         .stdin
@@ -1666,6 +2357,9 @@ mod tests {
             blirp_home: std::path::PathBuf::from(".blirp"),
             quota: None,
             steer: None,
+            external_subagent: None,
+            resume_handoff: None,
+            board_reader: None,
         };
         let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
         let args = build_claude_args(&req, &[], Some(&mcp_path));
@@ -1690,6 +2384,56 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--append-system-prompt", "Be concise."])
         );
+    }
+
+    #[test]
+    fn build_claude_args_uses_system_prompt_file_and_allows_slash_prompts() {
+        let mut req = RuntimeTurnRequest {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            cwd: std::path::PathBuf::from("."),
+            prompt: "  /review src/main.rs".into(),
+            system_prompt: Some("x".repeat(CLAUDE_INLINE_SYSTEM_PROMPT_MAX_CHARS + 10)),
+            model_id: Some("claude-sonnet-4-6".into()),
+            effort: EffortLevel::Medium,
+            permission_mode: PermissionMode::Ask,
+            external_session_id: None,
+            extra_env: Vec::new(),
+            attachments: Vec::new(),
+            blirp_home: std::path::PathBuf::from(".blirp"),
+            quota: None,
+            steer: None,
+            external_subagent: None,
+            resume_handoff: None,
+            board_reader: None,
+        };
+        let sys_file = std::path::PathBuf::from("/tmp/claude-system-prompt.md");
+        let args = build_claude_args_with_settings(&req, &[], None, None, Some(&sys_file));
+
+        assert!(
+            !args.contains(&"--disable-slash-commands".to_string()),
+            "slash prompts must omit --disable-slash-commands"
+        );
+        assert!(args.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--append-system-prompt-file",
+                "/tmp/claude-system-prompt.md"
+            ]));
+        assert!(!args.contains(&"--append-system-prompt".to_string()));
+
+        // Regular prompt restores --disable-slash-commands, and missing file falls back to inline.
+        req.prompt = "Explain this function".into();
+        req.system_prompt = Some("Short rules".into());
+        let regular_args = build_claude_args_with_settings(&req, &[], None, None, None);
+        assert!(regular_args.contains(&"--disable-slash-commands".to_string()));
+        assert!(
+            regular_args
+                .windows(2)
+                .any(|w| w == ["--append-system-prompt", "Short rules"])
+        );
+        assert!(!regular_args.contains(&"--append-system-prompt-file".to_string()));
     }
 
     #[test]
@@ -2144,13 +2888,13 @@ mod tests {
     }
 
     #[test]
-    fn parent_tool_use_id_routes_to_subagent_event_without_polluting_parent() {
+    fn parent_tool_use_id_routes_to_subagent_actions_without_polluting_parent() {
         let mut state = ClaudeStreamState {
             context_limit: 1_000_000,
             ..ClaudeStreamState::default()
         };
 
-        // 1. Subagent stream_event must be ignored and not pollute parent stream state.
+        // 1. Subagent stream_event routes into subagent_actions and never pollutes parent stream state.
         let stream = parse_claude_line(
             "t_sub",
             r#"{"type":"stream_event","parent_tool_use_id":"toolu_sub1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub chunk"}}}"#,
@@ -2161,142 +2905,228 @@ mod tests {
         assert!(!state.streamed_text_in_msg);
         assert!(!state.streamed_thinking_in_msg);
         assert_eq!(state.final_text, "");
+        assert!(stream.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Start { call_id, .. } if call_id == "toolu_sub1"
+        )));
+        assert!(stream.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::TextDelta { text, .. }
+            } if call_id == "toolu_sub1" && text == "sub chunk"
+        )));
 
         // 2. Subagent assistant frame with usage + thinking + text + tool_use.
+        //    Text was already streamed above so it must not duplicate; thinking, tool_use, and usage emit on child.
         let asst = parse_claude_line(
             "t_sub",
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_sub1","message":{"content":[{"type":"thinking","thinking":"Checking tests"},{"type":"text","text":"Running suite"},{"type":"tool_use","id":"toolu_child_1","name":"Bash","input":{"command":"cargo test"}}],"usage":{"input_tokens":5000,"output_tokens":200,"cache_read_input_tokens":1000}}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_sub1","message":{"content":[{"type":"thinking","thinking":"Checking tests"},{"type":"text","text":"sub chunk"},{"type":"tool_use","id":"toolu_child_1","name":"Bash","input":{"command":"cargo test"}}],"usage":{"input_tokens":5000,"output_tokens":200,"cache_read_input_tokens":1000}}}"#,
             &mut state,
         )
         .unwrap();
+        assert!(asst.events.is_empty());
         assert_eq!(state.last_context_used, 0);
         assert_eq!(state.final_text, "");
         assert!(!state.streamed_text_in_msg);
         assert!(!state.streamed_thinking_in_msg);
-        assert!(!asst.events.iter().any(|e| matches!(
-            e,
-            HarnessEvent::UsageUpdated { .. }
-                | HarnessEvent::TextDelta { .. }
-                | HarnessEvent::ThinkingDelta { .. }
-                | HarnessEvent::ToolCallStarted { .. }
+        assert!(asst.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ThinkingDelta { text, .. }
+            } if call_id == "toolu_sub1" && text == "Checking tests"
         )));
-        assert_eq!(
-            asst.events,
-            vec![
-                HarnessEvent::SubagentEvent {
-                    call_id: "toolu_sub1".into(),
-                    kind: "thinking".into(),
-                    text: "Checking tests".into(),
-                    tool_name: None,
-                    ok: None,
-                },
-                HarnessEvent::SubagentEvent {
-                    call_id: "toolu_sub1".into(),
-                    kind: "text".into(),
-                    text: "Running suite".into(),
-                    tool_name: None,
-                    ok: None,
-                },
-                HarnessEvent::SubagentEvent {
-                    call_id: "toolu_sub1".into(),
-                    kind: "tool_start".into(),
-                    text: "cargo test".into(),
-                    tool_name: Some("Bash".into()),
-                    ok: None,
-                },
-            ]
-        );
+        assert!(asst.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolCallStarted {
+                    call_id: tool_id,
+                    name,
+                    category: ToolCategory::Shell,
+                    ..
+                }
+            } if call_id == "toolu_sub1" && tool_id == "toolu_child_1" && name == "Bash"
+        )));
+        assert!(asst.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::UsageUpdated {
+                    tokens_in: 5000,
+                    tokens_out: 200,
+                    cache_read: 1000,
+                    ..
+                }
+            } if call_id == "toolu_sub1"
+        )));
+        assert!(!asst.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                event: HarnessEvent::TextDelta { .. },
+                ..
+            }
+        )));
 
-        // 3. Subagent user tool_result frame routes to SubagentEvent kind="tool_end".
+        // 3. Subagent user tool_result frame routes to ToolOutputDelta + ToolCallFinished on child.
         let user = parse_claude_line(
             "t_sub",
             r#"{"type":"user","parent_tool_use_id":"toolu_sub1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_child_1","is_error":false,"content":"all tests passed"}]}}"#,
             &mut state,
         )
         .unwrap();
-        assert_eq!(
-            user.events,
-            vec![HarnessEvent::SubagentEvent {
-                call_id: "toolu_sub1".into(),
-                kind: "tool_end".into(),
-                text: "all tests passed".into(),
-                tool_name: None,
-                ok: Some(true),
-            }]
-        );
+        assert!(user.events.is_empty());
+        assert!(user.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolOutputDelta {
+                    call_id: tool_id,
+                    chunk,
+                    ..
+                }
+            } if call_id == "toolu_sub1" && tool_id == "toolu_child_1" && chunk == "all tests passed"
+        )));
+        assert!(user.subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolCallFinished {
+                    call_id: tool_id,
+                    ok: true,
+                    summary,
+                    ..
+                }
+            } if call_id == "toolu_sub1" && tool_id == "toolu_child_1" && summary == "all tests passed"
+        )));
     }
 
     #[test]
-    fn system_task_progress_emits_subagent_event() {
+    fn system_task_progress_emits_external_subagent_actions() {
         let mut state = ClaudeStreamState::default();
 
         let started = parse_claude_line(
             "t_sys",
-            r#"{"type":"system","subtype":"task_started","tool_use_id":"toolu_sub2","description":"Exploring repo"}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"task_9","tool_use_id":"toolu_sub2","description":"Exploring repo","task_type":"Explore"}"#,
             &mut state,
         )
         .unwrap();
-        assert_eq!(
-            started.events,
-            vec![HarnessEvent::SubagentEvent {
-                call_id: "toolu_sub2".into(),
-                kind: "progress".into(),
-                text: "Exploring repo".into(),
-                tool_name: None,
-                ok: None,
-            }]
-        );
+        assert!(started.events.is_empty());
+        assert!(matches!(
+            started.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Start {
+                call_id,
+                description,
+                agent_type,
+                ..
+            }] if call_id == "toolu_sub2" && description == "Exploring repo" && agent_type == "research"
+        ));
 
         let progress = parse_claude_line(
             "t_sys",
-            r#"{"type":"system","subtype":"task_progress","parent_tool_use_id":"toolu_sub2","summary":"Reading files","last_tool_name":"Read"}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"task_9","usage":{"total_tokens":4200,"tool_uses":3}}"#,
             &mut state,
         )
         .unwrap();
-        assert_eq!(
-            progress.events,
-            vec![HarnessEvent::SubagentEvent {
-                call_id: "toolu_sub2".into(),
-                kind: "progress".into(),
-                text: "Reading files".into(),
-                tool_name: Some("Read".into()),
-                ok: None,
-            }]
-        );
+        assert!(progress.events.is_empty());
+        assert!(matches!(
+            progress.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Progress {
+                call_id,
+                tokens_used: Some(4200),
+                tool_uses: Some(3),
+            }] if call_id == "toolu_sub2"
+        ));
 
         let failed = parse_claude_line(
             "t_sys",
-            r#"{"type":"system","subtype":"task_notification","task_id":"task_9","message":"Subagent failed","status":"failed"}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"task_9","message":"Subagent failed","status":"failed","usage":{"total_tokens":5100,"tool_uses":4}}"#,
             &mut state,
         )
         .unwrap();
-        assert_eq!(
-            failed.events,
-            vec![HarnessEvent::SubagentEvent {
-                call_id: "task_9".into(),
-                kind: "progress".into(),
-                text: "Subagent failed".into(),
-                tool_name: None,
-                ok: Some(false),
-            }]
-        );
+        assert!(failed.events.is_empty());
+        assert!(matches!(
+            failed.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Finish {
+                call_id,
+                status: SessionStatus::Failed,
+                summary: Some(sum),
+                tokens_used: Some(5100),
+                tool_uses: Some(4),
+            }] if call_id == "toolu_sub2" && sum == "Subagent failed"
+        ));
+    }
 
-        let ok = parse_claude_line(
-            "t_sys",
-            r#"{"type":"system","subtype":"task_notification","task_id":"task_9","summary":"Subagent finished","status":"completed"}"#,
+    #[test]
+    fn empty_content_block_start_does_not_clobber_task_type_and_late_prompt_emits_user_message() {
+        let mut state = ClaudeStreamState::default();
+
+        // 1. content_block_start has empty input `{}` -> pending.agent_type stays None.
+        let stub = parse_claude_line(
+            "t_late",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_late_1","name":"Agent","input":{}}}}"#,
             &mut state,
         )
         .unwrap();
-        assert_eq!(
-            ok.events,
-            vec![HarnessEvent::SubagentEvent {
-                call_id: "task_9".into(),
-                kind: "progress".into(),
-                text: "Subagent finished".into(),
-                tool_name: None,
-                ok: Some(true),
-            }]
-        );
+        assert!(stub.subagent_actions.is_empty());
+        assert_eq!(state.pending_subagents["toolu_late_1"].agent_type, None);
+
+        // 2. task_started arrives before the full assistant frame with task_type "Explore"
+        //    and no prompt -> must resolve agent_type to "research" (not "general") and empty prompt.
+        let started = parse_claude_line(
+            "t_late",
+            r#"{"type":"system","subtype":"task_started","task_id":"task_late","tool_use_id":"toolu_late_1","description":"Inspect auth","task_type":"Explore"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(matches!(
+            started.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Start {
+                call_id,
+                description,
+                agent_type,
+                prompt,
+                ..
+            }] if call_id == "toolu_late_1"
+                && description == "Inspect auth"
+                && agent_type == "research"
+                && prompt.is_empty()
+        ));
+
+        // 3. Full assistant frame arrives later with the prompt -> emits UserMessage on child.
+        let asst = parse_claude_line(
+            "t_late",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_late_1","name":"Agent","input":{"description":"Inspect auth","subagent_type":"Explore","prompt":"Check all auth middleware routes"}}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(matches!(
+            asst.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::UserMessage { text, .. }
+            }] if call_id == "toolu_late_1" && text == "Check all auth middleware routes"
+        ));
+
+        // 4. Long final report (> 240 chars) is preserved up to 16_000 chars.
+        let long_report = "finding ".repeat(100);
+        let finish_line = json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "task_late",
+            "status": "completed",
+            "summary": long_report,
+        })
+        .to_string();
+        let finished = parse_claude_line("t_late", &finish_line, &mut state).unwrap();
+        assert!(matches!(
+            finished.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Finish {
+                summary: Some(sum),
+                ..
+            }] if sum.len() > 500 && sum == long_report.trim()
+        ));
     }
 
     #[test]

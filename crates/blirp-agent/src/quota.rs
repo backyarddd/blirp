@@ -1,18 +1,25 @@
 //! Provider quota & rate-limit tracking across Claude Code CLI, Codex app-server,
 //! and OpenRouter.
 //!
-//! Claude Code quota information is strictly parsed from CLI stdout
-//! `rate_limit_event` JSON frames (never by reading credential files).
+//! Claude Code quota information is captured from CLI stdout `rate_limit_event`
+//! JSON frames and transparent loopback API response headers (never by reading
+//! credential files or inspecting auth headers).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use axum::body::{Body, HttpBody as _};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use blirp_core::config::Config;
 use blirp_core::model::{ProviderQuota, QuotaWindow};
+use futures_util::StreamExt;
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio_util::sync::CancellationToken;
 
 use crate::runtimes::{
     STRIP_ENV_VARS, resolve_runtime_binary, spawn_runtime_stdio, spawn_stderr_drain,
@@ -21,6 +28,8 @@ use crate::runtimes::{
 
 const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const CLAUDE_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// In-memory tracker of the latest observed [`ProviderQuota`] per provider,
 /// optionally backed by an atomic JSON file cache on disk.
@@ -70,6 +79,25 @@ fn quota_status_rank(status: &str) -> u8 {
     }
 }
 
+fn sanitize_loaded_quota(mut entry: ProviderQuota) -> Option<ProviderQuota> {
+    if entry.provider_id == "claude_code" && entry.status.eq_ignore_ascii_case("allowed") {
+        let has_legacy_overage_detail = entry.detail.as_deref().is_some_and(|d| {
+            let lower = d.trim().to_ascii_lowercase();
+            lower == "overage: rejected" || lower == "overage: disabled"
+        });
+        if has_legacy_overage_detail {
+            entry.detail = None;
+            // Older builds fabricated a 0% window whenever `utilization` was omitted
+            // alongside `overageStatus: "rejected"`. Drop that poisoned cache entry
+            // so a fresh probe populates real utilization instead of showing 0%.
+            if entry.windows.iter().all(|w| w.used_percent <= 0.0) {
+                return None;
+            }
+        }
+    }
+    Some(entry)
+}
+
 impl QuotaTracker {
     pub fn new() -> Self {
         Self::default()
@@ -82,7 +110,7 @@ impl QuotaTracker {
         if let Ok(bytes) = std::fs::read(&path) {
             match serde_json::from_slice::<Vec<ProviderQuota>>(&bytes) {
                 Ok(entries) => {
-                    for entry in entries {
+                    for entry in entries.into_iter().filter_map(sanitize_loaded_quota) {
                         map.insert(entry.provider_id.clone(), entry);
                     }
                 }
@@ -224,10 +252,13 @@ fn read_timestamp_ms(obj: &JsonValue, keys: &[&str]) -> Option<i64> {
             #[allow(clippy::cast_possible_truncation)]
             return Some(normalize_unix_ms(f as i64));
         }
-        if let Some(s) = v.as_str()
-            && let Ok(n) = s.trim().parse::<i64>()
-        {
-            return Some(normalize_unix_ms(n));
+        if let Some(s) = v.as_str() {
+            if let Ok(n) = s.trim().parse::<i64>() {
+                return (n > 0).then(|| normalize_unix_ms(n));
+            }
+            if let Some(ms) = parse_rfc3339_ms(s) {
+                return Some(ms);
+            }
         }
         None
     })
@@ -264,8 +295,10 @@ fn claude_window_meta(key: &str) -> (String, Option<u32>) {
     match key {
         "five_hour" | "fiveHour" | "5h" => ("5-hour".to_string(), Some(300)),
         "seven_day" | "sevenDay" | "7d" => ("7-day".to_string(), Some(10_080)),
-        "seven_day_opus" | "sevenDayOpus" => ("7-day Opus".to_string(), Some(10_080)),
-        "seven_day_sonnet" | "sevenDaySonnet" => ("7-day Sonnet".to_string(), Some(10_080)),
+        "seven_day_opus" | "sevenDayOpus" | "7d_opus" => ("7-day Opus".to_string(), Some(10_080)),
+        "seven_day_sonnet" | "sevenDaySonnet" | "7d_sonnet" => {
+            ("7-day Sonnet".to_string(), Some(10_080))
+        }
         "overage" => ("Overage".to_string(), None),
         other => (other.replace('_', " "), None),
     }
@@ -425,6 +458,12 @@ pub fn parse_claude_rate_limit_event(val: &JsonValue) -> Option<ProviderQuota> {
     let detail = match (is_using_overage, overage_status) {
         (true, Some(os)) => Some(format!("Using overage ({os})")),
         (true, None) => Some("Using overage".to_string()),
+        (false, Some(os))
+            if status == "allowed"
+                && matches!(os.to_ascii_lowercase().as_str(), "rejected" | "disabled") =>
+        {
+            None
+        }
         (false, Some(os)) => Some(format!("Overage: {os}")),
         (false, None) => None,
     };
@@ -481,6 +520,510 @@ pub fn parse_claude_statusline_json(text: &str) -> Option<ProviderQuota> {
         detail: None,
         observed_at: blirp_core::now_ms(),
     })
+}
+
+fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_header_utilization(raw: &str) -> Option<f64> {
+    let u = raw.trim().parse::<f64>().ok().filter(|f| f.is_finite())?;
+    let pct = if u > 1.0 { u } else { u * 100.0 };
+    Some(pct.clamp(0.0, 100.0))
+}
+
+fn parse_header_reset_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return (n > 0).then(|| normalize_unix_ms(n));
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+        && f > 0.0
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(normalize_unix_ms(f as i64));
+    }
+    parse_rfc3339_ms(trimmed)
+}
+
+/// Parse Anthropic API response rate-limit headers (both unified Claude
+/// subscription headers and standard API-key token/request rate-limit headers)
+/// into a [`ProviderQuota`].
+pub fn parse_anthropic_ratelimit_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<ProviderQuota> {
+    let unified_status = header_str(headers, "anthropic-ratelimit-unified-status");
+    let overage_status = header_str(headers, "anthropic-ratelimit-unified-overage-status");
+
+    let mut windows = Vec::new();
+    let mut max_rank = unified_status.map_or(0, quota_status_rank);
+
+    let keyed_specs = [
+        (
+            "anthropic-ratelimit-unified-5h-utilization",
+            "anthropic-ratelimit-unified-5h-reset",
+            "anthropic-ratelimit-unified-5h-status",
+            "5-hour",
+            Some(300_u32),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d-utilization",
+            "anthropic-ratelimit-unified-7d-reset",
+            "anthropic-ratelimit-unified-7d-status",
+            "7-day",
+            Some(10_080_u32),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d_sonnet-utilization",
+            "anthropic-ratelimit-unified-7d_sonnet-reset",
+            "anthropic-ratelimit-unified-7d_sonnet-status",
+            "7-day Sonnet",
+            Some(10_080_u32),
+        ),
+        (
+            "anthropic-ratelimit-unified-7d_opus-utilization",
+            "anthropic-ratelimit-unified-7d_opus-reset",
+            "anthropic-ratelimit-unified-7d_opus-status",
+            "7-day Opus",
+            Some(10_080_u32),
+        ),
+    ];
+
+    for (util_hdr, reset_hdr, status_hdr, label, window_mins) in keyed_specs {
+        let win_status = header_str(headers, status_hdr);
+        if let Some(st) = win_status {
+            max_rank = max_rank.max(quota_status_rank(st));
+        }
+        let util = header_str(headers, util_hdr).and_then(parse_header_utilization);
+        let used_percent = util.or_else(|| {
+            win_status
+                .filter(|s| s.eq_ignore_ascii_case("rejected"))
+                .map(|_| 100.0)
+        });
+        if let Some(used_percent) = used_percent {
+            let resets_at = header_str(headers, reset_hdr).and_then(parse_header_reset_ms);
+            windows.push(QuotaWindow {
+                label: label.to_string(),
+                used_percent,
+                resets_at,
+                window_mins,
+            });
+        }
+    }
+
+    if windows.is_empty()
+        && let Some(used_percent) = header_str(headers, "anthropic-ratelimit-unified-utilization")
+            .and_then(parse_header_utilization)
+    {
+        let (label, window_mins) =
+            header_str(headers, "anthropic-ratelimit-unified-representative-claim")
+                .map_or_else(|| ("Rate limit".to_string(), None), claude_window_meta);
+        let resets_at = header_str(headers, "anthropic-ratelimit-unified-reset")
+            .and_then(parse_header_reset_ms);
+        windows.push(QuotaWindow {
+            label,
+            used_percent,
+            resets_at,
+            window_mins,
+        });
+    }
+
+    if windows.is_empty() {
+        for (limit_hdr, rem_hdr, reset_hdr, label) in [
+            (
+                "anthropic-ratelimit-tokens-limit",
+                "anthropic-ratelimit-tokens-remaining",
+                "anthropic-ratelimit-tokens-reset",
+                "Tokens (1-min)",
+            ),
+            (
+                "anthropic-ratelimit-requests-limit",
+                "anthropic-ratelimit-requests-remaining",
+                "anthropic-ratelimit-requests-reset",
+                "Requests (1-min)",
+            ),
+        ] {
+            if let (Some(limit), Some(remaining)) = (
+                header_str(headers, limit_hdr)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| f.is_finite() && *f > 0.0),
+                header_str(headers, rem_hdr)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| f.is_finite()),
+            ) {
+                let used_percent = ((limit - remaining) / limit * 100.0).clamp(0.0, 100.0);
+                let resets_at = header_str(headers, reset_hdr).and_then(parse_header_reset_ms);
+                windows.push(QuotaWindow {
+                    label: label.to_string(),
+                    used_percent,
+                    resets_at,
+                    window_mins: Some(1),
+                });
+            }
+        }
+    }
+
+    if windows.is_empty() && unified_status.is_none() {
+        return None;
+    }
+
+    windows.sort_by_key(|w| w.window_mins.unwrap_or(u32::MAX));
+
+    for win in &windows {
+        if win.used_percent >= 100.0 {
+            max_rank = max_rank.max(2);
+        } else if win.used_percent >= 80.0 {
+            max_rank = max_rank.max(1);
+        }
+    }
+    let status = match max_rank {
+        2 => "rejected",
+        1 => "allowed_warning",
+        _ => "allowed",
+    }
+    .to_string();
+
+    let detail = overage_status.and_then(|os| {
+        let lower = os.to_ascii_lowercase();
+        if lower == "rejected" && status == "allowed" {
+            None
+        } else if matches!(lower.as_str(), "active" | "using")
+            || (status == "rejected" && matches!(lower.as_str(), "allowed" | "allowed_warning"))
+        {
+            Some(format!("Using overage ({os})"))
+        } else {
+            Some(format!("Overage: {os}"))
+        }
+    });
+
+    Some(ProviderQuota {
+        provider_id: "claude_code".to_string(),
+        display_name: "Claude Code".to_string(),
+        status,
+        plan_type: None,
+        windows,
+        balance_usd: None,
+        limit_usd: None,
+        usage_daily_usd: None,
+        usage_weekly_usd: None,
+        detail,
+        observed_at: blirp_core::now_ms(),
+    })
+}
+
+/// Parse Claude's `/api/oauth/usage` JSON response payload into a [`ProviderQuota`].
+pub fn parse_claude_oauth_usage_json(body: &[u8]) -> Option<ProviderQuota> {
+    let val: JsonValue = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object()?;
+
+    let mut windows = Vec::new();
+    for key in [
+        "five_hour",
+        "fiveHour",
+        "seven_day",
+        "sevenDay",
+        "seven_day_sonnet",
+        "sevenDaySonnet",
+        "seven_day_opus",
+        "sevenDayOpus",
+    ] {
+        let Some(sub) = obj.get(key) else {
+            continue;
+        };
+        if !sub.is_object() {
+            continue;
+        }
+        let Some(used_percent) = read_utilization_percent(sub) else {
+            continue;
+        };
+        let resets_at = read_timestamp_ms(sub, &["resets_at", "resetsAt"]);
+        let (label, window_mins) = claude_window_meta(key);
+        if let Some(slot) = windows
+            .iter_mut()
+            .find(|w: &&mut QuotaWindow| w.label == label)
+        {
+            *slot = QuotaWindow {
+                label,
+                used_percent,
+                resets_at,
+                window_mins,
+            };
+        } else {
+            windows.push(QuotaWindow {
+                label,
+                used_percent,
+                resets_at,
+                window_mins,
+            });
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+    windows.sort_by_key(|w| w.window_mins.unwrap_or(u32::MAX));
+
+    let max_used = windows
+        .iter()
+        .map(|w| w.used_percent)
+        .fold(0.0_f64, f64::max);
+    let status = if max_used >= 100.0 {
+        "rejected"
+    } else if max_used >= 80.0 {
+        "allowed_warning"
+    } else {
+        "allowed"
+    }
+    .to_string();
+
+    Some(ProviderQuota {
+        provider_id: "claude_code".to_string(),
+        display_name: "Claude Code".to_string(),
+        status,
+        plan_type: None,
+        windows,
+        balance_usd: None,
+        limit_usd: None,
+        usage_daily_usd: None,
+        usage_weekly_usd: None,
+        detail: None,
+        observed_at: blirp_core::now_ms(),
+    })
+}
+
+const MAX_OAUTH_USAGE_BUFFER_BYTES: usize = 128 * 1024;
+
+struct ClaudeQuotaProxyState {
+    http: reqwest::Client,
+    upstream_base_url: String,
+    on_quota: Arc<dyn Fn(ProviderQuota) + Send + Sync>,
+}
+
+/// Transparent loopback HTTP reverse proxy for Claude Code (`ANTHROPIC_BASE_URL`).
+///
+/// Forwards requests and SSE streams unchanged to upstream without reading,
+/// storing, or logging any credentials or authorization headers, while passively
+/// observing `anthropic-ratelimit-*` response headers and `/api/oauth/usage`
+/// payloads to update real-time Claude usage limits.
+pub struct ClaudeQuotaProxy {
+    base_url: String,
+    shutdown: CancellationToken,
+}
+
+impl std::fmt::Debug for ClaudeQuotaProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeQuotaProxy")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+impl ClaudeQuotaProxy {
+    /// Start a loopback HTTP reverse proxy forwarding to `upstream_base_url`.
+    pub async fn start(
+        http: reqwest::Client,
+        upstream_base_url: String,
+        on_quota: Arc<dyn Fn(ProviderQuota) + Send + Sync>,
+    ) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("failed to bind claude quota proxy: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("failed to read claude quota proxy addr: {e}"))?;
+        let base_url = format!("http://{addr}");
+        let shutdown = CancellationToken::new();
+
+        let state = Arc::new(ClaudeQuotaProxyState {
+            http,
+            upstream_base_url,
+            on_quota,
+        });
+        let app = axum::Router::new()
+            .fallback(axum::routing::any(handle_claude_quota_proxy))
+            .with_state(state);
+
+        let shutdown_task = shutdown.clone();
+        tokio::spawn(async move {
+            let server =
+                axum::serve(listener, app).with_graceful_shutdown(shutdown_task.cancelled_owned());
+            if let Err(e) = server.await {
+                tracing::debug!(error = %e, "claude quota proxy stopped");
+            }
+        });
+
+        Ok(Self { base_url, shutdown })
+    }
+
+    /// Loopback base URL (e.g. `http://127.0.0.1:54321`) suitable for `ANTHROPIC_BASE_URL`.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl Drop for ClaudeQuotaProxy {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn is_hop_by_hop_request_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+fn is_hop_by_hop_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "transfer-encoding" | "connection" | "keep-alive"
+    )
+}
+
+async fn handle_claude_quota_proxy(
+    State(state): State<Arc<ClaudeQuotaProxyState>>,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let is_oauth_usage = path.contains("/api/oauth/usage");
+    let skip_body = matches!(
+        method,
+        axum::http::Method::GET
+            | axum::http::Method::HEAD
+            | axum::http::Method::DELETE
+            | axum::http::Method::OPTIONS
+    ) && req.body().size_hint().exact() == Some(0);
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", axum::http::uri::PathAndQuery::as_str);
+    let upstream_url = if path_and_query.starts_with('/') {
+        format!(
+            "{}{}",
+            state.upstream_base_url.trim_end_matches('/'),
+            path_and_query
+        )
+    } else {
+        format!(
+            "{}/{}",
+            state.upstream_base_url.trim_end_matches('/'),
+            path_and_query
+        )
+    };
+
+    let mut req_builder = state.http.request(method, &upstream_url);
+    for (name, value) in req.headers() {
+        let name_str = name.as_str();
+        if is_hop_by_hop_request_header(name_str) {
+            continue;
+        }
+        if !skip_body && name_str.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if is_oauth_usage && name_str.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        req_builder = req_builder.header(name, value);
+    }
+    if is_oauth_usage {
+        req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
+
+    if !skip_body {
+        let body_stream = req.into_body().into_data_stream();
+        req_builder = req_builder.body(reqwest::Body::wrap_stream(body_stream));
+    }
+
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(error = %e, "claude quota proxy upstream request failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "upstream Anthropic API request failed",
+            )
+                .into_response();
+        }
+    };
+
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+
+    if let Some(quota) = parse_anthropic_ratelimit_headers(&resp_headers) {
+        (state.on_quota)(quota);
+    }
+
+    let mut builder = axum::http::Response::builder().status(status);
+    for (name, value) in &resp_headers {
+        if is_hop_by_hop_response_header(name.as_str()) {
+            continue;
+        }
+        builder = builder.header(name, value);
+    }
+
+    let should_inspect_oauth_usage = is_oauth_usage
+        && status.is_success()
+        && resp
+            .content_length()
+            .is_none_or(|len| len <= MAX_OAUTH_USAGE_BUFFER_BYTES as u64);
+
+    let response_body = if should_inspect_oauth_usage {
+        let mut stream = resp.bytes_stream();
+        let mut buf = Vec::new();
+        let mut exceeded = false;
+        while let Some(chunk_res) = stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_OAUTH_USAGE_BUFFER_BYTES {
+                        buf.extend_from_slice(&chunk);
+                        exceeded = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "claude quota proxy read error on oauth usage");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "upstream Anthropic API read failed",
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if exceeded {
+            let prefix =
+                futures_util::stream::once(std::future::ready(Ok::<bytes::Bytes, reqwest::Error>(
+                    bytes::Bytes::from(buf),
+                )));
+            Body::from_stream(prefix.chain(stream))
+        } else {
+            if let Some(quota) = parse_claude_oauth_usage_json(&buf) {
+                (state.on_quota)(quota);
+            }
+            Body::from(buf)
+        }
+    } else {
+        Body::from_stream(resp.bytes_stream())
+    };
+
+    builder
+        .body(response_body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn parse_codex_window(obj: &JsonValue, fallback_label: &str) -> Option<QuotaWindow> {
@@ -868,6 +1411,174 @@ pub async fn probe_agy_rate_limits(config: &Config) -> Option<ProviderQuota> {
             return None;
         }
         parse_agy_usage_json(&String::from_utf8_lossy(&out.stdout))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Parse `claude auth status` JSON output into `(logged_in, plan_type)`.
+/// Never inspects credentials; only reads public status metadata (`loggedIn`,
+/// `planTier`, `subscriptionType`).
+pub fn parse_claude_auth_status_json(text: &str) -> Option<(bool, Option<String>)> {
+    let val: JsonValue = serde_json::from_str(text.trim()).ok()?;
+    let logged_in = val.get("loggedIn").and_then(JsonValue::as_bool)?;
+    let raw_plan = val
+        .get("planTier")
+        .or_else(|| val.get("plan_tier"))
+        .or_else(|| val.get("subscriptionType"))
+        .or_else(|| val.get("subscription_type"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plan_type = raw_plan.map(|s| s.replace('_', " "));
+    Some((logged_in, plan_type))
+}
+
+fn claude_probe_args(provider_cfg: Option<&blirp_core::config::ProviderConfig>) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        ".".to_string(),
+        "--model".to_string(),
+        "haiku".to_string(),
+        "--effort".to_string(),
+        "low".to_string(),
+        "--max-turns".to_string(),
+        "1".to_string(),
+        "--tools".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--disable-slash-commands".to_string(),
+        "--no-session-persistence".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+        "--system-prompt".to_string(),
+        "Reply ok.".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+    ];
+    if let Some(cfg) = provider_cfg {
+        args.extend(cfg.args.iter().cloned());
+    }
+    args
+}
+
+/// Parse one or more `rate_limit_event` lines from `claude -p --output-format stream-json --verbose`
+/// stdout into a merged [`ProviderQuota`], attaching `plan_type` when known.
+pub fn parse_claude_probe_stdout(text: &str, plan_type: Option<String>) -> Option<ProviderQuota> {
+    let mut merged: Option<ProviderQuota> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<JsonValue>(trimmed) else {
+            continue;
+        };
+        let Some(incoming) = parse_claude_rate_limit_event(&val) else {
+            continue;
+        };
+        match &mut merged {
+            Some(existing) => {
+                for win in incoming.windows {
+                    if let Some(slot) = existing.windows.iter_mut().find(|w| w.label == win.label) {
+                        *slot = win;
+                    } else {
+                        existing.windows.push(win);
+                    }
+                }
+                existing
+                    .windows
+                    .sort_by_key(|w| w.window_mins.unwrap_or(u32::MAX));
+                let mut max_rank =
+                    quota_status_rank(&existing.status).max(quota_status_rank(&incoming.status));
+                for win in &existing.windows {
+                    if win.used_percent >= 100.0 {
+                        max_rank = max_rank.max(2);
+                    } else if win.used_percent >= 80.0 {
+                        max_rank = max_rank.max(1);
+                    }
+                }
+                existing.status = match max_rank {
+                    2 => "rejected".to_string(),
+                    1 => "allowed_warning".to_string(),
+                    _ => "allowed".to_string(),
+                };
+                existing.detail = incoming.detail;
+                existing.observed_at = incoming.observed_at;
+            }
+            None => {
+                merged = Some(incoming);
+            }
+        }
+    }
+    let mut quota = merged?;
+    if quota.windows.is_empty() && quota.status == "allowed" {
+        return None;
+    }
+    if plan_type.is_some() {
+        quota.plan_type = plan_type;
+    }
+    Some(quota)
+}
+
+/// Probe Claude Code rate limits on demand by spawning the user's `claude` binary.
+///
+/// First runs `claude auth status` (zero tokens, zero credentials read) to verify
+/// authentication and discover the subscription tier, then executes a minimal
+/// isolated Haiku `--no-session-persistence` turn with tools/MCP/settings disabled
+/// to capture live `rate_limit_event` windows (and `anthropic-ratelimit-*` headers
+/// when routed through [`ClaudeQuotaProxy`]).
+pub async fn probe_claude_rate_limits(
+    config: &Config,
+    proxy_base_url: Option<String>,
+) -> Option<ProviderQuota> {
+    if std::env::var_os("BLIRP_LOOPBACK_ONLY").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let provider_cfg = config.providers.get("claude_code");
+    if provider_cfg.is_some_and(|p| !p.enabled) {
+        return None;
+    }
+    let binary = provider_cfg
+        .and_then(|p| p.command.as_deref())
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or("claude");
+    let bin_path = resolve_runtime_binary(binary)?;
+    let probe_args = claude_probe_args(provider_cfg);
+
+    tokio::task::spawn_blocking(move || {
+        // Step 1: fast zero-token auth check + plan tier discovery.
+        let auth_wrapped =
+            wrap_for_platform(&bin_path, vec!["auth".into(), "status".into()]).ok()?;
+        let mut auth_cmd = auth_wrapped.std_command();
+        auth_cmd.current_dir(std::env::temp_dir());
+        for var in STRIP_ENV_VARS {
+            auth_cmd.env_remove(var);
+        }
+        let auth_out =
+            blirp_core::process::run(auth_cmd, CLAUDE_AUTH_STATUS_TIMEOUT, 64 * 1024).ok()?;
+        let (logged_in, plan_type) =
+            parse_claude_auth_status_json(&String::from_utf8_lossy(&auth_out.stdout))?;
+        if !logged_in {
+            return None;
+        }
+
+        // Step 2: minimal isolated Haiku probe to read live rate-limit headers/events.
+        let wrapped =
+            wrap_for_platform(&bin_path, probe_args.into_iter().map(Into::into).collect()).ok()?;
+        let mut std_cmd = wrapped.std_command();
+        std_cmd.current_dir(std::env::temp_dir());
+        for var in STRIP_ENV_VARS {
+            std_cmd.env_remove(var);
+        }
+        std_cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        if let Some(url) = proxy_base_url.as_deref() {
+            std_cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        let out = blirp_core::process::run(std_cmd, CLAUDE_PROBE_TIMEOUT, 512 * 1024).ok()?;
+        parse_claude_probe_stdout(&String::from_utf8_lossy(&out.stdout), plan_type)
     })
     .await
     .ok()
@@ -1380,5 +2091,575 @@ Done."#;
         assert!((q_sl.windows[0].used_percent - 42.5).abs() < 1e-6);
         assert_eq!(q_sl.windows[1].label, "7-day");
         assert!((q_sl.windows[1].used_percent - 18.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_anthropic_ratelimit_headers_extracts_unified_5h_and_7d() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            reqwest::header::HeaderValue::from_static("0.35"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            reqwest::header::HeaderValue::from_static("1796520000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            reqwest::header::HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            reqwest::header::HeaderValue::from_static("0.42"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d-reset",
+            reqwest::header::HeaderValue::from_static("1797100000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_sonnet-utilization",
+            reqwest::header::HeaderValue::from_static("0.18"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-7d_opus-utilization",
+            reqwest::header::HeaderValue::from_static("0.55"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-status",
+            reqwest::header::HeaderValue::from_static("allowed"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-overage-status",
+            reqwest::header::HeaderValue::from_static("rejected"),
+        );
+
+        let quota = parse_anthropic_ratelimit_headers(&headers).expect("parsed unified headers");
+        assert_eq!(quota.provider_id, "claude_code");
+        assert_eq!(quota.display_name, "Claude Code");
+        assert_eq!(quota.status, "allowed");
+        assert!(
+            quota.detail.is_none(),
+            "overage-status=rejected with status=allowed must leave detail empty"
+        );
+        assert_eq!(quota.windows.len(), 4);
+        assert_eq!(quota.windows[0].label, "5-hour");
+        assert!((quota.windows[0].used_percent - 35.0).abs() < 1e-6);
+        assert_eq!(quota.windows[0].resets_at, Some(1_796_520_000_000));
+        assert_eq!(quota.windows[0].window_mins, Some(300));
+        assert_eq!(quota.windows[1].label, "7-day");
+        assert!((quota.windows[1].used_percent - 42.0).abs() < 1e-6);
+        assert_eq!(quota.windows[1].resets_at, Some(1_797_100_000_000));
+        assert_eq!(quota.windows[1].window_mins, Some(10_080));
+        assert_eq!(quota.windows[2].label, "7-day Sonnet");
+        assert!((quota.windows[2].used_percent - 18.0).abs() < 1e-6);
+        assert_eq!(quota.windows[3].label, "7-day Opus");
+        assert!((quota.windows[3].used_percent - 55.0).abs() < 1e-6);
+
+        // Representative-claim fallback when only unkeyed unified utilization is sent.
+        let mut rep_headers = reqwest::header::HeaderMap::new();
+        rep_headers.insert(
+            "anthropic-ratelimit-unified-utilization",
+            reqwest::header::HeaderValue::from_static("0.88"),
+        );
+        rep_headers.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            reqwest::header::HeaderValue::from_static("five_hour"),
+        );
+        rep_headers.insert(
+            "anthropic-ratelimit-unified-reset",
+            reqwest::header::HeaderValue::from_static("1796520000"),
+        );
+        rep_headers.insert(
+            "anthropic-ratelimit-unified-overage-status",
+            reqwest::header::HeaderValue::from_static("active"),
+        );
+        let rep_quota =
+            parse_anthropic_ratelimit_headers(&rep_headers).expect("parsed representative header");
+        assert_eq!(rep_quota.status, "allowed_warning");
+        assert_eq!(rep_quota.windows.len(), 1);
+        assert_eq!(rep_quota.windows[0].label, "5-hour");
+        assert!((rep_quota.windows[0].used_percent - 88.0).abs() < 1e-6);
+        assert_eq!(rep_quota.detail.as_deref(), Some("Using overage (active)"));
+    }
+
+    #[test]
+    fn parse_anthropic_ratelimit_headers_falls_back_to_api_key_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "anthropic-ratelimit-tokens-limit",
+            reqwest::header::HeaderValue::from_static("100000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-tokens-remaining",
+            reqwest::header::HeaderValue::from_static("25000"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-tokens-reset",
+            reqwest::header::HeaderValue::from_static("2026-04-24T12:00:00Z"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-limit",
+            reqwest::header::HeaderValue::from_static("50"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-remaining",
+            reqwest::header::HeaderValue::from_static("45"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            reqwest::header::HeaderValue::from_static("1796520000"),
+        );
+
+        let quota = parse_anthropic_ratelimit_headers(&headers).expect("parsed api key headers");
+        assert_eq!(quota.provider_id, "claude_code");
+        assert_eq!(quota.status, "allowed");
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].label, "Tokens (1-min)");
+        assert!((quota.windows[0].used_percent - 75.0).abs() < 1e-6);
+        assert_eq!(quota.windows[0].window_mins, Some(1));
+        assert_eq!(
+            quota.windows[0].resets_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-04-24T12:00:00Z")
+                    .expect("rfc3339")
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(quota.windows[1].label, "Requests (1-min)");
+        assert!((quota.windows[1].used_percent - 10.0).abs() < 1e-6);
+        assert_eq!(quota.windows[1].resets_at, Some(1_796_520_000_000));
+        assert_eq!(quota.windows[1].window_mins, Some(1));
+
+        // Empty headers return None.
+        assert!(parse_anthropic_ratelimit_headers(&reqwest::header::HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn parse_claude_oauth_usage_json_parses_rfc3339_and_percent() {
+        let payload = br#"{
+            "five_hour": {
+                "utilization": 34.5,
+                "resets_at": "2026-04-24T15:30:00Z"
+            },
+            "seven_day": {
+                "utilization": 0.62,
+                "resets_at": 1797100000
+            },
+            "seven_day_sonnet": {
+                "utilization": 12.0,
+                "resets_at": "2026-04-30T00:00:00Z"
+            },
+            "seven_day_opus": {
+                "utilization": 85.0,
+                "resets_at": "2026-04-30T00:00:00Z"
+            }
+        }"#;
+
+        let quota = parse_claude_oauth_usage_json(payload).expect("parsed oauth usage");
+        assert_eq!(quota.provider_id, "claude_code");
+        assert_eq!(quota.status, "allowed_warning");
+        assert_eq!(quota.windows.len(), 4);
+        assert_eq!(quota.windows[0].label, "5-hour");
+        assert!((quota.windows[0].used_percent - 34.5).abs() < 1e-6);
+        assert_eq!(
+            quota.windows[0].resets_at,
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-04-24T15:30:00Z")
+                    .expect("rfc3339")
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(quota.windows[1].label, "7-day");
+        assert!((quota.windows[1].used_percent - 62.0).abs() < 1e-6);
+        assert_eq!(quota.windows[1].resets_at, Some(1_797_100_000_000));
+        assert_eq!(quota.windows[2].label, "7-day Sonnet");
+        assert!((quota.windows[2].used_percent - 12.0).abs() < 1e-6);
+        assert_eq!(quota.windows[3].label, "7-day Opus");
+        assert!((quota.windows[3].used_percent - 85.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn claude_quota_proxy_forwards_request_and_captures_ratelimit_headers() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let upstream_app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|body: bytes::Bytes| async move {
+                let mut resp = axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .header("anthropic-ratelimit-unified-5h-utilization", "0.35")
+                    .header("anthropic-ratelimit-unified-7d-utilization", "0.42")
+                    .header("anthropic-ratelimit-unified-status", "allowed")
+                    .body(Body::from(body))
+                    .expect("build mock response");
+                resp.headers_mut().insert(
+                    "x-echo-upstream",
+                    axum::http::HeaderValue::from_static("ok"),
+                );
+                resp
+            }),
+        );
+        let upstream_shutdown = CancellationToken::new();
+        let upstream_shutdown_task = upstream_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app)
+                .with_graceful_shutdown(upstream_shutdown_task.cancelled_owned())
+                .await;
+        });
+
+        let captured: Arc<Mutex<Vec<ProviderQuota>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_cb = captured.clone();
+        let http = reqwest::Client::new();
+        let proxy = ClaudeQuotaProxy::start(
+            http.clone(),
+            format!("http://{upstream_addr}"),
+            Arc::new(move |q| {
+                captured_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(q);
+            }),
+        )
+        .await
+        .expect("start proxy");
+
+        let payload =
+            br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
+        let resp = http
+            .post(format!("{}/v1/messages", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(payload.as_slice())
+            .send()
+            .await
+            .expect("send through proxy");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-echo-upstream")
+                .and_then(|v| v.to_str().ok()),
+            Some("ok")
+        );
+        let echoed = resp.bytes().await.expect("read body");
+        assert_eq!(echoed.as_ref(), payload.as_slice());
+
+        let seen = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].provider_id, "claude_code");
+        assert_eq!(seen[0].windows.len(), 2);
+        assert_eq!(seen[0].windows[0].label, "5-hour");
+        assert!((seen[0].windows[0].used_percent - 35.0).abs() < 1e-6);
+        assert_eq!(seen[0].windows[1].label, "7-day");
+        assert!((seen[0].windows[1].used_percent - 42.0).abs() < 1e-6);
+
+        drop(proxy);
+        upstream_shutdown.cancel();
+    }
+
+    #[test]
+    fn parse_claude_rate_limit_event_suppresses_rejected_overage_when_allowed() {
+        for overage in ["rejected", "disabled"] {
+            let frame = json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "allowed",
+                    "rateLimitType": "five_hour",
+                    "utilization": 0.25,
+                    "isUsingOverage": false,
+                    "overageStatus": overage
+                }
+            });
+            let quota = parse_claude_rate_limit_event(&frame).expect("parsed allowed event");
+            assert_eq!(quota.status, "allowed");
+            assert!(
+                quota.detail.is_none(),
+                "status=allowed with overageStatus={overage} must leave detail empty"
+            );
+        }
+
+        let rejected = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "isUsingOverage": false,
+                "overageStatus": "rejected"
+            }
+        });
+        let q_rej = parse_claude_rate_limit_event(&rejected).expect("parsed rejected event");
+        assert_eq!(q_rej.status, "rejected");
+        assert_eq!(q_rej.detail.as_deref(), Some("Overage: rejected"));
+    }
+
+    #[tokio::test]
+    async fn claude_quota_proxy_get_oauth_usage_omits_chunked_sets_identity_and_captures_windows() {
+        let seen_headers: Arc<Mutex<Option<axum::http::HeaderMap>>> = Arc::new(Mutex::new(None));
+        let seen_headers_srv = seen_headers.clone();
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let upstream_app = axum::Router::new().route(
+            "/api/oauth/usage",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let seen_headers_srv = seen_headers_srv.clone();
+                async move {
+                    *seen_headers_srv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(headers);
+                    let body = br#"{
+                        "five_hour": { "utilization": 31.5, "resets_at": "2026-04-24T15:30:00Z" },
+                        "seven_day": { "utilization": 0.48, "resets_at": 1797100000 }
+                    }"#;
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.as_slice()))
+                        .expect("build oauth usage response")
+                }
+            }),
+        );
+        let upstream_shutdown = CancellationToken::new();
+        let upstream_shutdown_task = upstream_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app)
+                .with_graceful_shutdown(upstream_shutdown_task.cancelled_owned())
+                .await;
+        });
+
+        let captured: Arc<Mutex<Vec<ProviderQuota>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_cb = captured.clone();
+        let http = reqwest::Client::new();
+        let proxy = ClaudeQuotaProxy::start(
+            http.clone(),
+            format!("http://{upstream_addr}"),
+            Arc::new(move |q| {
+                captured_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(q);
+            }),
+        )
+        .await
+        .expect("start proxy");
+
+        let resp = http
+            .get(format!("{}/api/oauth/usage", proxy.base_url()))
+            .header("accept-encoding", "gzip, br")
+            .send()
+            .await
+            .expect("send GET oauth usage through proxy");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.bytes().await.expect("read oauth usage response");
+
+        let upstream_hdrs = seen_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("upstream received request");
+        assert!(
+            !upstream_hdrs.contains_key("transfer-encoding"),
+            "GET /api/oauth/usage must not send transfer-encoding: chunked, got: {upstream_hdrs:?}"
+        );
+        assert_eq!(
+            upstream_hdrs
+                .get("accept-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+
+        let seen = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].provider_id, "claude_code");
+        assert_eq!(seen[0].windows.len(), 2);
+        assert_eq!(seen[0].windows[0].label, "5-hour");
+        assert!((seen[0].windows[0].used_percent - 31.5).abs() < 1e-6);
+        assert_eq!(seen[0].windows[1].label, "7-day");
+        assert!((seen[0].windows[1].used_percent - 48.0).abs() < 1e-6);
+
+        drop(proxy);
+        upstream_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn claude_quota_proxy_post_with_content_length_avoids_conflicting_framing_headers() {
+        let seen_headers: Arc<Mutex<Option<axum::http::HeaderMap>>> = Arc::new(Mutex::new(None));
+        let seen_headers_srv = seen_headers.clone();
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+        let upstream_app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let seen_headers_srv = seen_headers_srv.clone();
+                async move {
+                    *seen_headers_srv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(headers);
+                    axum::http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .expect("build post response")
+                }
+            }),
+        );
+        let upstream_shutdown = CancellationToken::new();
+        let upstream_shutdown_task = upstream_shutdown.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app)
+                .with_graceful_shutdown(upstream_shutdown_task.cancelled_owned())
+                .await;
+        });
+
+        let http = reqwest::Client::new();
+        let proxy = ClaudeQuotaProxy::start(
+            http.clone(),
+            format!("http://{upstream_addr}"),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        let payload = br#"{"model":"claude-sonnet-4-6","max_tokens":16}"#;
+        let resp = http
+            .post(format!("{}/v1/messages", proxy.base_url()))
+            .header("content-type", "application/json")
+            .header("content-length", payload.len().to_string())
+            .body(payload.as_slice())
+            .send()
+            .await
+            .expect("send POST through proxy");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let echoed = resp.bytes().await.expect("read echoed body");
+        assert_eq!(echoed.as_ref(), payload.as_slice());
+
+        let upstream_hdrs = seen_headers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("upstream received POST");
+        assert!(
+            !(upstream_hdrs.contains_key("content-length")
+                && upstream_hdrs.contains_key("transfer-encoding")),
+            "upstream POST must not carry both content-length and transfer-encoding: {upstream_hdrs:?}"
+        );
+
+        drop(proxy);
+        upstream_shutdown.cancel();
+    }
+
+    #[test]
+    fn parse_claude_auth_status_json_reads_login_and_plan_tier() {
+        let raw = r#"{"loggedIn":true,"subscriptionType":"max","planTier":"max_20x"}"#;
+        let (logged_in, plan) = parse_claude_auth_status_json(raw).expect("parsed auth status");
+        assert!(logged_in);
+        assert_eq!(plan.as_deref(), Some("max 20x"));
+
+        let logged_out = r#"{"loggedIn":false}"#;
+        let (ok, plan2) = parse_claude_auth_status_json(logged_out).expect("parsed logged out");
+        assert!(!ok);
+        assert!(plan2.is_none());
+    }
+
+    #[test]
+    fn parse_claude_probe_stdout_extracts_unified_windows_and_plan() {
+        let stdout = concat!(
+            r#"{"type":"system","subtype":"init"}"#,
+            "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796605200,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.43,"resetsAt":1796605200,"status":"allowed"}}}}"#,
+            "\n",
+            r#"{"type":"result","total_cost_usd":0.00015}"#,
+            "\n"
+        );
+        let quota = parse_claude_probe_stdout(stdout, Some("max 20x".to_string()))
+            .expect("parsed probe stdout");
+        assert_eq!(quota.provider_id, "claude_code");
+        assert_eq!(quota.status, "allowed");
+        assert_eq!(quota.plan_type.as_deref(), Some("max 20x"));
+        assert!(quota.detail.is_none());
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].label, "7-day");
+        assert!((quota.windows[0].used_percent - 43.0).abs() < 1e-6);
+        assert_eq!(quota.windows[0].resets_at, Some(1_796_605_200_000));
+    }
+
+    #[test]
+    fn with_cache_path_drops_legacy_poisoned_claude_zero_percent_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_file = dir.path().join("quotas.json");
+        let legacy = json!([
+            {
+                "provider_id": "claude_code",
+                "display_name": "Claude Code",
+                "status": "allowed",
+                "plan_type": null,
+                "windows": [{
+                    "label": "7-day",
+                    "used_percent": 0.0,
+                    "resets_at": 1796605200000_i64,
+                    "window_mins": 10080
+                }],
+                "balance_usd": null,
+                "limit_usd": null,
+                "usage_daily_usd": null,
+                "usage_weekly_usd": null,
+                "detail": "Overage: rejected",
+                "observed_at": 1796505676096_i64
+            },
+            {
+                "provider_id": "codex",
+                "display_name": "Codex",
+                "status": "allowed",
+                "plan_type": "go",
+                "windows": [{
+                    "label": "30-day",
+                    "used_percent": 54.0,
+                    "resets_at": 1799031359000_i64,
+                    "window_mins": 43200
+                }],
+                "balance_usd": null,
+                "limit_usd": null,
+                "usage_daily_usd": null,
+                "usage_weekly_usd": null,
+                "detail": null,
+                "observed_at": 1796542430329_i64
+            }
+        ]);
+        std::fs::write(
+            &cache_file,
+            serde_json::to_vec(&legacy).expect("serialize legacy cache"),
+        )
+        .expect("write legacy cache");
+
+        let tracker = QuotaTracker::with_cache_path(cache_file);
+        assert!(
+            tracker.get("claude_code").is_none(),
+            "legacy 0% + Overage: rejected entry must be dropped on load"
+        );
+        assert!(tracker.get("codex").is_some());
+    }
+
+    #[test]
+    fn claude_probe_args_are_minimal_and_non_persistent() {
+        let args = claude_probe_args(None);
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.contains(&"--tools".to_string()));
+        assert!(args.contains(&"--model".to_string()));
+        assert!(args.contains(&"haiku".to_string()));
     }
 }

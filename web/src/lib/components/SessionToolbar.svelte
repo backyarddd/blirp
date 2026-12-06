@@ -1,5 +1,4 @@
 <script lang="ts">
-  import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import GitFork from '@lucide/svelte/icons/git-fork';
   import Square from '@lucide/svelte/icons/square';
   import Play from '@lucide/svelte/icons/play';
@@ -10,8 +9,8 @@
   import { app } from '../app.svelte';
   import { sessionActions } from '../actions';
   import { actionEnv, resumeSession, sessionOps, stopSession } from '../manage';
-  import { isSeparator, tidy, type MenuItem } from '../menu';
-  import { agentLabel, canResume, isLive } from '../status';
+  import { isSeparator, tidy } from '../menu';
+  import { canResume, isLive } from '../status';
   import { formatElapsed } from '../time';
   import { handoffPendingLabel } from '../handoff';
   import Menu from './Menu.svelte';
@@ -31,15 +30,6 @@
 
   // Set while a handoff from this session is being prepared (the daemon may summarize it first).
   const handingOff = $derived(app.handoffFrom.has(session.id));
-  const continueItems: MenuItem[] = $derived(
-    app.agents.map((a) => ({
-      label: a.display_name || agentLabel(a.id),
-      hint: a.installed ? (a.id === session.agent ? 'same agent' : '') : 'not installed',
-      disabled: !a.installed || handingOff,
-      // No folder: the daemon starts it in the source session's folder when that exists here.
-      onselect: () => void app.launch({ continue_from: session.id, agent: a.id }),
-    })),
-  );
   // Deduplicate top-level toolbar controls (Stop, Resume, Fork, Continue in…) from the overflow menu.
   const TOOLBAR_LABELS = new Set(['Stop', 'Resume', 'Start new session from this session', 'Continue in…']);
   const more = $derived(
@@ -71,13 +61,6 @@
 
 <div class="toolbar" role="toolbar" aria-label="Session actions">
   <MachineBadge machineId={session.machine_id} />
-  {#if app.control}
-    <Menu items={continueItems} label="Agent: {agentLabel(session.agent)}. Continue in another agent" heading="Continue in…" triggerClass="btn sm agent">
-      <span class="agent-dot" aria-hidden="true"></span>{agentLabel(session.agent)}<ChevronDown size={13} aria-hidden="true" />
-    </Menu>
-  {:else}
-    <span class="btn sm agent static"><span class="agent-dot" aria-hidden="true"></span>{agentLabel(session.agent)}</span>
-  {/if}
   <span class="elapsed num" title={live ? 'Running for' : 'Duration'}
     ><Clock size={13} aria-hidden="true" /><span class="sr-only">{live ? 'Running for' : 'Duration'}</span>{elapsed}</span
   >
@@ -126,18 +109,6 @@
     flex-wrap: nowrap;
     justify-content: flex-end;
     flex-shrink: 0;
-  }
-  .toolbar :global(.agent) {
-    border-radius: 999px;
-  }
-  .static {
-    cursor: default;
-  }
-  .agent-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
   }
   .elapsed {
     display: inline-flex;

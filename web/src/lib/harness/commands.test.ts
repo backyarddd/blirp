@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CustomCommandItem } from '../api/types.gen';
 import {
   BUILTIN_COMMANDS,
+  buildWorkflowPrompt,
   commandNeedsArg,
   formatLoopInterval,
   matchCommands,
@@ -157,5 +158,126 @@ describe('harness slash commands registry', () => {
     expect(formatLoopInterval(7200)).toBe('2h');
     expect(BUILTIN_COMMANDS.some((c) => c.name === '/hooks')).toBe(true);
     expect(BUILTIN_COMMANDS.some((c) => c.name === '/loop')).toBe(true);
+  });
+
+  it('registers Antigravity, Claude Code, and Codex CLI commands and aliases', () => {
+    const merged = mergeCommands([]);
+    const expectedNames = [
+      '/fast',
+      '/doctor',
+      '/config',
+      '/init',
+      '/btw',
+      '/code-review',
+      '/goal',
+      '/grill-me',
+      '/teamwork',
+      '/boost',
+      '/learn',
+      '/browser',
+      '/add-dir',
+      '/files',
+      '/copy',
+      '/pin',
+      '/resume',
+      '/worktree',
+    ];
+    for (const name of expectedNames) {
+      expect(merged.some((c) => c.name === name)).toBe(true);
+      expect(matchCommands(merged, name)[0]?.name).toBe(name);
+    }
+
+    const expectedAliases: readonly [string, string][] = [
+      ['/prompts', '/skills'],
+      ['/reasoning', '/effort'],
+      ['/schedule', '/loop'],
+      ['/undo', '/rewind'],
+      ['/branch', '/fork'],
+      ['/quit', '/stop'],
+      ['/exit', '/stop'],
+      ['/settings', '/config'],
+      ['/side', '/btw'],
+    ];
+    for (const [alias, canonical] of expectedAliases) {
+      expect(matchCommands(merged, alias)[0]?.name).toBe(canonical);
+    }
+  });
+
+  it('marks argument-requiring workflow commands via commandNeedsArg', () => {
+    const byName = new Map(BUILTIN_COMMANDS.map((c) => [c.name, c]));
+    const required = ['/goal', '/btw', '/teamwork', '/boost', '/browser', '/add-dir', '/loop'];
+    for (const name of required) {
+      const cmd = byName.get(name);
+      expect(cmd).toBeDefined();
+      expect(commandNeedsArg(cmd!)).toBe(true);
+    }
+
+    const optional = ['/init', '/grill-me', '/learn', '/code-review', '/fast', '/doctor', '/copy'];
+    for (const name of optional) {
+      const cmd = byName.get(name);
+      expect(cmd).toBeDefined();
+      expect(commandNeedsArg(cmd!)).toBe(false);
+    }
+  });
+
+  it('builds Antigravity native passthrough vs structured workflow prompts for other providers', () => {
+    // Antigravity native commands pass through verbatim for both `antigravity` and `agy`.
+    expect(buildWorkflowPrompt('/goal', 'ship dark mode', 'antigravity')).toBe('/goal ship dark mode');
+    expect(buildWorkflowPrompt('/goal', 'ship dark mode', 'agy')).toBe('/goal ship dark mode');
+    expect(buildWorkflowPrompt('/grill-me', '', 'antigravity')).toBe('/grill-me');
+    expect(buildWorkflowPrompt('/grill-me', 'auth flow', 'agy')).toBe('/grill-me auth flow');
+    expect(buildWorkflowPrompt('/teamwork', 'audit api and ui', 'antigravity')).toBe(
+      '/teamwork audit api and ui',
+    );
+    expect(buildWorkflowPrompt('/boost', 'optimize query', 'antigravity')).toBe(
+      '/boost optimize query',
+    );
+    expect(buildWorkflowPrompt('/learn', '', 'antigravity')).toBe('/learn');
+    expect(buildWorkflowPrompt('/learn', 'always check types', 'agy')).toBe(
+      '/learn always check types',
+    );
+    expect(buildWorkflowPrompt('/browser', 'verify login page', 'antigravity')).toBe(
+      '/browser verify login page',
+    );
+    expect(buildWorkflowPrompt('/plan', 'add billing', 'antigravity')).toBe('/plan add billing');
+
+    // Structured prompt expansion for Claude Code / Codex / Anthropic.
+    const claudeGoal = buildWorkflowPrompt('/goal', 'ship dark mode', 'claude_code');
+    expect(claudeGoal).toContain('ship dark mode');
+    expect(claudeGoal?.startsWith('/goal')).toBe(false);
+
+    const codexTeamwork = buildWorkflowPrompt('/teamwork', 'audit api and ui', 'codex');
+    expect(codexTeamwork).toContain('audit api and ui');
+    expect(codexTeamwork?.startsWith('/teamwork')).toBe(false);
+
+    const anthropicPlan = buildWorkflowPrompt('/plan', 'add billing', 'anthropic');
+    expect(anthropicPlan).toContain('add billing');
+    expect(anthropicPlan?.startsWith('/plan')).toBe(false);
+
+    // Universal commands expand on all providers including Antigravity.
+    const initPrompt = buildWorkflowPrompt('/init', '', 'antigravity');
+    expect(initPrompt).toContain('AGENTS.md');
+    expect(buildWorkflowPrompt('/btw', 'what port does daemon use?', 'claude_code')).toContain(
+      'what port does daemon use?',
+    );
+    expect(buildWorkflowPrompt('/side', 'quick question', 'codex')).toContain('quick question');
+    expect(buildWorkflowPrompt('/code-review', 'error handling', 'claude_code')).toContain(
+      'error handling',
+    );
+    expect(buildWorkflowPrompt('/code-review', '', 'codex')).toContain('uncommitted git diff');
+    expect(buildWorkflowPrompt('/add-dir', '../shared', 'anthropic')).toContain('../shared');
+
+    // Missing required arguments return null.
+    expect(buildWorkflowPrompt('/goal', '   ', 'antigravity')).toBeNull();
+    expect(buildWorkflowPrompt('/goal', '', 'claude_code')).toBeNull();
+    expect(buildWorkflowPrompt('/btw', '', 'claude_code')).toBeNull();
+    expect(buildWorkflowPrompt('/side', '  ', 'codex')).toBeNull();
+    expect(buildWorkflowPrompt('/teamwork', '', 'antigravity')).toBeNull();
+    expect(buildWorkflowPrompt('/boost', '', 'codex')).toBeNull();
+    expect(buildWorkflowPrompt('/browser', '', 'antigravity')).toBeNull();
+    expect(buildWorkflowPrompt('/add-dir', '', 'claude_code')).toBeNull();
+    expect(buildWorkflowPrompt('/plan', '', 'antigravity')).toBeNull();
+    expect(buildWorkflowPrompt('/review', '', 'claude_code')).toBeNull();
+    expect(buildWorkflowPrompt('/unknown', 'arg', 'claude_code')).toBeNull();
   });
 });

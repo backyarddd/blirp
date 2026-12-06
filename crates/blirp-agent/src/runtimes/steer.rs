@@ -40,6 +40,18 @@ impl RuntimeSteerQueue {
         self.inner.notify.notify_one();
     }
 
+    pub fn push_front(&self, msg: RuntimeSteerMessage) {
+        {
+            let mut q = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push_front(msg);
+        }
+        self.inner.notify.notify_one();
+    }
+
     pub fn try_pop(&self) -> Option<RuntimeSteerMessage> {
         let mut q = self
             .inner

@@ -6,21 +6,20 @@
   import { api, errorMessage } from '../api/client';
   import type { ProvidersOverview, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
-  import { sessionOps } from '../manage';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
-  import { isLive } from '../status';
+  import { isLive, isSubagent } from '../status';
   import { dropAction, pasteAction } from '../terminal/paste';
   import Terminal from '../terminal/Terminal.svelte';
+  import CompactionHint from '../components/CompactionHint.svelte';
   import type { ComposerPopup } from './commands';
   import type { OpenFileTarget } from './FileEditorTab.svelte';
   import HarnessComposer from './HarnessComposer.svelte';
   import HarnessDrawer from './HarnessDrawer.svelte';
-  import HarnessHeader, { type DrawerTab } from './HarnessHeader.svelte';
+  import HarnessHeader, { type DrawerTab, type UnifiedHeaderProps } from './HarnessHeader.svelte';
   import HarnessStream from './HarnessStream.svelte';
   import MediaLightbox, { type LightboxItem } from './MediaLightbox.svelte';
-  import { HarnessStreamStore, nextPermissionMode, type StreamItem } from './stream.svelte';
-  import SubagentInspector from './SubagentInspector.svelte';
+  import { HarnessStreamStore, nextPermissionMode } from './stream.svelte';
 
   interface Props {
     session: Session;
@@ -29,6 +28,7 @@
     focused?: boolean;
     inSplit?: boolean;
     sharedOverview?: ProvidersOverview | null;
+    unifiedHeader?: UnifiedHeaderProps;
   }
 
   let {
@@ -38,6 +38,7 @@
     focused = true,
     inSplit = false,
     sharedOverview,
+    unifiedHeader,
   }: Props = $props();
 
   const stream = untrack(() => new HarnessStreamStore(session));
@@ -84,13 +85,48 @@
   let activePopup: ComposerPopup | null = $state(null);
   let openFileTarget: OpenFileTarget | null = $state(null);
   let focusMemoryTick = $state(0);
-  let inspectedSubagentId: string | null = $state(null);
+
+  const isChildSession = $derived(isSubagent(session));
+  let fetchedParentSession = $state.raw<Session | null>(null);
+  const parentSession = $derived(
+    session.parent_session_id
+      ? (app.sessionById.get(session.parent_session_id) ??
+          (fetchedParentSession?.id === session.parent_session_id ? fetchedParentSession : null))
+      : null,
+  );
+
+  let fetchedParentId: string | null = null;
+  $effect(() => {
+    const pid = session.parent_session_id;
+    if (!pid) {
+      fetchedParentSession = null;
+      fetchedParentId = null;
+      return;
+    }
+    if (app.sessionById.get(pid) || fetchedParentId === pid) return;
+    fetchedParentId = pid;
+    let cancelled = false;
+    api.sessions
+      .get(pid)
+      .then((detail) => {
+        if (!cancelled) fetchedParentSession = detail;
+      })
+      .catch((e: unknown) => {
+        console.warn('blirp: parent session unavailable', e);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   let prevSessionId = untrack(() => session.id);
   $effect(() => {
     if (session.id !== prevSessionId) {
       prevSessionId = session.id;
       openFileTarget = null;
+      if (isSubagent(session)) {
+        activeDrawer = null;
+      }
     }
   });
   let diffTick = $state(0);
@@ -100,7 +136,11 @@
     | { attachFiles: (files: File[], folders?: number) => Promise<void>; fillPrompt: (text: string) => void }
     | undefined = $state();
   let streamRef:
-    | { scrollToBottom: () => void; focusToolCall: (callId: string) => Promise<void> }
+    | {
+        scrollToBottom: () => void;
+        focusToolCall: (callId: string) => Promise<void>;
+        saveScroll: () => void;
+      }
     | undefined = $state();
 
   const canSwitchModel = $derived(isLive(stream.status) && !stream.readonly && app.control);
@@ -108,24 +148,16 @@
     if (!canSwitchModel && activePopup?.kind === 'model') activePopup = null;
   });
 
-  const inspectedSubagent = $derived(
-    inspectedSubagentId
-      ? stream.subagents.find((s) => s.id === inspectedSubagentId) ?? null
-      : null,
-  );
-  const inspectedToolItem = $derived.by((): Extract<StreamItem, { kind: 'tool' }> | null => {
-    const callId = inspectedSubagent?.toolCallId;
-    if (!callId) return null;
-    for (const it of stream.items) {
-      if (it.kind === 'tool' && it.callId === callId) return it;
+  function openChildSession(childId: string): void {
+    streamRef?.saveScroll();
+    navigate(href.sessions(childId));
+  }
+
+  function backToParent(): void {
+    if (session.parent_session_id) {
+      navigate(href.sessions(session.parent_session_id));
     }
-    return null;
-  });
-  const inspectedChildSession = $derived(
-    inspectedSubagent && inspectedSubagent.kind === 'session'
-      ? app.sessionById.get(inspectedSubagent.id) ?? null
-      : null,
-  );
+  }
 
   // Inline auxiliary shell drawer (`/terminal`).
   let showAuxShell = $state(false);
@@ -197,13 +229,13 @@
 
   function onPaneKeydown(e: KeyboardEvent): void {
     if (e.key === 'Tab' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (!isLive(stream.status) || stream.readonly || !app.control) return;
+      if (isChildSession || !isLive(stream.status) || stream.readonly || !app.control) return;
       e.preventDefault();
       stream.setPermissionMode(nextPermissionMode(stream.permissionMode));
       return;
     }
     if ((e.key === 'm' || e.key === 'M') && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
-      if (!isLive(stream.status) || stream.readonly || !app.control) return;
+      if (isChildSession || !isLive(stream.status) || stream.readonly || !app.control) return;
       e.preventDefault();
       activePopup = activePopup?.kind === 'model' ? null : { kind: 'model' };
       return;
@@ -214,6 +246,7 @@
       return;
     }
     if (e.key === 'ArrowLeft' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (isChildSession) return;
       e.preventDefault();
       toggleDrawer('agents');
     }
@@ -297,7 +330,12 @@
       {verbose}
       {activeDrawer}
       {canSwitchModel}
+      {unifiedHeader}
+      {isChildSession}
+      {parentSession}
       hasOpenFile={openFileTarget !== null}
+      onbacktoparent={backToParent}
+      onstopchild={() => stream.cancelTurn()}
       ontoggleverbose={() => (verbose = !verbose)}
       ontoggledrawer={toggleDrawer}
       onopenmodelpicker={() => {
@@ -324,6 +362,9 @@
         else verbose = !verbose;
       }}
     />
+    {#if unifiedHeader && !isChildSession}
+      {#key session.id}<CompactionHint {session} />{/key}
+    {/if}
   {/if}
 
   <div class="harness-main">
@@ -335,8 +376,9 @@
         {verbose}
         {compact}
         {focused}
+        {isChildSession}
         onopenfile={openFileInDrawer}
-        oninspectsubagent={(id) => (inspectedSubagentId = id)}
+        onopensubagent={openChildSession}
         onopenmedia={(it) => (lightboxItem = it)}
         onquickprompt={(text) => composerRef?.fillPrompt(text)}
         onreverted={(restoredPrompt) => {
@@ -378,6 +420,7 @@
         overview={resolvedOverview}
         {autofocus}
         {compact}
+        {isChildSession}
         {activePopup}
         onpopupchange={(p) => (activePopup = p)}
         ontoggledrawer={toggleDrawer}
@@ -418,36 +461,13 @@
         onselecttab={(t) => (activeDrawer = t)}
         onclose={() => (activeDrawer = null)}
         onopenmcp={() => (activePopup = { kind: 'mcp' })}
-        oninspectsubagent={(id) => (inspectedSubagentId = id)}
+        onopensubagent={openChildSession}
         onnavigatefile={(next) => (openFileTarget = next)}
       />
     {/if}
   </div>
 
   <MediaLightbox item={lightboxItem} onclose={() => (lightboxItem = null)} />
-  <SubagentInspector
-    subagent={inspectedSubagent}
-    toolItem={inspectedToolItem}
-    childSession={inspectedChildSession}
-    canControl={app.control && !stream.readonly}
-    onclose={() => (inspectedSubagentId = null)}
-    oncancel={(sid) => stream.cancelSubagent(sid)}
-    onsendmessage={(sid, text) => stream.sendSubagentMessage(sid, text)}
-    onjump={(callId) => {
-      inspectedSubagentId = null;
-      void streamRef?.focusToolCall(callId);
-    }}
-    onopen={(sid) => {
-      inspectedSubagentId = null;
-      navigate(href.sessions(sid));
-    }}
-    onsplit={(sid) => {
-      inspectedSubagentId = null;
-      const target = app.sessionById.get(sid);
-      if (target) sessionOps.split(target);
-      else navigate(href.sessions(sid));
-    }}
-  />
 </div>
 
 <style>
@@ -458,6 +478,10 @@
     flex-direction: column;
     background: var(--bg);
     position: relative;
+  }
+  .harness-root > :global([data-testid='compaction-hint']) {
+    margin: 8px 14px 0;
+    flex: none;
   }
   .compact-conn-bar {
     display: flex;

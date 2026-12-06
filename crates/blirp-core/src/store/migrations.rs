@@ -6,6 +6,7 @@ use rusqlite::Connection;
 /// Index `i` holds the migration that moves the schema from version `i` to `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
+    V22,
 ];
 
 /// Schema of §5. Note on the FTS tables: they are external-content tables keyed
@@ -599,6 +600,26 @@ const V21_SESSION_COLS: &[(&str, &str)] = &[
     ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
+/// Local-only live harness event persistence (`harness_events`), child session
+/// lookup index by `(parent_session_id, started_at ASC)`, and optional subagent
+/// link columns on `sessions` (`spawned_by_tool_call_id`, `agent_type`).
+const V22: &str = r#"
+CREATE TABLE IF NOT EXISTS harness_events(
+    session_id TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    ts         INTEGER NOT NULL,
+    event_json TEXT NOT NULL,
+    PRIMARY KEY(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS sessions_parent_started ON sessions(parent_session_id, started_at ASC)
+  WHERE parent_session_id IS NOT NULL;
+"#;
+
+const V22_SESSION_COLS: &[(&str, &str)] = &[
+    ("spawned_by_tool_call_id", "TEXT NULL"),
+    ("agent_type", "TEXT NULL"),
+];
+
 fn add_missing_columns(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
@@ -653,6 +674,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<i64, MigrationError> {
         let tx = conn.transaction().map_err(fail)?;
         if version == 21 {
             add_missing_columns(&tx, "sessions", V21_SESSION_COLS).map_err(fail)?;
+        }
+        if version == 22 {
+            add_missing_columns(&tx, "sessions", V22_SESSION_COLS).map_err(fail)?;
         }
         tx.execute_batch(sql).map_err(fail)?;
         tx.pragma_update(None, "user_version", version)

@@ -2573,6 +2573,8 @@ mod tests {
             context_limit: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         }
     }
 
@@ -2858,6 +2860,8 @@ mod tests {
             context_limit: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         };
         store.insert_session(&s).unwrap();
         store.rebind_machine("old", "new").unwrap();

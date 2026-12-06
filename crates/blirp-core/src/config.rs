@@ -338,6 +338,10 @@ impl Default for SessionPreset {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Native agent harness defaults (`docs/design/native-harness.md`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default, deny_unknown_fields)]
@@ -358,6 +362,14 @@ pub struct HarnessConfig {
     pub verbose_stream: bool,
     /// Refresh the `models.dev` catalog cache in the background (at most daily).
     pub refresh_catalog: bool,
+    /// Apply blirp's built-in harness rules (clear, concise, natural human tone
+    /// and grounded engineering discipline) across native and runtime sessions.
+    #[serde(default = "default_true")]
+    pub apply_default_rules: bool,
+    /// Optional user-defined custom harness rules injected into every session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub custom_rules: Option<String>,
     #[serde(default)]
     pub allow_rules: Vec<String>,
     #[serde(default)]
@@ -394,6 +406,8 @@ impl Default for HarnessConfig {
             max_subagents: 4,
             verbose_stream: true,
             refresh_catalog: true,
+            apply_default_rules: true,
+            custom_rules: None,
             allow_rules: Vec::new(),
             deny_rules: Vec::new(),
             fallback_providers: Vec::new(),
@@ -1086,6 +1100,8 @@ relay = "disabled"
     #[test]
     fn harness_extended_fields_roundtrip_and_validate() {
         let def = Config::default();
+        assert!(def.harness.apply_default_rules);
+        assert_eq!(def.harness.custom_rules, None);
         assert!(def.harness.allow_rules.is_empty());
         assert!(def.harness.deny_rules.is_empty());
         assert!(def.harness.fallback_providers.is_empty());
@@ -1099,6 +1115,8 @@ relay = "disabled"
 
         let raw = r#"
 [harness]
+apply_default_rules = false
+custom_rules = "Keep updates brief and always verify with tests."
 allow_rules = ["bash:cargo test*"]
 deny_rules = ["bash:rm -rf*"]
 fallback_providers = ["openai", "openrouter"]
@@ -1123,6 +1141,11 @@ permission_mode = "plan"
 worktree = true
 "#;
         let parsed = parse(raw).unwrap();
+        assert!(!parsed.harness.apply_default_rules);
+        assert_eq!(
+            parsed.harness.custom_rules.as_deref(),
+            Some("Keep updates brief and always verify with tests.")
+        );
         assert_eq!(parsed.harness.allow_rules, ["bash:cargo test*"]);
         assert_eq!(parsed.harness.deny_rules, ["bash:rm -rf*"]);
         assert_eq!(parsed.harness.fallback_providers, ["openai", "openrouter"]);

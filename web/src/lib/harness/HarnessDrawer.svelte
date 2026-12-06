@@ -1,6 +1,4 @@
 <script lang="ts">
-  import ArrowLeft from '@lucide/svelte/icons/arrow-left';
-  import Bot from '@lucide/svelte/icons/bot';
   import Check from '@lucide/svelte/icons/check';
   import CheckCircle2 from '@lucide/svelte/icons/check-circle-2';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -20,7 +18,6 @@
   import Rows2 from '@lucide/svelte/icons/rows-2';
   import Send from '@lucide/svelte/icons/send';
   import Sparkles from '@lucide/svelte/icons/sparkles';
-  import Square from '@lucide/svelte/icons/square';
   import X from '@lucide/svelte/icons/x';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
@@ -42,7 +39,6 @@
   import MemoryPanel from '../components/MemoryPanel.svelte';
   import { dialogs } from '../dialogs.svelte';
   import { highlightLine, langFromPath } from '../highlight';
-  import { sessionOps } from '../manage';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
@@ -53,6 +49,7 @@
     engineBadgeLabel,
     formatCost,
     formatDurationMs,
+    formatMinSec,
     formatTokens,
     permissionLabel,
     type HarnessStreamStore,
@@ -78,7 +75,7 @@
     onselecttab: (tab: DrawerTab) => void;
     onclose: () => void;
     onopenmcp?: () => void;
-    oninspectsubagent?: (subId: string) => void;
+    onopensubagent?: (childSessionId: string) => void;
     onnavigatefile?: (next: OpenFileTarget) => void;
   }
 
@@ -95,7 +92,7 @@
     onselecttab,
     onclose,
     onopenmcp,
-    oninspectsubagent,
+    onopensubagent,
     onnavigatefile,
   }: Props = $props();
 
@@ -137,17 +134,6 @@
     if (tab === 'details') return usageStore.subscribe();
   });
 
-  function resolveSubagentStatus(
-    streamStatus: SessionStatus,
-    knownStatus?: SessionStatus,
-  ): SessionStatus {
-    // Prefer terminal status on stream entry if `app.sessionById` hasn't caught up yet;
-    // prefer terminal known status if session updated outside stream.
-    if (!isLive(streamStatus)) return streamStatus;
-    if (knownStatus && !isLive(knownStatus)) return knownStatus;
-    return knownStatus ?? streamStatus;
-  }
-
   // Interactive Review-to-Ship state
   let diffMode: 'unified' | 'split' = $state('unified');
   let reviewComments: ReviewComment[] = $state([]);
@@ -181,17 +167,6 @@
 
   let auditFilter: 'all' | 'tool' | 'approval' | 'error' = $state('all');
   let auditQuery = $state('');
-  let subagentDrafts: Record<string, string> = $state({});
-
-  function sendSubagentDraft(subId: string): void {
-    const text = (subagentDrafts[subId] ?? '').trim();
-    if (!text) return;
-    if (stream.sendSubagentMessage(subId, text)) {
-      const next = { ...subagentDrafts };
-      delete next[subId];
-      subagentDrafts = next;
-    }
-  }
 
   async function loadDiff(): Promise<void> {
     diffLoading = true;
@@ -252,7 +227,6 @@
     prError = null;
     reviewResult = null;
     reviewError = null;
-    subagentDrafts = {};
   });
 
   function buildSplitRows(lines: readonly DiffLine[]): SplitDiffRow[] {
@@ -539,16 +513,28 @@
     return undefined;
   });
 
-  const parentSession = $derived(
-    session.parent_session_id ? app.sessionById.get(session.parent_session_id) : undefined,
-  );
-  const hasLiveSubagent = $derived(
-    stream.subagents.some((s) => {
-      const known = s.kind === 'session' ? app.sessionById.get(s.id) : undefined;
-      const st = resolveSubagentStatus(s.status, known?.status);
-      return st === 'working' || st === 'starting';
-    }),
-  );
+  const hasLiveSubagent = $derived(stream.runningSubagentsCount > 0);
+
+  let agentsNow = $state(Date.now());
+  $effect(() => {
+    if (tab !== 'agents' || !hasLiveSubagent) return;
+    agentsNow = Date.now();
+    const id = setInterval(() => {
+      agentsNow = Date.now();
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  function subagentDuration(
+    startedAt: number,
+    endedAt: number | null,
+    status: SessionStatus,
+  ): string {
+    if (!startedAt) return '';
+    if (isLive(status)) return formatMinSec(Math.max(0, agentsNow - startedAt));
+    if (endedAt !== null) return formatMinSec(Math.max(0, endedAt - startedAt));
+    return '';
+  }
   const doneBoardCount = $derived(stream.board.filter((b) => b.status === 'done').length);
   const effectiveCtxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
   const ctxPct = $derived(
@@ -1126,128 +1112,40 @@
         {/if}
       </div>
     {:else if tab === 'agents'}
-      <div class="pad agents-wrap">
-        {#if session.parent_session_id}
-          <button
-            type="button"
-            class="btn sm parent-btn"
-            onclick={() => navigate(href.sessions(session.parent_session_id!))}
-          >
-            <ArrowLeft size={12} aria-hidden="true" />
-            <span>Parent session</span>
-            {#if parentSession?.title}
-              <span class="faint ellipsis">· {parentSession.title}</span>
-            {/if}
-          </button>
-        {/if}
+      <div class="agents-panel">
+        <div class="agents-panel-head">
+          <span class="agents-panel-title">Agents</span>
+          <span class="agents-panel-count mono num">{stream.subagents.length}</span>
+        </div>
 
         {#if stream.subagents.length === 0}
-          <p class="muted small empty-msg">No subagents spawned by this session yet.</p>
+          <p class="muted small agents-empty">No subagents spawned yet.</p>
         {:else}
-          <ul class="sub-list">
+          <ul class="agents-list">
             {#each stream.subagents as sub (sub.id)}
-              {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
-              {@const status = resolveSubagentStatus(sub.status, known?.status)}
-              {@const live = isLive(status)}
-              {@const modelLabel = sub.model ?? known?.model_id ?? null}
-              {@const durationLabel = sub.durationMs != null ? formatDurationMs(sub.durationMs) : null}
-              {@const lastAct = sub.activity?.[sub.activity.length - 1]}
-              {@const actText = lastAct
-                ? lastAct.toolName
-                  ? lastAct.text.trim()
-                    ? `${lastAct.toolName}: ${lastAct.text.trim()}`
-                    : lastAct.toolName
-                  : lastAct.text.trim() || lastAct.kind
-                : null}
-              {@const canControlSub = sub.kind === 'session' && live && app.control && !stream.readonly}
-              <li class="agent-card">
-                <div class="agent-card-head">
-                  <Bot size={13} class="faint" aria-hidden="true" />
-                  <span class="agent-title ellipsis" title={known?.title ?? sub.role}>
-                    {known?.title ?? sub.role}
-                  </span>
-                  <span class="badge mono small sub-status st-{status}">{status}</span>
-                </div>
-
-                {#if modelLabel || durationLabel}
-                  <div class="agent-meta mono small">
-                    {#if modelLabel}
-                      <span class="badge mono small ellipsis" title={modelLabel}>{modelLabel}</span>
-                    {/if}
-                    {#if durationLabel}
-                      <span class="faint num">{durationLabel}</span>
-                    {/if}
-                  </div>
-                {/if}
-
-                {#if actText}
-                  <div class="agent-act mono small faint ellipsis" title={actText}>
-                    {actText}
-                  </div>
-                {/if}
-
-                <div class="agent-actions">
-                  {#if oninspectsubagent}
-                    <button type="button" class="btn sm ghost" onclick={() => oninspectsubagent(sub.id)}>
-                      Inspect
-                    </button>
+              {@const running = sub.status === 'working' || sub.status === 'starting'}
+              {@const failed = sub.status === 'failed'}
+              {@const stopped =
+                !running && !failed && (sub.status === 'detached' || Boolean(sub.stoppedByUser))}
+              <li>
+                <button
+                  type="button"
+                  class="agent-row"
+                  title={sub.description}
+                  onclick={() => onopensubagent?.(sub.id)}
+                >
+                  {#if running}
+                    <span class="ag-dot pulse" aria-hidden="true"></span>
+                  {:else if failed}
+                    <span class="ag-glyph failed" aria-hidden="true">×</span>
+                  {:else if stopped}
+                    <span class="ag-glyph stopped" aria-hidden="true"></span>
+                  {:else}
+                    <span class="ag-glyph done" aria-hidden="true">✓</span>
                   {/if}
-                  {#if canControlSub}
-                    <button
-                      type="button"
-                      class="btn sm danger"
-                      onclick={() => stream.cancelSubagent(sub.id)}
-                    >
-                      <Square size={10} aria-hidden="true" />Stop
-                    </button>
-                  {/if}
-                  {#if sub.kind === 'session'}
-                    <button
-                      type="button"
-                      class="btn sm ghost"
-                      title="Open in split"
-                      onclick={() => {
-                        const t = app.sessionById.get(sub.id);
-                        if (t) sessionOps.split(t);
-                        else navigate(href.sessions(sub.id));
-                      }}
-                    >
-                      <Columns2 size={11} aria-hidden="true" />Split
-                    </button>
-                    <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>
-                      Open
-                    </button>
-                  {/if}
-                </div>
-
-                {#if canControlSub}
-                  <div class="agent-msg-row">
-                    <input
-                      class="input sm agent-msg-input"
-                      type="text"
-                      placeholder="Send message to subagent…"
-                      aria-label={`Message ${known?.title ?? sub.role}`}
-                      value={subagentDrafts[sub.id] ?? ''}
-                      oninput={(e) => {
-                        subagentDrafts = { ...subagentDrafts, [sub.id]: e.currentTarget.value };
-                      }}
-                      onkeydown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          sendSubagentDraft(sub.id);
-                        }
-                      }}
-                    />
-                    <button
-                      type="button"
-                      class="btn sm primary"
-                      disabled={!(subagentDrafts[sub.id] ?? '').trim()}
-                      onclick={() => sendSubagentDraft(sub.id)}
-                    >
-                      <Send size={11} aria-hidden="true" />Send
-                    </button>
-                  </div>
-                {/if}
+                  <span class="ag-desc ellipsis">{sub.description}</span>
+                  <span class="ag-dur mono num">{subagentDuration(sub.startedAt, sub.endedAt, sub.status)}</span>
+                </button>
               </li>
             {/each}
           </ul>
@@ -1941,7 +1839,6 @@
     gap: 16px;
   }
   .board-list,
-  .sub-list,
   .mcp-list {
     list-style: none;
     margin: 0;
@@ -1987,82 +1884,103 @@
     flex: 1;
     min-width: 0;
   }
-  /* Agents */
-  .agents-wrap {
-    gap: 10px;
+  /* Agents (dense borderless sidebar) */
+  .agents-panel {
+    display: flex;
+    flex-direction: column;
+    padding: 10px 8px;
+    gap: 6px;
   }
-  .parent-btn {
-    width: 100%;
-    justify-content: flex-start;
-  }
-  .agent-card {
-    display: grid;
-    gap: 7px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--panel-2);
-    min-width: 0;
-  }
-  .agent-card-head {
+  .agents-panel-head {
     display: flex;
     align-items: center;
-    gap: 6px;
-    min-width: 0;
+    justify-content: space-between;
+    padding: 2px 8px 4px;
   }
-  .agent-title {
+  .agents-panel-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+  }
+  .agents-panel-count {
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+  .agents-empty {
+    margin: 6px 8px;
+  }
+  .agents-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .agent-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
+    transition: background-color 0.1s ease;
+  }
+  .agent-row:hover {
+    background: var(--selected);
+  }
+  .ag-dot {
+    width: 6px;
+    height: 6px;
+    margin: 0 3px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+  }
+  .ag-dot.pulse {
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .ag-glyph {
+    width: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    line-height: 1;
+  }
+  .ag-glyph.done {
+    color: var(--completed);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ag-glyph.failed {
+    color: var(--failed);
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .ag-glyph.stopped {
+    width: 7px;
+    height: 7px;
+    margin: 0 2.5px;
+    border-radius: 1.5px;
+    background: var(--text-3);
+  }
+  .ag-desc {
     flex: 1;
     min-width: 0;
     font-size: 12.5px;
-    font-weight: 600;
     color: var(--text);
   }
-  .agent-meta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .agent-act {
-    padding: 3px 6px;
-    border-radius: var(--radius-xs);
-    background: var(--panel);
-    border: 1px solid var(--hairline-soft);
-    font-size: 11px;
-  }
-  .agent-actions {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
-  }
-  .agent-msg-row {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-  }
-  .agent-msg-input {
-    flex: 1;
-    min-width: 0;
-  }
-  .sub-status {
+  .ag-dur {
     flex: none;
-  }
-  .sub-status.st-working,
-  .sub-status.st-starting {
-    background: var(--working-bg);
-    color: var(--working);
-  }
-  .sub-status.st-completed,
-  .sub-status.st-idle {
-    background: var(--completed-bg);
-    color: var(--completed);
-  }
-  .sub-status.st-failed {
-    background: var(--failed-bg);
-    color: var(--failed);
+    font-size: 11.5px;
+    color: var(--text-3);
+    margin-left: 4px;
   }
 
   /* Details */

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, BoardItem, BoardStatus, HarnessEvent, OutputStream, PendingApproval,
-    StopReason, ToolCategory,
+    ApprovalDecision, BoardItem, BoardStatus, CustomCommandItem, HarnessEvent, OutputStream,
+    PendingApproval, StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -37,6 +37,7 @@ pub struct AcpStreamState {
     pub last_context_used: i64,
     pub last_context_limit: i64,
     pub subagent_calls: HashSet<String>,
+    pub discovered_commands: Vec<CustomCommandItem>,
 }
 
 /// One selectable option advertised in an ACP `session/request_permission` request.
@@ -151,14 +152,26 @@ pub fn build_acp_prompt_request(
     attachments: &[String],
 ) -> JsonValue {
     let user_text = format_prompt_with_attachments(prompt, attachments);
-    let text = match system_prompt.filter(|s| !s.trim().is_empty()) {
-        Some(sys) => format!("{sys}\n\n{user_text}"),
-        None => user_text,
+    let mut blocks = match system_prompt.filter(|s| !s.trim().is_empty()) {
+        Some(sys) if prompt.trim_start().starts_with('/') => vec![
+            json!({
+                "type": "text",
+                "text": user_text,
+            }),
+            json!({
+                "type": "text",
+                "text": sys,
+            }),
+        ],
+        Some(sys) => vec![json!({
+            "type": "text",
+            "text": format!("{sys}\n\n{user_text}"),
+        })],
+        None => vec![json!({
+            "type": "text",
+            "text": user_text,
+        })],
     };
-    let mut blocks = vec![json!({
-        "type": "text",
-        "text": text,
-    })];
     for att in attachments {
         if let Some((_path, mime, b64)) =
             load_runtime_image_attachment(cwd, blirp_home, blirp_session_id, att)
@@ -190,12 +203,21 @@ fn flush_acp_thinking(turn_id: &str, state: &mut AcpStreamState, events: &mut Ve
     }
 }
 
-fn is_acp_subagent_tool(name: &str, input_preview: &JsonValue) -> bool {
-    if classify_tool_category(name) == ToolCategory::Agent {
-        return true;
+fn is_acp_subagent_tool(kind: Option<&str>, name: &str, input_preview: &JsonValue) -> bool {
+    let norm_kind = kind.map(|k| k.trim().to_ascii_lowercase());
+    if matches!(
+        norm_kind.as_deref(),
+        Some("read" | "search" | "edit" | "delete" | "move" | "fetch")
+    ) {
+        return false;
     }
-    (input_preview.get("Role").is_some() && input_preview.get("TypeName").is_some())
-        || input_preview.get("subagent_type").is_some()
+    let has_explicit_subagent_input = (input_preview.get("Role").is_some()
+        && input_preview.get("TypeName").is_some())
+        || input_preview.get("subagent_type").is_some();
+    if norm_kind.as_deref() == Some("execute") {
+        return has_explicit_subagent_input;
+    }
+    classify_tool_category(name) == ToolCategory::Agent || has_explicit_subagent_input
 }
 
 /// Parse an ACP `session/update` notification payload into normalized `HarnessEvent`s.
@@ -256,9 +278,9 @@ pub fn parse_acp_session_update(
                 .or_else(|| update.get("input"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let mut category =
-                map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
-            if is_acp_subagent_tool(&name, &input_preview) {
+            let kind_opt = update.get("kind").and_then(JsonValue::as_str);
+            let mut category = map_acp_tool_kind(kind_opt, &name);
+            if is_acp_subagent_tool(kind_opt, &name, &input_preview) {
                 category = ToolCategory::Agent;
             }
             if category == ToolCategory::Agent {
@@ -333,9 +355,9 @@ pub fn parse_acp_session_update(
                     .or_else(|| update.get("input"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let mut category =
-                    map_acp_tool_kind(update.get("kind").and_then(JsonValue::as_str), &name);
-                if is_acp_subagent_tool(&name, &input_preview) {
+                let kind_opt = update.get("kind").and_then(JsonValue::as_str);
+                let mut category = map_acp_tool_kind(kind_opt, &name);
+                if is_acp_subagent_tool(kind_opt, &name, &input_preview) {
                     category = ToolCategory::Agent;
                 }
                 if category == ToolCategory::Agent {
@@ -350,6 +372,7 @@ pub fn parse_acp_session_update(
                     input_preview,
                 });
             } else if !state.subagent_calls.contains(&call_id) {
+                let kind_opt = update.get("kind").and_then(JsonValue::as_str);
                 let name_hint = update
                     .get("title")
                     .or_else(|| update.get("name"))
@@ -360,7 +383,7 @@ pub fn parse_acp_session_update(
                     .get("rawInput")
                     .or_else(|| update.get("input"))
                     .unwrap_or(&JsonValue::Null);
-                if is_acp_subagent_tool(name_hint, input_hint) {
+                if is_acp_subagent_tool(kind_opt, name_hint, input_hint) {
                     state.subagent_calls.insert(call_id.clone());
                 }
             }
@@ -516,6 +539,53 @@ pub fn parse_acp_session_update(
                     context_limit: effective_limit,
                     cost_usd,
                 });
+            }
+        }
+        "available_commands_update" => {
+            if let Some(cmds) = update
+                .get("availableCommands")
+                .or_else(|| update.get("commands"))
+                .and_then(JsonValue::as_array)
+            {
+                for item in cmds {
+                    let Some(raw_name) = item.get("name").and_then(JsonValue::as_str) else {
+                        continue;
+                    };
+                    let clean_name = raw_name.trim().trim_start_matches('/').trim();
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+                    let name = format!("/{clean_name}");
+                    if state
+                        .discovered_commands
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&name))
+                    {
+                        continue;
+                    }
+                    let description = item
+                        .get("description")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string();
+                    let has_hint = item
+                        .get("input")
+                        .and_then(|inp| inp.get("hint"))
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|h| !h.trim().is_empty());
+                    let prompt = if has_hint {
+                        format!("/{clean_name} $ARGUMENTS")
+                    } else {
+                        format!("/{clean_name}")
+                    };
+                    state.discovered_commands.push(CustomCommandItem {
+                        name,
+                        description,
+                        source: "cli:acp".to_string(),
+                        prompt,
+                    });
+                }
             }
         }
         _ => {}
@@ -987,6 +1057,17 @@ async fn send_acp_session_cancel(
     write_json_line(stdin, &cancel_notif).await
 }
 
+fn capture_suppressed_acp_update(turn_id: &str, params: &JsonValue, state: &mut AcpStreamState) {
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("type"))
+        .and_then(JsonValue::as_str);
+    if kind == Some("available_commands_update") {
+        let _ = parse_acp_session_update(turn_id, params, state);
+    }
+}
+
 fn dispatch_acp_session_update(
     turn_id: &str,
     active_session_id: Option<&str>,
@@ -1148,9 +1229,13 @@ async fn drain_acp_after_cancel(
         }
 
         if let Some(m) = method {
-            if m == "session/update" && !suppress_updates {
+            if m == "session/update" {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
-                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                if suppress_updates {
+                    capture_suppressed_acp_update(turn_id, params, state);
+                } else {
+                    dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                }
             }
             continue;
         }
@@ -1233,9 +1318,13 @@ async fn wait_for_acp_response(
         }
 
         if let Some(m) = method {
-            if m == "session/update" && !suppress_updates {
+            if m == "session/update" {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
-                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                if suppress_updates {
+                    capture_suppressed_acp_update(turn_id, params, state);
+                } else {
+                    dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                }
             }
             continue;
         }
@@ -1323,12 +1412,22 @@ async fn wait_for_acp_response_with_steer(
                     Some(cancel),
                     state,
                     suppress_updates,
-                    Duration::from_secs(3),
+                    Duration::from_secs(5),
                 )
                 .await?
                 {
-                    DrainCancelOutcome::GotResponse | DrainCancelOutcome::TimedOut => {
+                    DrainCancelOutcome::GotResponse => {
                         return Ok(AcpWaitOutcome::Steered(steer_msg));
+                    }
+                    DrainCancelOutcome::TimedOut => {
+                        // Avoid sending an overlapping `session/prompt` onto a wedged ACP
+                        // process; put the steer back at the front so `finish_turn` runs it
+                        // cleanly on a fresh turn with full handoff context.
+                        if let Some(q) = steer {
+                            q.push_front(steer_msg);
+                        }
+                        child.kill_tree().await;
+                        return Ok(AcpWaitOutcome::Cancelled);
                     }
                     DrainCancelOutcome::Cancelled => {
                         child.kill_tree().await;
@@ -1388,9 +1487,13 @@ async fn wait_for_acp_response_with_steer(
         }
 
         if let Some(m) = method {
-            if m == "session/update" && !suppress_updates {
+            if m == "session/update" {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
-                dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                if suppress_updates {
+                    capture_suppressed_acp_update(turn_id, params, state);
+                } else {
+                    dispatch_acp_session_update(turn_id, active_session_id, params, tx, state);
+                }
             }
             continue;
         }
@@ -1661,6 +1764,7 @@ pub async fn run_turn(
                     final_text: state.final_text,
                     stop_reason: StopReason::Cancelled,
                     quota_updates: Vec::new(),
+                    discovered_commands: state.discovered_commands,
                 });
             }
             Err(e) => return Err(e),
@@ -1668,7 +1772,20 @@ pub async fn run_turn(
     }
 
     // 4. session/prompt (steer-aware loop on the same live ACP process & session)
-    let mut current_prompt = req.prompt.clone();
+    let mut accumulated_prompt = req.prompt.clone();
+    let mut current_prompt = if !loaded_existing
+        && let Some(handoff) = req
+            .resume_handoff
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        && !req.prompt.contains("[blirp harness session continuation")
+        && !req.prompt.contains("[Cross-engine model handoff")
+    {
+        format!("{handoff}\n\n{}", req.prompt)
+    } else {
+        req.prompt.clone()
+    };
     let mut current_attachments = req.attachments.clone();
     let mut is_first_prompt_in_turn = true;
 
@@ -1716,7 +1833,22 @@ pub async fn run_turn(
                         duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
                     });
                 }
-                current_prompt = msg.text;
+                let board = req
+                    .board_reader
+                    .as_ref()
+                    .map(|reader| reader())
+                    .unwrap_or_default();
+                let framed = crate::context::format_mid_turn_steer(
+                    &msg.text,
+                    Some(&accumulated_prompt),
+                    &board,
+                    true,
+                );
+                if !msg.text.trim().is_empty() {
+                    accumulated_prompt
+                        .push_str(&format!("\n\nFollow-up update:\n{}", msg.text.trim()));
+                }
+                current_prompt = if framed.is_empty() { msg.text } else { framed };
                 current_attachments = msg.attachments;
                 is_first_prompt_in_turn = false;
                 continue;
@@ -1738,6 +1870,7 @@ pub async fn run_turn(
                     final_text: state.final_text,
                     stop_reason: StopReason::Cancelled,
                     quota_updates: Vec::new(),
+                    discovered_commands: state.discovered_commands,
                 });
             }
             AcpWaitOutcome::Response(res) => break res,
@@ -1777,6 +1910,7 @@ pub async fn run_turn(
                 final_text: state.final_text,
                 stop_reason,
                 quota_updates: Vec::new(),
+                discovered_commands: state.discovered_commands,
             })
         }
         Err(err) => Err(RuntimeError::Protocol(format!(
@@ -2655,5 +2789,118 @@ mod tests {
             }]
         );
         assert_eq!(state.last_context_limit, 1_000_000);
+    }
+
+    #[test]
+    fn parse_acp_available_commands_update_captures_and_dedupes_commands() {
+        let mut state = AcpStreamState::default();
+        let params = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    {
+                        "name": "review",
+                        "description": "Review current changes",
+                        "input": { "hint": "optional focus area" }
+                    },
+                    {
+                        "name": "/compact",
+                        "description": "Compact context"
+                    },
+                    {
+                        "name": "REVIEW",
+                        "description": "Duplicate ignored"
+                    },
+                    {
+                        "name": "   ",
+                        "description": "Blank ignored"
+                    }
+                ]
+            }
+        });
+
+        let events = parse_acp_session_update("t_cmd", &params, &mut state);
+        assert!(events.is_empty());
+        assert_eq!(state.discovered_commands.len(), 2);
+        assert_eq!(
+            state.discovered_commands[0],
+            CustomCommandItem {
+                name: "/review".into(),
+                description: "Review current changes".into(),
+                source: "cli:acp".into(),
+                prompt: "/review $ARGUMENTS".into(),
+            }
+        );
+        assert_eq!(
+            state.discovered_commands[1],
+            CustomCommandItem {
+                name: "/compact".into(),
+                description: "Compact context".into(),
+                source: "cli:acp".into(),
+                prompt: "/compact".into(),
+            }
+        );
+
+        // Suppressed update path still captures `available_commands_update` (and `commands` alias).
+        capture_suppressed_acp_update(
+            "t_init",
+            &json!({
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "commands": [
+                        {
+                            "name": "plan",
+                            "description": "Create an execution plan"
+                        },
+                        {
+                            "name": "compact",
+                            "description": "Duplicate across updates"
+                        }
+                    ]
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(state.discovered_commands.len(), 3);
+        assert_eq!(state.discovered_commands[2].name, "/plan");
+        assert_eq!(state.discovered_commands[2].prompt, "/plan");
+    }
+
+    #[test]
+    fn build_acp_prompt_request_preserves_leading_slash_command_first() {
+        let req = build_acp_prompt_request(
+            7,
+            "sess_1",
+            "  /review src/lib.rs",
+            Some("Follow project guidelines."),
+            Path::new("/repo"),
+            Path::new("/blirp"),
+            "blirp_sess_1",
+            &[],
+        );
+        let blocks = req["params"]["prompt"].as_array().expect("prompt blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "  /review src/lib.rs");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "Follow project guidelines.");
+
+        // Non-slash prompts still prepend the system prompt in a single text block.
+        let normal = build_acp_prompt_request(
+            8,
+            "sess_1",
+            "Explain main.rs",
+            Some("Be concise."),
+            Path::new("/repo"),
+            Path::new("/blirp"),
+            "blirp_sess_1",
+            &[],
+        );
+        let normal_blocks = normal["params"]["prompt"]
+            .as_array()
+            .expect("normal prompt blocks");
+        assert_eq!(normal_blocks.len(), 1);
+        assert_eq!(normal_blocks[0]["text"], "Be concise.\n\nExplain main.rs");
     }
 }

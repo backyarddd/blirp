@@ -30,11 +30,11 @@ use crate::tools::{SubagentRequest, SubagentSpawner, ToolRegistry};
 use blirp_core::config::Config;
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CrossModelReviewResponse,
-    DiffLineKind, EffortLevel, EngineKind, Event, EventKind, HarnessClientMessage, HarnessEvent,
-    HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProviderQuota,
-    ProvidersOverview, RevertCheckpointResponse, RewindRequest, RewindResponse,
-    SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile, SessionMcpOverview,
-    SessionOrigin, SessionStatus, StopReason, SwitchMode,
+    CustomCommandItem, DiffLineKind, EffortLevel, EngineKind, Event, EventKind,
+    HarnessClientMessage, HarnessEvent, HarnessServerMessage, OutputStream, PermissionMode,
+    PromptQueueMode, ProviderQuota, ProvidersOverview, RevertCheckpointResponse, RewindRequest,
+    RewindResponse, SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile,
+    SessionMcpOverview, SessionOrigin, SessionStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::redact;
@@ -44,12 +44,92 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const RING_BUFFER_CAPACITY: usize = 4096;
 const REPLAY_RING_CAPACITY: usize = 8192;
 const BROADCAST_CAPACITY: usize = 2048;
+
+/// Maximum nested subagent depth (`parent (0) -> child (1) -> grandchild (2)`).
+pub const MAX_SUBAGENT_DEPTH: u32 = 2;
+
+enum PersistCmd {
+    Event(Box<SequencedHarnessEvent>),
+    Flush(oneshot::Sender<()>),
+}
+
+fn persist_batch_sync(store: &Store, batch: Vec<PersistCmd>) {
+    // Coalesce duplicate `seq` entries between flush barriers so rapid streaming
+    // deltas only execute one SQLite upsert per batch.
+    let mut pending: Vec<SequencedHarnessEvent> = Vec::new();
+    let flush_pending = |pending: &mut Vec<SequencedHarnessEvent>| {
+        for ev in pending.drain(..) {
+            if let Err(e) = store.append_harness_event(&ev) {
+                tracing::debug!(
+                    session_id = %ev.session_id,
+                    seq = ev.seq,
+                    error = %e,
+                    "failed to persist live harness event"
+                );
+            }
+        }
+    };
+
+    for cmd in batch {
+        match cmd {
+            PersistCmd::Event(ev) => {
+                let ev = *ev;
+                if let Some(existing) = pending.iter_mut().find(|e| e.seq == ev.seq) {
+                    *existing = ev;
+                } else {
+                    pending.push(ev);
+                }
+            }
+            PersistCmd::Flush(tx) => {
+                flush_pending(&mut pending);
+                let _ = tx.send(());
+            }
+        }
+    }
+    flush_pending(&mut pending);
+}
+
+fn spawn_event_persister(store: Arc<Store>) -> mpsc::UnboundedSender<PersistCmd> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<PersistCmd>();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = rx.try_recv() {
+                    batch.push(next);
+                    if batch.len() >= 256 {
+                        break;
+                    }
+                }
+                let store_bg = store.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || persist_batch_sync(&store_bg, batch)).await;
+            }
+        });
+    } else {
+        let _ = std::thread::Builder::new()
+            .name("blirp-ev-persist".to_string())
+            .spawn(move || {
+                while let Some(first) = rx.blocking_recv() {
+                    let mut batch = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        batch.push(next);
+                        if batch.len() >= 256 {
+                            break;
+                        }
+                    }
+                    persist_batch_sync(&store, batch);
+                }
+            });
+    }
+    tx
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -128,8 +208,13 @@ struct SessionRuntimeState {
     subagent_ids: Vec<String>,
     active_subagents: usize,
     next_seq: i64,
+    last_persisted_seq: Option<i64>,
     snapshot_events: VecDeque<SequencedHarnessEvent>,
     ring: VecDeque<SequencedHarnessEvent>,
+    /// Usage deltas already rolled into this child's DB row AND propagated to
+    /// higher ancestors by its own nested subagents (depth-2 -> depth-1 -> depth-0),
+    /// so this child's own `fwd_task` does not double-count them on subsequent steps.
+    rolled_from_children: (i64, i64, i64, i64, f64),
 }
 
 struct ActiveSubagentGuard {
@@ -154,23 +239,28 @@ struct ManagedChildGuard {
     store: Arc<Store>,
     parent: Arc<LiveHarnessSession>,
     role_label: String,
+    description: String,
+    agent_type: String,
+    model_id: String,
+    started_at: i64,
     call_id: String,
     server_events: Option<broadcast::Sender<ServerEvent>>,
 }
 
 impl Drop for ManagedChildGuard {
     fn drop(&mut self) {
-        {
+        let removed = {
             let mut map = self
                 .sessions
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            map.remove(&self.child_id);
-        }
+            map.remove(&self.child_id)
+        };
         if !self.completed {
             let end_now = blirp_core::now_ms();
             if let Ok(updated) = self.store.modify_session(&self.child_id, |s| {
                 s.status = SessionStatus::Detached;
+                s.stopped_by_user = true;
                 s.ended_at = Some(end_now);
                 s.last_activity_at = end_now;
             }) && let Some(ref tx) = self.server_events
@@ -182,7 +272,18 @@ impl Drop for ManagedChildGuard {
                 role: self.role_label.clone(),
                 status: SessionStatus::Detached,
                 call_id: Some(self.call_id.clone()),
+                description: Some(self.description.clone()),
+                agent_type: Some(self.agent_type.clone()),
+                model_id: Some(self.model_id.clone()),
+                tokens_used: None,
+                tool_uses: None,
+                summary: Some("Subagent was stopped by user.".to_string()),
+                started_at: Some(self.started_at),
+                ended_at: Some(end_now),
             });
+        }
+        if let Some(child_live) = removed {
+            child_live.mark_closed();
         }
     }
 }
@@ -194,11 +295,14 @@ pub struct LiveHarnessSession {
     pub project_id: String,
     pub cwd: PathBuf,
     managed_by_parent: bool,
+    externally_managed: bool,
     state: Mutex<SessionRuntimeState>,
     steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     runtime_steer: crate::runtimes::RuntimeSteerQueue,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
+    closed_tx: tokio::sync::watch::Sender<bool>,
+    persist_tx: mpsc::UnboundedSender<PersistCmd>,
     wake: Notify,
     session_cancel: CancellationToken,
 }
@@ -257,7 +361,12 @@ fn reconstruct_events_from_turns(store: &Store, session_id: &str) -> Vec<Sequenc
     let mut out = Vec::new();
     let mut seq: i64 = 1;
     let mut push = |ts: i64, event: HarnessEvent| {
-        out.push(SequencedHarnessEvent { seq, ts, event });
+        out.push(SequencedHarnessEvent {
+            session_id: session_id.to_string(),
+            seq,
+            ts,
+            event,
+        });
         seq = seq.saturating_add(1);
     };
 
@@ -396,15 +505,33 @@ fn reconstruct_events_from_turns(store: &Store, session_id: &str) -> Vec<Sequenc
     out
 }
 
+fn load_session_events(store: &Store, session_id: &str) -> Vec<SequencedHarnessEvent> {
+    let persisted = store.list_harness_events(session_id).unwrap_or_default();
+    if !persisted.is_empty() {
+        return persisted;
+    }
+    reconstruct_events_from_turns(store, session_id)
+}
+
+fn is_managed_child_session(session: &Session) -> bool {
+    session.parent_session_id.is_some()
+        && (session.agent.starts_with("subagent:")
+            || session.agent.starts_with("review:")
+            || session.spawned_by_tool_call_id.is_some()
+            || session.agent_type.is_some())
+}
+
 impl LiveHarnessSession {
     fn new(
-        store: &Store,
+        store: &Arc<Store>,
         session: &Session,
         cwd: PathBuf,
         inject_memory: bool,
         pending_handoff: Option<String>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (closed_tx, _) = tokio::sync::watch::channel(false);
+        let persist_tx = spawn_event_persister(store.clone());
         let provider_id = session
             .provider_id
             .clone()
@@ -417,7 +544,7 @@ impl LiveHarnessSession {
             EngineKind::Pty => EngineKind::Native,
             other => other,
         };
-        let history = reconstruct_events_from_turns(store, &session.id);
+        let history = load_session_events(store, &session.id);
         let next_seq = history.last().map_or(1, |e| e.seq.saturating_add(1));
         let mut snapshot_events = VecDeque::with_capacity(RING_BUFFER_CAPACITY);
         snapshot_events.extend(history.iter().cloned());
@@ -428,6 +555,7 @@ impl LiveHarnessSession {
             project_id: session.project_id.clone(),
             cwd,
             managed_by_parent: false,
+            externally_managed: false,
             state: Mutex::new(SessionRuntimeState {
                 engine_kind,
                 provider_id,
@@ -446,26 +574,32 @@ impl LiveHarnessSession {
                     .unwrap_or_default(),
                 active_subagents: 0,
                 next_seq,
+                last_persisted_seq: None,
                 snapshot_events,
                 ring,
+                rolled_from_children: (0, 0, 0, 0, 0.0),
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
+            closed_tx,
+            persist_tx,
             wake: Notify::new(),
             session_cancel: CancellationToken::new(),
         }
     }
 
     fn new_managed_child(
-        store: &Store,
+        store: &Arc<Store>,
         session: &Session,
         cwd: PathBuf,
         cancel: CancellationToken,
         gate: Arc<ApprovalGate>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (closed_tx, _) = tokio::sync::watch::channel(false);
+        let persist_tx = spawn_event_persister(store.clone());
         let provider_id = session
             .provider_id
             .clone()
@@ -478,7 +612,7 @@ impl LiveHarnessSession {
             EngineKind::Pty => EngineKind::Native,
             other => other,
         };
-        let history = reconstruct_events_from_turns(store, &session.id);
+        let history = load_session_events(store, &session.id);
         let next_seq = history.last().map_or(1, |e| e.seq.saturating_add(1));
         let mut snapshot_events = VecDeque::with_capacity(RING_BUFFER_CAPACITY);
         snapshot_events.extend(history.iter().cloned());
@@ -489,6 +623,7 @@ impl LiveHarnessSession {
             project_id: session.project_id.clone(),
             cwd,
             managed_by_parent: true,
+            externally_managed: session.origin == SessionOrigin::External,
             state: Mutex::new(SessionRuntimeState {
                 engine_kind,
                 provider_id,
@@ -507,21 +642,64 @@ impl LiveHarnessSession {
                     .unwrap_or_default(),
                 active_subagents: 0,
                 next_seq,
+                last_persisted_seq: None,
                 snapshot_events,
                 ring,
+                rolled_from_children: (0, 0, 0, 0, 0.0),
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             gate,
             events_tx,
+            closed_tx,
+            persist_tx,
             wake: Notify::new(),
             session_cancel: cancel,
+        }
+    }
+
+    /// True while a turn is actively executing on this session.
+    pub fn is_running_turn(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.running_turn
+    }
+
+    /// Wait until all previously emitted live events have been committed to SQLite.
+    pub async fn flush_persisted_events(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.persist_tx.send(PersistCmd::Flush(tx)).is_ok() {
+            let _ = rx.await;
         }
     }
 
     /// Subscribe to live sequenced harness events for `/api/sessions/:id/ws`.
     pub fn subscribe(&self) -> broadcast::Receiver<SequencedHarnessEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribe to the session-closed watch channel (becomes `true` when the
+    /// live session finishes or is stopped, even while WS clients still hold `Arc`).
+    pub fn subscribe_closed(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed_tx.subscribe()
+    }
+
+    /// Signal subscribed WebSocket connections that this live session has closed.
+    pub fn mark_closed(&self) {
+        let _ = self.closed_tx.send(true);
+    }
+
+    fn add_rolled_from_children(&self, d_in: i64, d_out: i64, d_cr: i64, d_cw: i64, d_cost: f64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.rolled_from_children.0 = st.rolled_from_children.0.saturating_add(d_in);
+        st.rolled_from_children.1 = st.rolled_from_children.1.saturating_add(d_out);
+        st.rolled_from_children.2 = st.rolled_from_children.2.saturating_add(d_cr);
+        st.rolled_from_children.3 = st.rolled_from_children.3.saturating_add(d_cw);
+        st.rolled_from_children.4 += d_cost;
+    }
+
+    fn take_rolled_from_children(&self) -> (i64, i64, i64, i64, f64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut st.rolled_from_children, (0, 0, 0, 0, 0.0))
     }
 
     fn emit_locked(
@@ -532,6 +710,7 @@ impl LiveHarnessSession {
         let seq = st.next_seq;
         st.next_seq = seq.saturating_add(1);
         let entry = SequencedHarnessEvent {
+            session_id: self.session_id.clone(),
             seq,
             ts: blirp_core::now_ms(),
             event,
@@ -541,8 +720,16 @@ impl LiveHarnessSession {
         }
         st.ring.push_back(entry.clone());
 
+        let is_transient = matches!(
+            entry.event,
+            HarnessEvent::QueueUpdated { .. }
+                | HarnessEvent::LoopsUpdated { .. }
+                | HarnessEvent::QuotaUpdated { .. }
+        );
+
+        let mut coalesced = false;
         if !matches!(entry.event, HarnessEvent::QueueUpdated { .. }) {
-            let coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
+            coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
                 (
                     Some(SequencedHarnessEvent {
                         seq: back_seq,
@@ -552,6 +739,7 @@ impl LiveHarnessSession {
                                 turn_id: t1,
                                 text: existing,
                             },
+                        ..
                     }),
                     HarnessEvent::TextDelta {
                         turn_id: t2,
@@ -572,6 +760,7 @@ impl LiveHarnessSession {
                                 turn_id: t1,
                                 text: existing,
                             },
+                        ..
                     }),
                     HarnessEvent::ThinkingDelta {
                         turn_id: t2,
@@ -593,6 +782,7 @@ impl LiveHarnessSession {
                                 stream: s1,
                                 chunk: existing,
                             },
+                        ..
                     }),
                     HarnessEvent::ToolOutputDelta {
                         turn_id: t2,
@@ -615,6 +805,31 @@ impl LiveHarnessSession {
                 st.snapshot_events.push_back(entry.clone());
             }
         }
+
+        if !is_transient {
+            let to_persist = if coalesced {
+                let mut ev = st
+                    .snapshot_events
+                    .back()
+                    .cloned()
+                    .unwrap_or_else(|| entry.clone());
+                if let Some(key_seq) = st.last_persisted_seq {
+                    ev.seq = key_seq;
+                } else {
+                    st.last_persisted_seq = Some(ev.seq);
+                }
+                ev
+            } else {
+                st.last_persisted_seq = Some(entry.seq);
+                entry.clone()
+            };
+            let _ = self
+                .persist_tx
+                .send(PersistCmd::Event(Box::new(to_persist)));
+        } else if !matches!(entry.event, HarnessEvent::QueueUpdated { .. }) {
+            st.last_persisted_seq = None;
+        }
+
         let _ = self.events_tx.send(entry.clone());
         entry
     }
@@ -858,16 +1073,28 @@ impl LiveHarnessSession {
             st.active_turn_cancel = None;
             let mut leftovers = Vec::new();
             while let Some(m) = self.runtime_steer.try_pop() {
-                leftovers.push(m);
+                leftovers.push(QueuedPrompt {
+                    text: m.text,
+                    attachments: m.attachments,
+                });
+            }
+            {
+                let mut native_steer = self
+                    .steering_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for m in native_steer.drain(..) {
+                    leftovers.push(QueuedPrompt {
+                        text: m.text,
+                        attachments: m.attachments,
+                    });
+                }
             }
             if leftovers.is_empty() {
                 false
             } else {
                 for m in leftovers.into_iter().rev() {
-                    st.queued.push_front(QueuedPrompt {
-                        text: m.text,
-                        attachments: m.attachments,
-                    });
+                    st.queued.push_front(m);
                 }
                 let labels = queued_prompt_labels(&st.queued);
                 self.emit_locked(
@@ -948,6 +1175,12 @@ impl LiveHarnessSession {
 }
 
 type QuotaProbeCache = Arc<tokio::sync::Mutex<Option<(Instant, Option<ProviderQuota>)>>>;
+type RuntimeCommandsCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<CustomCommandItem>>>>;
+
+fn canonical_cwd_key(cwd: &Path) -> PathBuf {
+    let canon = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    blirp_core::paths::path_key(&canon)
+}
 
 /// Top-level coordinator owning all live native/runtime harness sessions,
 /// HTTP client, MCP client pool, and OAuth PKCE state.
@@ -960,8 +1193,11 @@ pub struct HarnessManager {
     mcp: McpManager,
     oauth: Arc<OAuthFlowStore>,
     quota: QuotaTracker,
+    claude_quota_proxy: Arc<tokio::sync::OnceCell<Option<Arc<crate::quota::ClaudeQuotaProxy>>>>,
+    runtime_commands: RuntimeCommandsCache,
     codex_quota_cache: QuotaProbeCache,
     agy_quota_cache: QuotaProbeCache,
+    claude_quota_cache: QuotaProbeCache,
     sessions: Arc<RwLock<HashMap<String, Arc<LiveHarnessSession>>>>,
     server_events: Option<broadcast::Sender<ServerEvent>>,
 }
@@ -983,8 +1219,11 @@ impl HarnessManager {
             mcp: McpManager::new(),
             oauth: Arc::new(OAuthFlowStore::new()),
             quota: QuotaTracker::with_cache_path(quota_cache),
+            claude_quota_proxy: Arc::new(tokio::sync::OnceCell::new()),
+            runtime_commands: Arc::new(RwLock::new(HashMap::new())),
             codex_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
             agy_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            claude_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             server_events,
         })
@@ -1011,6 +1250,123 @@ impl HarnessManager {
 
     pub fn update_config(&self, config: Config) {
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
+    }
+
+    async fn ensure_claude_quota_proxy_url(&self) -> Option<String> {
+        if std::env::var_os("BLIRP_LOOPBACK_ONLY").is_some_and(|v| v == "1")
+            || std::env::var_os("ANTHROPIC_BASE_URL").is_some()
+            || self
+                .current_config()
+                .providers
+                .get("claude_code")
+                .and_then(|p| p.base_url.as_deref())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        let proxy = self
+            .claude_quota_proxy
+            .get_or_init(|| {
+                let http = self.http.clone();
+                let quota_tracker = self.quota.clone();
+                let sessions = self.sessions.clone();
+                async move {
+                    let on_quota: Arc<dyn Fn(ProviderQuota) + Send + Sync> =
+                        Arc::new(move |quota| {
+                            let quota_tracker = quota_tracker.clone();
+                            let sessions = sessions.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let pid = quota.provider_id.clone();
+                                quota_tracker.record(quota.clone());
+                                let merged = quota_tracker.get(&pid).unwrap_or(quota);
+                                let live_sessions: Vec<Arc<LiveHarnessSession>> = sessions
+                                    .read()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .values()
+                                    .cloned()
+                                    .collect();
+                                for live in live_sessions {
+                                    let matches_provider = {
+                                        let st = live
+                                            .state
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        st.provider_id == merged.provider_id
+                                    };
+                                    if matches_provider {
+                                        live.emit(HarnessEvent::QuotaUpdated {
+                                            quota: merged.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    match crate::quota::ClaudeQuotaProxy::start(
+                        http,
+                        "https://api.anthropic.com".to_string(),
+                        on_quota,
+                    )
+                    .await
+                    {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(e) => {
+                            tracing::debug!(error = %e, "failed to start claude quota proxy");
+                            None
+                        }
+                    }
+                }
+            })
+            .await;
+        proxy.as_ref().map(|p| p.base_url().to_string())
+    }
+
+    async fn claude_proxy_extra_env(
+        &self,
+        provider_id: &str,
+        mut extra_env: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        if provider_id == "claude_code"
+            && !extra_env
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL"))
+            && let Some(url) = self.ensure_claude_quota_proxy_url().await
+        {
+            extra_env.push(("ANTHROPIC_BASE_URL".to_string(), url));
+        }
+        extra_env
+    }
+
+    fn record_runtime_commands(
+        &self,
+        provider_id: &str,
+        cwd: &Path,
+        commands: Vec<CustomCommandItem>,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        let key = (provider_id.to_string(), canonical_cwd_key(cwd));
+        let mut map = self
+            .runtime_commands
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.insert(key, commands);
+    }
+
+    /// Return the latest runtime-advertised slash commands observed for
+    /// `(provider_id, cwd)`.
+    pub fn runtime_commands_for_session(
+        &self,
+        provider_id: &str,
+        cwd: &Path,
+    ) -> Vec<CustomCommandItem> {
+        let key = (provider_id.to_string(), canonical_cwd_key(cwd));
+        self.runtime_commands
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Connect/reconnect configured MCP servers from the current config.
@@ -1120,6 +1476,11 @@ impl HarnessManager {
                 "cannot attach harness worker to a PTY session".into(),
             ));
         }
+        if is_managed_child_session(&session) {
+            return Err(AgentError::Invalid(
+                "subagent transcripts are read-only and cannot be resumed".into(),
+            ));
+        }
         let updated = self.store.modify_session(session_id, |s| {
             if !s.status.is_live() {
                 s.status = SessionStatus::Idle;
@@ -1166,7 +1527,7 @@ impl HarnessManager {
         }
         let status = session.status;
         let board = self.store.get_harness_board(session_id).unwrap_or_default();
-        let events = reconstruct_events_from_turns(&self.store, session_id);
+        let events = load_session_events(&self.store, session_id);
         let last_seq = events.last().map_or(0, |e| e.seq);
         Ok((
             HarnessServerMessage::Snapshot {
@@ -1192,7 +1553,50 @@ impl HarnessManager {
         session_id: &str,
         msg: HarnessClientMessage,
     ) -> Result<(), AgentError> {
-        let live = self.ensure_live_session(session_id)?;
+        let live = if let Some(live) = self.get_live(session_id) {
+            live
+        } else {
+            let stored = self
+                .store
+                .get_session(session_id)?
+                .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+            if is_managed_child_session(&stored) {
+                return match msg {
+                    HarnessClientMessage::CancelTurn => Ok(()),
+                    _ => Err(AgentError::Invalid(
+                        "completed subagent transcript is read-only".into(),
+                    )),
+                };
+            }
+            self.ensure_live_session(session_id)?
+        };
+        if live.managed_by_parent
+            && matches!(
+                msg,
+                HarnessClientMessage::SwitchModel { .. }
+                    | HarnessClientMessage::SetEffort { .. }
+                    | HarnessClientMessage::SetPermissionMode { .. }
+                    | HarnessClientMessage::Compact { .. }
+                    | HarnessClientMessage::CreateLoop { .. }
+                    | HarnessClientMessage::CancelLoop { .. }
+                    | HarnessClientMessage::RemoveQueuedPrompt { .. }
+                    | HarnessClientMessage::SteerQueuedPrompt { .. }
+            )
+        {
+            return Err(AgentError::Invalid(
+                "action not allowed on subagent session".into(),
+            ));
+        }
+        if live.externally_managed
+            && matches!(
+                msg,
+                HarnessClientMessage::SendPrompt { .. } | HarnessClientMessage::CancelTurn
+            )
+        {
+            return Err(AgentError::Invalid(
+                "action not allowed on external subagent session".into(),
+            ));
+        }
         match msg {
             HarnessClientMessage::SendPrompt {
                 text,
@@ -1201,6 +1605,25 @@ impl HarnessManager {
             } => {
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err(AgentError::Invalid("prompt text is empty".into()));
+                }
+                if live.managed_by_parent {
+                    if !live.is_running_turn() {
+                        return Err(AgentError::Invalid(
+                            "completed subagent transcript is read-only".into(),
+                        ));
+                    }
+                    if let Some((provider_id, model_id, steer_text, steer_attachments)) =
+                        live.enqueue_prompt_checked(text, attachments, PromptQueueMode::Steer)
+                    {
+                        self.persist_runtime_steer(
+                            session_id,
+                            &provider_id,
+                            &model_id,
+                            &steer_text,
+                            &steer_attachments,
+                        );
+                    }
+                    return Ok(());
                 }
                 if let Some((provider_id, model_id, steer_text, steer_attachments)) =
                     live.enqueue_prompt_checked(text, attachments, mode)
@@ -1216,7 +1639,11 @@ impl HarnessManager {
                 Ok(())
             }
             HarnessClientMessage::CancelTurn => {
-                live.cancel_turn();
+                if live.managed_by_parent {
+                    live.stop();
+                } else {
+                    live.cancel_turn();
+                }
                 Ok(())
             }
             HarnessClientMessage::Approve {
@@ -1274,9 +1701,11 @@ impl HarnessManager {
                     && child_session.parent_session_id.as_deref() == Some(session_id)
                     && (child_session.origin == SessionOrigin::External
                         || child_session.agent.starts_with("subagent:")
-                        || child_session.agent.starts_with("review:"))
+                        || child_session.agent.starts_with("review:")
+                        || child_session.spawned_by_tool_call_id.is_some())
                     && let Some(child) = self.get_live(&subagent_id)
                     && child.managed_by_parent
+                    && !child.externally_managed
                 {
                     child.stop();
                 }
@@ -1296,23 +1725,25 @@ impl HarnessManager {
                         "subagent does not belong to this session".into(),
                     ));
                 }
-                if let Some(child) = self.get_live(&subagent_id) {
-                    if let Some((pid, mid, steer_text, steer_att)) =
-                        child.enqueue_prompt_checked(trimmed, Vec::new(), PromptQueueMode::Steer)
-                    {
-                        self.persist_runtime_steer(
-                            &subagent_id,
-                            &pid,
-                            &mid,
-                            &steer_text,
-                            &steer_att,
-                        );
-                    }
-                } else {
-                    // Child finished its initial turn; wake it back up as a live mini-session
-                    // and run the user's follow-up message.
-                    let resumed = self.ensure_live_session(&subagent_id)?;
-                    resumed.enqueue_prompt(trimmed, Vec::new(), PromptQueueMode::Queue);
+                let Some(child) = self.get_live(&subagent_id) else {
+                    return Err(AgentError::Invalid(
+                        "completed subagent transcript is read-only".into(),
+                    ));
+                };
+                if child.externally_managed {
+                    return Err(AgentError::Invalid(
+                        "external subagent sessions are read-only".into(),
+                    ));
+                }
+                if !child.is_running_turn() {
+                    return Err(AgentError::Invalid(
+                        "completed subagent transcript is read-only".into(),
+                    ));
+                }
+                if let Some((pid, mid, steer_text, steer_att)) =
+                    child.enqueue_prompt_checked(trimmed, Vec::new(), PromptQueueMode::Steer)
+                {
+                    self.persist_runtime_steer(&subagent_id, &pid, &mid, &steer_text, &steer_att);
                 }
                 Ok(())
             }
@@ -1635,6 +2066,7 @@ impl HarnessManager {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
+                let extra_env = self.claude_proxy_extra_env(&provider_id, Vec::new()).await;
                 crate::runtimes::compact_runtime_session(
                     &provider_id,
                     &cfg,
@@ -1643,6 +2075,7 @@ impl HarnessManager {
                     (!model_id.is_empty()).then_some(model_id.as_str()),
                     focus,
                     prior_context_used,
+                    &extra_env,
                     Some(self.quota.clone()),
                     live.session_cancel.child_token(),
                 )
@@ -1655,8 +2088,10 @@ impl HarnessManager {
             if let Some(rt) = native_rt_res {
                 let now = blirp_core::now_ms();
                 for q in rt.quota_updates {
+                    let pid = q.provider_id.clone();
                     self.quota.record(q.clone());
-                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota: q });
+                    let merged = self.quota.get(&pid).unwrap_or(q);
+                    let _ = tx.send(HarnessEvent::QuotaUpdated { quota: merged });
                 }
                 let _ = self.store.modify_session(session_id, |s| {
                     s.compacted_at = Some(now);
@@ -1962,6 +2397,8 @@ impl HarnessManager {
                 context_limit: session.context_limit,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                spawned_by_tool_call_id: None,
+                agent_type: None,
             };
             self.store.insert_session(&forked)?;
             let _ = self.store.clone_harness_turns_through(
@@ -2035,6 +2472,7 @@ impl HarnessManager {
             let removed = self
                 .store
                 .truncate_harness_turns_after(session_id, req.target_turn_seq)?;
+            let _ = self.store.delete_harness_events(session_id);
             removed_turns = i64::try_from(removed).unwrap_or(i64::MAX);
         }
 
@@ -2224,6 +2662,8 @@ impl HarnessManager {
             },
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: Some("reviewer".into()),
         };
         self.store.insert_session(&child_session)?;
 
@@ -2259,6 +2699,8 @@ impl HarnessManager {
                             handoff_prefix: None,
                             steering_queue: Arc::new(Mutex::new(Vec::new())),
                             subagent_spawner: None,
+                            allowed_tools: None,
+                            system_prompt_override: None,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -2269,13 +2711,14 @@ impl HarnessManager {
             }
             EngineKind::Runtime => {
                 let engine = RuntimeEngine::new(self.store.clone(), self.quota.clone());
+                let extra_env = self.claude_proxy_extra_env(&provider_id, Vec::new()).await;
                 let res = engine
                     .run_turn(
                         &cfg,
                         RuntimeTurnParams {
                             session_id: child_id.clone(),
                             turn_id: blirp_core::new_id(),
-                            cwd,
+                            cwd: cwd.clone(),
                             provider_id: provider_id.clone(),
                             model_id: model_id.clone(),
                             effort: EffortLevel::Medium,
@@ -2283,16 +2726,18 @@ impl HarnessManager {
                             prompt: review_prompt,
                             system_prompt: None,
                             external_session_id: None,
-                            extra_env: Vec::new(),
+                            extra_env,
                             attachments: Vec::new(),
                             blirp_home: self.paths.home().to_path_buf(),
                             steer: None,
+                            external_subagent: None,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
                         cancel,
                     )
                     .await;
+                self.record_runtime_commands(&provider_id, &cwd, res.discovered_commands);
                 res.final_text
             }
         };
@@ -2397,22 +2842,39 @@ impl HarnessManager {
     }
 
     /// Aggregate live provider quota/rate-limit snapshots across tracked CLI runtimes
-    /// (Claude Code, Codex, Antigravity), parallel on-demand probes (60s positive / 15s negative TTL),
-    /// and OpenRouter `/auth/key`.
+    /// (Claude Code, Codex, Antigravity), parallel on-demand probes, and OpenRouter `/auth/key`.
     pub async fn usage_quotas(&self) -> Vec<ProviderQuota> {
+        self.usage_quotas_with_refresh(false).await
+    }
+
+    /// Aggregate live provider quota/rate-limit snapshots across tracked CLI runtimes.
+    ///
+    /// When `force_refresh` is `true` (explicit user Refresh action), cached probe TTLs
+    /// are bypassed subject to a short anti-spam cooldown so Claude Code, Codex, and
+    /// Antigravity all fetch fresh live readings.
+    pub async fn usage_quotas_with_refresh(&self, force_refresh: bool) -> Vec<ProviderQuota> {
         const POSITIVE_TTL: Duration = Duration::from_secs(60);
         const NEGATIVE_TTL: Duration = Duration::from_secs(15);
+        const FORCE_COOLDOWN: Duration = Duration::from_secs(10);
+        const CLAUDE_POSITIVE_TTL: Duration = Duration::from_secs(300);
+        const CLAUDE_NEGATIVE_TTL: Duration = Duration::from_secs(120);
+        const CLAUDE_FORCE_COOLDOWN: Duration = Duration::from_secs(15);
 
-        let mut quotas = self.quota.list();
         let now_ms = blirp_core::now_ms();
-        let has_fresh_codex = self
-            .quota
-            .get("codex")
-            .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
-        let has_fresh_agy = self
-            .quota
-            .get("antigravity")
-            .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
+        let has_fresh_codex = !force_refresh
+            && self
+                .quota
+                .get("codex")
+                .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
+        let has_fresh_agy = !force_refresh
+            && self
+                .quota
+                .get("antigravity")
+                .is_some_and(|q| now_ms.saturating_sub(q.observed_at) < 60_000);
+        let has_fresh_claude = !force_refresh
+            && self.quota.get("claude_code").is_some_and(|q| {
+                !q.windows.is_empty() && now_ms.saturating_sub(q.observed_at) < 300_000
+            });
 
         let cfg = self.current_config();
 
@@ -2423,7 +2885,9 @@ impl HarnessManager {
             }
             let mut guard = self.codex_quota_cache.lock().await;
             if let Some((_, q)) = guard.as_ref().filter(|(at, q)| {
-                let ttl = if q.is_some() {
+                let ttl = if force_refresh {
+                    FORCE_COOLDOWN
+                } else if q.is_some() {
                     POSITIVE_TTL
                 } else {
                     NEGATIVE_TTL
@@ -2442,7 +2906,9 @@ impl HarnessManager {
             }
             let mut guard = self.agy_quota_cache.lock().await;
             if let Some((_, q)) = guard.as_ref().filter(|(at, q)| {
-                let ttl = if q.is_some() {
+                let ttl = if force_refresh {
+                    FORCE_COOLDOWN
+                } else if q.is_some() {
                     POSITIVE_TTL
                 } else {
                     NEGATIVE_TTL
@@ -2455,20 +2921,52 @@ impl HarnessManager {
             *guard = Some((Instant::now(), probed.clone()));
             probed
         };
+        let claude_fut = async {
+            if has_fresh_claude {
+                return None;
+            }
+            let mut guard = self.claude_quota_cache.lock().await;
+            if let Some((_, q)) = guard.as_ref().filter(|(at, q)| {
+                let ttl = if force_refresh {
+                    CLAUDE_FORCE_COOLDOWN
+                } else if q.is_some() {
+                    CLAUDE_POSITIVE_TTL
+                } else {
+                    CLAUDE_NEGATIVE_TTL
+                };
+                at.elapsed() < ttl
+            }) {
+                return q.clone();
+            }
+            let started_at = blirp_core::now_ms();
+            let proxy_url = self.ensure_claude_quota_proxy_url().await;
+            let probed = crate::quota::probe_claude_rate_limits(&cfg, proxy_url)
+                .await
+                .or_else(|| {
+                    // Fallback to any header-captured quota recorded by ClaudeQuotaProxy
+                    // during the probe if CLI stdout omitted `rate_limit_event`.
+                    self.quota
+                        .get("claude_code")
+                        .filter(|q| q.observed_at >= started_at && !q.windows.is_empty())
+                });
+            *guard = Some((Instant::now(), probed.clone()));
+            probed
+        };
 
-        let ((_, or_quota), codex_quota, agy_quota) = tokio::join!(or_fut, codex_fut, agy_fut);
+        let ((_, or_quota), codex_quota, agy_quota, claude_quota) =
+            tokio::join!(or_fut, codex_fut, agy_fut, claude_fut);
 
+        for probed in [codex_quota, agy_quota, claude_quota].into_iter().flatten() {
+            let pid = probed.provider_id.clone();
+            self.quota.record(probed.clone());
+            let effective = self.quota.get(&pid).unwrap_or(probed);
+            self.broadcast_quota_updated(&effective);
+        }
+
+        let mut quotas = self.quota.list();
         if let Some(or_quota) = or_quota {
             quotas.retain(|q| q.provider_id != "openrouter");
             quotas.push(or_quota);
-        }
-
-        for probed in [codex_quota, agy_quota].into_iter().flatten() {
-            let pid = probed.provider_id.clone();
-            self.quota.record(probed.clone());
-            self.broadcast_quota_updated(&probed);
-            quotas.retain(|existing| existing.provider_id != pid);
-            quotas.push(probed);
         }
 
         quotas.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
@@ -2498,6 +2996,17 @@ impl HarnessManager {
 
     /// Stop a live harness session, cancelling any running turn and marking it completed.
     pub fn stop_session(&self, session_id: &str) -> Result<(), AgentError> {
+        if let Some(live) = self.get_live(session_id)
+            && live.managed_by_parent
+        {
+            if live.externally_managed {
+                return Err(AgentError::Invalid(
+                    "external subagent sessions cannot be stopped individually".into(),
+                ));
+            }
+            live.stop();
+            return Ok(());
+        }
         let removed = {
             let mut map = self
                 .sessions
@@ -2505,7 +3014,7 @@ impl HarnessManager {
                 .unwrap_or_else(PoisonError::into_inner);
             map.remove(session_id)
         };
-        if let Some(live) = removed {
+        if let Some(ref live) = removed {
             live.stop();
         }
         let now = blirp_core::now_ms();
@@ -2516,6 +3025,9 @@ impl HarnessManager {
             s.last_activity_at = now;
         }) {
             self.notify_session_updated(&updated);
+        }
+        if let Some(live) = removed {
+            live.mark_closed();
         }
         Ok(())
     }
@@ -2539,6 +3051,7 @@ impl HarnessManager {
                     s.last_activity_at = now;
                 }
             });
+            live.mark_closed();
         }
         self.mcp.shutdown().await;
     }
@@ -2709,6 +3222,7 @@ impl HarnessManager {
                             &provider_id,
                             &model_id,
                             turn_cancel.child_token(),
+                            0,
                         );
                         let _ = engine
                             .run_turn(
@@ -2728,6 +3242,8 @@ impl HarnessManager {
                                     handoff_prefix,
                                     steering_queue: live.steering_queue.clone(),
                                     subagent_spawner: Some(spawner),
+                                    allowed_tools: None,
+                                    system_prompt_override: None,
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -2744,11 +3260,16 @@ impl HarnessManager {
                         let runtime_system = build_runtime_system_prompt(
                             &mgr.store,
                             &cfg,
+                            &live.session_id,
                             &live.project_id,
                             &live.cwd,
                             mgr.paths.home(),
                             inject_memory,
                         );
+                        let extra_env = mgr.claude_proxy_extra_env(&provider_id, Vec::new()).await;
+                        let runtime_provider = provider_id.clone();
+                        let (external_subagent, ext_subagent_task) =
+                            mgr.spawn_external_subagent_router(live.clone());
                         let res = engine
                             .run_turn(
                                 &cfg,
@@ -2763,16 +3284,23 @@ impl HarnessManager {
                                     prompt,
                                     system_prompt: runtime_system,
                                     external_session_id,
-                                    extra_env: Vec::new(),
+                                    extra_env,
                                     attachments: queued.attachments,
                                     blirp_home: mgr.paths.home().to_path_buf(),
                                     steer: Some(live.runtime_steer.clone()),
+                                    external_subagent: Some(external_subagent),
                                 },
                                 live.gate.clone(),
                                 tx,
                                 turn_cancel,
                             )
                             .await;
+                        let _ = ext_subagent_task.await;
+                        mgr.record_runtime_commands(
+                            &runtime_provider,
+                            &live.cwd,
+                            res.discovered_commands,
+                        );
                         if let Some(ext_id) = res.external_session_id {
                             let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
                             st.external_session_id = Some(ext_id);
@@ -2804,6 +3332,7 @@ impl HarnessManager {
         default_provider: &str,
         default_model: &str,
         turn_cancel: CancellationToken,
+        depth: u32,
     ) -> SubagentSpawner {
         let mgr = self.clone();
         let default_provider = default_provider.to_string();
@@ -2817,8 +3346,15 @@ impl HarnessManager {
             let turn_cancel = turn_cancel.clone();
 
             Box::pin(async move {
+                if depth >= MAX_SUBAGENT_DEPTH {
+                    return Err(format!(
+                        "maximum subagent nesting depth ({MAX_SUBAGENT_DEPTH}) reached"
+                    ));
+                }
+
                 let SubagentRequest {
-                    role,
+                    description,
+                    agent_type: raw_agent_type,
                     prompt,
                     provider_id: req_provider,
                     model_id: req_model,
@@ -2827,6 +3363,22 @@ impl HarnessManager {
                     permission_mode: req_mode,
                     call_id,
                 } = req;
+                let agent_type = crate::tools::normalize_agent_type(&raw_agent_type).to_string();
+                let description = {
+                    let trimmed = description.trim();
+                    if trimmed.is_empty() {
+                        prompt
+                            .lines()
+                            .next()
+                            .unwrap_or(&agent_type)
+                            .trim()
+                            .chars()
+                            .take(60)
+                            .collect()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
                 let cfg = mgr.current_config();
                 let max_sub = cfg.harness.max_subagents as usize;
                 let (parent_mode, _subagent_guard) = {
@@ -2844,9 +3396,6 @@ impl HarnessManager {
                         },
                     )
                 };
-                let child_mode =
-                    req_mode.map_or(parent_mode, |m| min_permission_mode(parent_mode, m));
-
                 let provider = req_provider.unwrap_or_else(|| default_provider.clone());
                 let model = req_model.unwrap_or_else(|| {
                     if provider == default_provider {
@@ -2874,6 +3423,13 @@ impl HarnessManager {
                     EngineKind::Native
                 } else {
                     EngineKind::Runtime
+                };
+                let child_mode = if agent_type == "research"
+                    || (agent_type == "reviewer" && child_engine == EngineKind::Runtime)
+                {
+                    PermissionMode::Plan
+                } else {
+                    req_mode.map_or(parent_mode, |m| min_permission_mode(parent_mode, m))
                 };
                 let child_ctx_limit = lookup_model(&provider, &model).map_or_else(
                     || crate::catalog::infer_context_limit(&provider, &model),
@@ -2928,14 +3484,11 @@ impl HarnessManager {
                     id: child_id.clone(),
                     project_id: parent_session.project_id.clone(),
                     machine_id: parent_session.machine_id.clone(),
-                    agent: format!("subagent:{role}"),
+                    agent: format!("subagent:{agent_type}"),
                     agent_session_id: None,
                     origin: SessionOrigin::Blirp,
                     cwd: child_cwd.to_string_lossy().into_owned(),
-                    title: Some(format!(
-                        "[{role} · {model}] {}",
-                        prompt.chars().take(50).collect::<String>()
-                    )),
+                    title: Some(description.clone()),
                     status: SessionStatus::Working,
                     branch: child_branch,
                     worktree: child_worktree,
@@ -2968,6 +3521,8 @@ impl HarnessManager {
                     },
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    spawned_by_tool_call_id: Some(call_id.clone()),
+                    agent_type: Some(agent_type.clone()),
                 };
                 mgr.store
                     .insert_session(&child_session)
@@ -2991,7 +3546,7 @@ impl HarnessManager {
                     let mut map = mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
                     map.insert(child_id.clone(), child_live.clone());
                 }
-                let role_label = format!("{role} ({provider}/{model})");
+                let role_label = format!("{agent_type} ({provider}/{model})");
                 let managed_child_guard = ManagedChildGuard {
                     sessions: mgr.sessions.clone(),
                     child_id: child_id.clone(),
@@ -2999,6 +3554,10 @@ impl HarnessManager {
                     store: mgr.store.clone(),
                     parent: parent.clone(),
                     role_label: role_label.clone(),
+                    description: description.clone(),
+                    agent_type: agent_type.clone(),
+                    model_id: model.clone(),
+                    started_at: now,
                     call_id: call_id.clone(),
                     server_events: mgr.server_events.clone(),
                 };
@@ -3018,6 +3577,14 @@ impl HarnessManager {
                     role: role_label.clone(),
                     status: SessionStatus::Working,
                     call_id: Some(call_id.clone()),
+                    description: Some(description.clone()),
+                    agent_type: Some(agent_type.clone()),
+                    model_id: Some(model.clone()),
+                    tokens_used: Some(0),
+                    tool_uses: Some(0),
+                    summary: None,
+                    started_at: Some(now),
+                    ended_at: None,
                 });
 
                 // Fire SubagentStart hooks.
@@ -3027,12 +3594,14 @@ impl HarnessManager {
                     let rep = crate::hooks::run_hooks_detailed(
                         &eff_hooks,
                         blirp_core::config::HookEvent::SubagentStart,
-                        Some(&role),
+                        Some(&agent_type),
                         &child_cwd,
                         serde_json::json!({
                             "parent_session_id": parent.session_id,
                             "subagent_session_id": child_id,
-                            "role": role,
+                            "role": agent_type,
+                            "agent_type": agent_type,
+                            "description": description,
                             "provider_id": provider,
                             "model_id": model,
                         }),
@@ -3043,6 +3612,23 @@ impl HarnessManager {
                     }
                 }
 
+                let can_spawn_children = depth + 1 < MAX_SUBAGENT_DEPTH;
+                let nested_spawner = can_spawn_children.then(|| {
+                    mgr.make_subagent_spawner(
+                        child_live.clone(),
+                        &provider,
+                        &model,
+                        child_cancel.clone(),
+                        depth + 1,
+                    )
+                });
+                let allowed_tools =
+                    crate::tools::allowed_tools_for_agent_type(&agent_type, can_spawn_children);
+                let system_prompt_override = Some(crate::harness_rules::subagent_system_prompt(
+                    &agent_type,
+                    &cfg,
+                ));
+
                 let run_child_fut = {
                     let mgr = mgr.clone();
                     let parent = parent.clone();
@@ -3051,7 +3637,8 @@ impl HarnessManager {
                     let child_cwd = child_cwd.clone();
                     let provider = provider.clone();
                     let model = model.clone();
-                    let role = role.clone();
+                    let description = description.clone();
+                    let agent_type = agent_type.clone();
                     let role_label = role_label.clone();
                     let call_id = call_id.clone();
                     let cfg = cfg.clone();
@@ -3066,9 +3653,114 @@ impl HarnessManager {
                         let mgr_fwd = mgr.clone();
                         let child_id_fwd = child_id.clone();
                         let fwd_task = tokio::spawn(async move {
+                            let mut last_in: i64 = 0;
+                            let mut last_out: i64 = 0;
+                            let mut last_cr: i64 = 0;
+                            let mut last_cw: i64 = 0;
+                            let mut last_cost: f64 = 0.0;
+                            let mut tool_uses: u32 = 0;
+                            let mut last_error: Option<String> = None;
+
                             while let Some(ev) = rx.recv().await {
                                 let _ = child_fwd.emit(ev.clone());
                                 match &ev {
+                                    HarnessEvent::ToolCallStarted { .. } => {
+                                        tool_uses = tool_uses.saturating_add(1);
+                                    }
+                                    HarnessEvent::Error { message, .. } => {
+                                        last_error = Some(message.clone());
+                                    }
+                                    HarnessEvent::UsageUpdated {
+                                        turn_id,
+                                        tokens_in,
+                                        tokens_out,
+                                        cache_read,
+                                        cache_write,
+                                        cost_usd,
+                                        ..
+                                    } => {
+                                        let (r_in, r_out, r_cr, r_cw, r_cost) =
+                                            child_fwd.take_rolled_from_children();
+                                        last_in = last_in.saturating_add(r_in);
+                                        last_out = last_out.saturating_add(r_out);
+                                        last_cr = last_cr.saturating_add(r_cr);
+                                        last_cw = last_cw.saturating_add(r_cw);
+                                        last_cost += r_cost;
+
+                                        let d_in = tokens_in.saturating_sub(last_in);
+                                        let d_out = tokens_out.saturating_sub(last_out);
+                                        let d_cr = cache_read.saturating_sub(last_cr);
+                                        let d_cw = cache_write.saturating_sub(last_cw);
+                                        let d_cost = (*cost_usd - last_cost).max(0.0);
+                                        last_in = last_in.max(*tokens_in);
+                                        last_out = last_out.max(*tokens_out);
+                                        last_cr = last_cr.max(*cache_read);
+                                        last_cw = last_cw.max(*cache_write);
+                                        if *cost_usd > last_cost {
+                                            last_cost = *cost_usd;
+                                        }
+                                        if d_in > 0
+                                            || d_out > 0
+                                            || d_cr > 0
+                                            || d_cw > 0
+                                            || d_cost > 0.0
+                                        {
+                                            let mut next_anc = Some(parent_fwd.session_id.clone());
+                                            let mut visited = HashSet::new();
+                                            for _ in 0..4 {
+                                                let Some(anc_id) = next_anc.take() else {
+                                                    break;
+                                                };
+                                                if !visited.insert(anc_id.clone()) {
+                                                    break;
+                                                }
+                                                let Ok(updated_anc) =
+                                                    mgr_fwd.store.modify_session(&anc_id, |s| {
+                                                        s.tokens_in =
+                                                            s.tokens_in.saturating_add(d_in);
+                                                        s.tokens_out =
+                                                            s.tokens_out.saturating_add(d_out);
+                                                        s.cache_read_tokens = s
+                                                            .cache_read_tokens
+                                                            .saturating_add(d_cr);
+                                                        s.cache_write_tokens = s
+                                                            .cache_write_tokens
+                                                            .saturating_add(d_cw);
+                                                        s.cost_usd += d_cost;
+                                                        s.last_activity_at = blirp_core::now_ms();
+                                                    })
+                                                else {
+                                                    break;
+                                                };
+                                                mgr_fwd.notify_session_updated(&updated_anc);
+                                                if let Some(anc_live) = mgr_fwd.get_live(&anc_id) {
+                                                    if anc_live.managed_by_parent {
+                                                        anc_live.add_rolled_from_children(
+                                                            d_in, d_out, d_cr, d_cw, d_cost,
+                                                        );
+                                                    }
+                                                    let _ =
+                                                        anc_live.emit(HarnessEvent::UsageUpdated {
+                                                            turn_id: turn_id.clone(),
+                                                            tokens_in: updated_anc.tokens_in,
+                                                            tokens_out: updated_anc.tokens_out,
+                                                            cache_read: updated_anc
+                                                                .cache_read_tokens,
+                                                            cache_write: updated_anc
+                                                                .cache_write_tokens,
+                                                            context_used: updated_anc.context_used,
+                                                            context_limit: updated_anc
+                                                                .context_limit,
+                                                            cost_usd: updated_anc.cost_usd,
+                                                        });
+                                                }
+                                                if is_managed_child_session(&updated_anc) {
+                                                    next_anc =
+                                                        updated_anc.parent_session_id.clone();
+                                                }
+                                            }
+                                        }
+                                    }
                                     HarnessEvent::ApprovalRequested { .. } => {
                                         let _ = mgr_fwd.store.modify_session(&child_id_fwd, |s| {
                                             if s.status == SessionStatus::Waiting {
@@ -3107,6 +3799,17 @@ impl HarnessManager {
                                     _ => {}
                                 }
                             }
+                            let (r_in, r_out, r_cr, r_cw, _) =
+                                child_fwd.take_rolled_from_children();
+                            last_in = last_in.saturating_add(r_in);
+                            last_out = last_out.saturating_add(r_out);
+                            last_cr = last_cr.saturating_add(r_cr);
+                            last_cw = last_cw.saturating_add(r_cw);
+                            let total_tokens = last_in
+                                .saturating_add(last_out)
+                                .saturating_add(last_cr)
+                                .saturating_add(last_cw);
+                            (total_tokens, tool_uses, last_error)
                         });
 
                         let (final_text, stop_reason) = match child_engine {
@@ -3134,7 +3837,9 @@ impl HarnessManager {
                                             inject_memory: false,
                                             handoff_prefix: None,
                                             steering_queue: child_live.steering_queue.clone(),
-                                            subagent_spawner: None,
+                                            subagent_spawner: nested_spawner,
+                                            allowed_tools,
+                                            system_prompt_override,
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -3146,6 +3851,15 @@ impl HarnessManager {
                             EngineKind::Runtime => {
                                 let engine =
                                     RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
+                                let extra_env =
+                                    mgr.claude_proxy_extra_env(&provider, Vec::new()).await;
+                                let (ext_cb, ext_subagent_task) = if can_spawn_children {
+                                    let (cb, task) =
+                                        mgr.spawn_external_subagent_router(child_live.clone());
+                                    (Some(cb), Some(task))
+                                } else {
+                                    (None, None)
+                                };
                                 let res = engine
                                     .run_turn(
                                         &cfg,
@@ -3158,38 +3872,60 @@ impl HarnessManager {
                                             effort: EffortLevel::Medium,
                                             permission_mode: child_mode,
                                             prompt,
-                                            system_prompt: build_runtime_system_prompt(
-                                                &mgr.store,
-                                                &cfg,
-                                                &parent.project_id,
-                                                &child_cwd,
-                                                mgr.paths.home(),
-                                                false,
-                                            ),
+                                            system_prompt: system_prompt_override,
                                             external_session_id: None,
-                                            extra_env: Vec::new(),
+                                            extra_env,
                                             attachments: Vec::new(),
                                             blirp_home: mgr.paths.home().to_path_buf(),
                                             steer: Some(child_live.runtime_steer.clone()),
+                                            external_subagent: ext_cb,
                                         },
                                         parent.gate.clone(),
                                         tx,
                                         child_cancel.clone(),
                                     )
                                     .await;
+                                if let Some(task) = ext_subagent_task {
+                                    let _ = task.await;
+                                }
+                                mgr.record_runtime_commands(
+                                    &provider,
+                                    &child_cwd,
+                                    res.discovered_commands,
+                                );
                                 (res.final_text, res.stop_reason)
                             }
                         };
-                        let _ = fwd_task.await;
+                        let (total_tokens, tool_uses, last_error) =
+                            fwd_task.await.unwrap_or((0, 0, None));
+                        child_live.finish_turn();
+                        child_live.flush_persisted_events().await;
 
                         let final_status = match stop_reason {
                             StopReason::Error => SessionStatus::Failed,
                             StopReason::Cancelled => SessionStatus::Detached,
                             _ => SessionStatus::Completed,
                         };
+                        let final_summary = match stop_reason {
+                            StopReason::Cancelled => {
+                                Some("Subagent was stopped by user.".to_string())
+                            }
+                            StopReason::Error => last_error.clone().or_else(|| {
+                                (!final_text.trim().is_empty())
+                                    .then(|| crate::runtimes::truncate_summary(&final_text, 16_000))
+                            }),
+                            _ => (!final_text.trim().is_empty())
+                                .then(|| crate::runtimes::truncate_summary(&final_text, 16_000)),
+                        };
                         let end_now = blirp_core::now_ms();
                         if let Ok(updated) = mgr.store.modify_session(&child_id, |s| {
                             s.status = final_status;
+                            if stop_reason == StopReason::Cancelled {
+                                s.stopped_by_user = true;
+                            }
+                            if let Some(ref sum) = final_summary {
+                                s.summary = Some(serde_json::Value::String(sum.clone()));
+                            }
                             s.ended_at = Some(end_now);
                             s.last_activity_at = end_now;
                         }) {
@@ -3199,12 +3935,14 @@ impl HarnessManager {
                             let rep = crate::hooks::run_hooks_detailed(
                                 &eff_hooks,
                                 blirp_core::config::HookEvent::SubagentStop,
-                                Some(&role),
+                                Some(&agent_type),
                                 &child_cwd,
                                 serde_json::json!({
                                     "parent_session_id": parent.session_id,
                                     "subagent_session_id": child_id,
-                                    "role": role,
+                                    "role": agent_type,
+                                    "agent_type": agent_type,
+                                    "description": description,
                                     "status": final_status.as_str(),
                                 }),
                             )
@@ -3218,6 +3956,14 @@ impl HarnessManager {
                             role: role_label,
                             status: final_status,
                             call_id: Some(call_id),
+                            description: Some(description.clone()),
+                            agent_type: Some(agent_type.clone()),
+                            model_id: Some(model.clone()),
+                            tokens_used: Some(total_tokens),
+                            tool_uses: Some(tool_uses),
+                            summary: final_summary.clone(),
+                            started_at: Some(now),
+                            ended_at: Some(end_now),
                         });
                         managed_child_guard.completed = true;
                         drop(managed_child_guard);
@@ -3226,7 +3972,7 @@ impl HarnessManager {
                         if run_in_background && !parent.session_cancel.is_cancelled() {
                             let summary_clip: String = final_text.chars().take(2000).collect();
                             let notice = format!(
-                                "[Background subagent `{role}` ({child_id}) finished with status {}]\n\n{}",
+                                "[Background subagent `{description}` ({child_id}) finished with status {}]\n\n{}",
                                 final_status.as_str(),
                                 if summary_clip.trim().is_empty() {
                                     "(no output)".to_string()
@@ -3238,14 +3984,11 @@ impl HarnessManager {
                         }
 
                         match stop_reason {
-                            StopReason::Error => Err(if final_text.trim().is_empty() {
-                                format!("subagent `{role}` failed")
-                            } else {
-                                final_text
-                            }),
-                            StopReason::Cancelled => {
-                                Err(format!("subagent `{role}` was cancelled"))
-                            }
+                            StopReason::Error => Err(last_error
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| (!final_text.trim().is_empty()).then_some(final_text))
+                                .unwrap_or_else(|| format!("subagent `{description}` failed"))),
+                            StopReason::Cancelled => Ok("Subagent was stopped by user.".into()),
                             _ => Ok(final_text),
                         }
                     }
@@ -3256,13 +3999,391 @@ impl HarnessManager {
                         let _ = run_child_fut.await;
                     });
                     Ok(format!(
-                        "Background subagent `{role}` started (session_id: {child_id}). It will report back automatically when complete."
+                        "Background subagent `{description}` started (session_id: {child_id}). It will report back automatically when complete."
                     ))
                 } else {
                     run_child_fut.await
                 }
             })
         })
+    }
+
+    /// Spawn an ordered async router that translates external runtime subagent
+    /// lifecycle actions (such as Claude Code `parent_tool_use_id` frames and
+    /// `system:task_*` notifications) into real child `Session` +
+    /// `LiveHarnessSession` rows.
+    ///
+    /// Actions are dispatched through a single unbounded channel drained in
+    /// strict FIFO order so `parse_claude_line` never blocks and `Finish`
+    /// awaits `child_live.flush_persisted_events()` before removing the child
+    /// from `mgr.sessions` and signaling `mark_closed()`.
+    pub(crate) fn spawn_external_subagent_router(
+        &self,
+        parent_live: Arc<LiveHarnessSession>,
+    ) -> (
+        crate::runtimes::ExternalSubagentCallback,
+        tokio::task::JoinHandle<()>,
+    ) {
+        struct ExternalChildTrack {
+            child_id: String,
+            child_live: Arc<LiveHarnessSession>,
+            description: String,
+            agent_type: String,
+            role_label: String,
+            model_id: Option<String>,
+            started_at: i64,
+            tokens_used: i64,
+            tool_uses: u32,
+            finished: bool,
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<crate::runtimes::ExternalSubagentAction>();
+        let callback: crate::runtimes::ExternalSubagentCallback = Arc::new(move |action| {
+            let _ = tx.send(action);
+        });
+
+        let mgr = self.clone();
+        let handle = tokio::spawn(async move {
+            use crate::runtimes::ExternalSubagentAction;
+
+            let mut tracked: HashMap<String, ExternalChildTrack> = HashMap::new();
+
+            while let Some(action) = rx.recv().await {
+                match action {
+                    ExternalSubagentAction::Start {
+                        call_id,
+                        description,
+                        agent_type,
+                        prompt,
+                        model_id,
+                    } => {
+                        if tracked.contains_key(&call_id) {
+                            continue;
+                        }
+                        let Ok(Some(parent_session)) =
+                            mgr.store.get_session(&parent_live.session_id)
+                        else {
+                            continue;
+                        };
+                        let agent_type =
+                            crate::tools::normalize_agent_type(&agent_type).to_string();
+                        let description = if description.trim().is_empty() {
+                            agent_type.clone()
+                        } else {
+                            description.trim().to_string()
+                        };
+                        let provider = parent_session
+                            .provider_id
+                            .clone()
+                            .unwrap_or_else(|| "claude_code".into());
+                        let eff_model = model_id
+                            .filter(|m| !m.trim().is_empty())
+                            .or_else(|| parent_session.model_id.clone());
+                        let ctx_limit = eff_model
+                            .as_deref()
+                            .map(|m| crate::catalog::infer_context_limit(&provider, m))
+                            .filter(|&n| n > 0)
+                            .unwrap_or(parent_session.context_limit);
+                        let child_id = blirp_core::new_id();
+                        let now = blirp_core::now_ms();
+                        let child_session = Session {
+                            id: child_id.clone(),
+                            project_id: parent_session.project_id.clone(),
+                            machine_id: parent_session.machine_id.clone(),
+                            agent: format!("subagent:{agent_type}"),
+                            agent_session_id: None,
+                            origin: SessionOrigin::External,
+                            cwd: parent_session.cwd.clone(),
+                            title: Some(description.clone()),
+                            status: SessionStatus::Working,
+                            branch: parent_session.branch.clone(),
+                            worktree: parent_session.worktree.clone(),
+                            transcript_path: None,
+                            started_at: now,
+                            ended_at: None,
+                            last_activity_at: now,
+                            exit_code: None,
+                            summary: None,
+                            distilled_through_seq: -1,
+                            tokens_in: 0,
+                            tokens_out: 0,
+                            cost_usd: 0.0,
+                            parent_session_id: Some(parent_live.session_id.clone()),
+                            stopped_by_user: false,
+                            title_updated_at: 0,
+                            project_updated_at: 0,
+                            compacted_at: None,
+                            context_near_full_at: None,
+                            engine_kind: EngineKind::Runtime,
+                            provider_id: Some(provider.clone()),
+                            model_id: eff_model.clone(),
+                            effort: parent_session.effort,
+                            permission_mode: parent_session.permission_mode,
+                            context_used: 0,
+                            context_limit: ctx_limit,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            spawned_by_tool_call_id: Some(call_id.clone()),
+                            agent_type: Some(agent_type.clone()),
+                        };
+                        if let Err(e) = mgr.store.insert_session(&child_session) {
+                            tracing::warn!(error = %e, %call_id, "failed to insert external subagent child session");
+                            continue;
+                        }
+                        mgr.notify_session_updated(&child_session);
+
+                        let child_live = Arc::new(LiveHarnessSession::new_managed_child(
+                            &mgr.store,
+                            &child_session,
+                            parent_live.cwd.clone(),
+                            parent_live.session_cancel.child_token(),
+                            parent_live.gate.clone(),
+                        ));
+                        {
+                            let mut map =
+                                mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
+                            map.insert(child_id.clone(), child_live.clone());
+                        }
+                        if !prompt.trim().is_empty() {
+                            child_live.emit(HarnessEvent::UserMessage {
+                                turn_id: format!("sub-{call_id}"),
+                                turn_seq: Some(0),
+                                text: prompt,
+                                attachments: Vec::new(),
+                            });
+                        }
+                        {
+                            let mut st = parent_live
+                                .state
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            st.subagent_ids.push(child_id.clone());
+                        }
+                        let role_label = match &eff_model {
+                            Some(m) => format!("{agent_type} ({provider}/{m})"),
+                            None => format!("{agent_type} ({provider})"),
+                        };
+                        parent_live.emit(HarnessEvent::SubagentSpawned {
+                            child_session_id: child_id.clone(),
+                            role: role_label.clone(),
+                            status: SessionStatus::Working,
+                            call_id: Some(call_id.clone()),
+                            description: Some(description.clone()),
+                            agent_type: Some(agent_type.clone()),
+                            model_id: eff_model.clone(),
+                            tokens_used: Some(0),
+                            tool_uses: Some(0),
+                            summary: None,
+                            started_at: Some(now),
+                            ended_at: None,
+                        });
+
+                        tracked.insert(
+                            call_id,
+                            ExternalChildTrack {
+                                child_id,
+                                child_live,
+                                description,
+                                agent_type,
+                                role_label,
+                                model_id: eff_model,
+                                started_at: now,
+                                tokens_used: 0,
+                                tool_uses: 0,
+                                finished: false,
+                            },
+                        );
+                    }
+                    ExternalSubagentAction::Event { call_id, event } => {
+                        let Some(track) = tracked.get_mut(&call_id) else {
+                            continue;
+                        };
+                        if matches!(event, HarnessEvent::ToolCallStarted { .. }) {
+                            track.tool_uses = track.tool_uses.saturating_add(1);
+                        }
+                        if let HarnessEvent::UsageUpdated {
+                            tokens_in,
+                            tokens_out,
+                            cache_read,
+                            cache_write,
+                            context_used,
+                            context_limit,
+                            cost_usd,
+                            ..
+                        } = &event
+                        {
+                            let total = tokens_in
+                                .saturating_add(*tokens_out)
+                                .saturating_add(*cache_read)
+                                .saturating_add(*cache_write);
+                            track.tokens_used = track.tokens_used.max(total);
+                            let _ = mgr.store.modify_session(&track.child_id, |s| {
+                                s.tokens_in = *tokens_in;
+                                s.tokens_out = *tokens_out;
+                                s.cache_read_tokens = *cache_read;
+                                s.cache_write_tokens = *cache_write;
+                                if *context_used > 0 {
+                                    s.context_used = *context_used;
+                                }
+                                if *context_limit > 0 {
+                                    s.context_limit = *context_limit;
+                                }
+                                if *cost_usd > 0.0 {
+                                    s.cost_usd = *cost_usd;
+                                }
+                                s.last_activity_at = blirp_core::now_ms();
+                            });
+                        }
+                        track.child_live.emit(event);
+                    }
+                    ExternalSubagentAction::Progress {
+                        call_id,
+                        tokens_used,
+                        tool_uses,
+                    } => {
+                        let Some(track) = tracked.get_mut(&call_id) else {
+                            continue;
+                        };
+                        if track.finished {
+                            continue;
+                        }
+                        if let Some(tok) = tokens_used {
+                            track.tokens_used = track.tokens_used.max(tok);
+                        }
+                        if let Some(uses) = tool_uses {
+                            track.tool_uses = track.tool_uses.max(uses);
+                        }
+                        parent_live.emit(HarnessEvent::SubagentSpawned {
+                            child_session_id: track.child_id.clone(),
+                            role: track.role_label.clone(),
+                            status: SessionStatus::Working,
+                            call_id: Some(call_id),
+                            description: Some(track.description.clone()),
+                            agent_type: Some(track.agent_type.clone()),
+                            model_id: track.model_id.clone(),
+                            tokens_used: Some(track.tokens_used),
+                            tool_uses: Some(track.tool_uses),
+                            summary: None,
+                            started_at: Some(track.started_at),
+                            ended_at: None,
+                        });
+                    }
+                    ExternalSubagentAction::Finish {
+                        call_id,
+                        status,
+                        summary,
+                        tokens_used,
+                        tool_uses,
+                    } => {
+                        let Some(track) = tracked.get_mut(&call_id) else {
+                            continue;
+                        };
+                        if track.finished {
+                            continue;
+                        }
+                        track.finished = true;
+                        if let Some(tok) = tokens_used {
+                            track.tokens_used = track.tokens_used.max(tok);
+                        }
+                        if let Some(uses) = tool_uses {
+                            track.tool_uses = track.tool_uses.max(uses);
+                        }
+                        let end_now = blirp_core::now_ms();
+                        let stop_reason = match status {
+                            SessionStatus::Failed => StopReason::Error,
+                            SessionStatus::Detached => StopReason::Cancelled,
+                            _ => StopReason::EndTurn,
+                        };
+                        track.child_live.emit(HarnessEvent::TurnFinished {
+                            turn_id: format!("sub-{call_id}"),
+                            stop_reason,
+                            duration_ms: end_now.saturating_sub(track.started_at).max(0),
+                        });
+                        track.child_live.finish_turn();
+                        track.child_live.flush_persisted_events().await;
+                        if let Ok(updated) = mgr.store.modify_session(&track.child_id, |s| {
+                            s.status = status;
+                            if status == SessionStatus::Detached {
+                                s.stopped_by_user = true;
+                            }
+                            if let Some(ref sum) = summary {
+                                s.summary = Some(serde_json::Value::String(sum.clone()));
+                            }
+                            s.ended_at = Some(end_now);
+                            s.last_activity_at = end_now;
+                        }) {
+                            mgr.notify_session_updated(&updated);
+                        }
+                        {
+                            let mut map =
+                                mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
+                            map.remove(&track.child_id);
+                        }
+                        track.child_live.mark_closed();
+                        parent_live.emit(HarnessEvent::SubagentSpawned {
+                            child_session_id: track.child_id.clone(),
+                            role: track.role_label.clone(),
+                            status,
+                            call_id: Some(call_id),
+                            description: Some(track.description.clone()),
+                            agent_type: Some(track.agent_type.clone()),
+                            model_id: track.model_id.clone(),
+                            tokens_used: Some(track.tokens_used),
+                            tool_uses: Some(track.tool_uses),
+                            summary,
+                            started_at: Some(track.started_at),
+                            ended_at: Some(end_now),
+                        });
+                    }
+                }
+            }
+
+            // Safety net: finalize any external child that was still open when the
+            // parent turn ended abnormally without emitting `Finish`.
+            for (call_id, mut track) in tracked {
+                if track.finished {
+                    continue;
+                }
+                track.finished = true;
+                let end_now = blirp_core::now_ms();
+                track.child_live.emit(HarnessEvent::TurnFinished {
+                    turn_id: format!("sub-{call_id}"),
+                    stop_reason: StopReason::Cancelled,
+                    duration_ms: end_now.saturating_sub(track.started_at).max(0),
+                });
+                track.child_live.finish_turn();
+                track.child_live.flush_persisted_events().await;
+                if let Ok(updated) = mgr.store.modify_session(&track.child_id, |s| {
+                    s.status = SessionStatus::Detached;
+                    s.stopped_by_user = true;
+                    s.ended_at = Some(end_now);
+                    s.last_activity_at = end_now;
+                }) {
+                    mgr.notify_session_updated(&updated);
+                }
+                {
+                    let mut map = mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
+                    map.remove(&track.child_id);
+                }
+                track.child_live.mark_closed();
+                parent_live.emit(HarnessEvent::SubagentSpawned {
+                    child_session_id: track.child_id,
+                    role: track.role_label,
+                    status: SessionStatus::Detached,
+                    call_id: Some(call_id),
+                    description: Some(track.description),
+                    agent_type: Some(track.agent_type),
+                    model_id: track.model_id,
+                    tokens_used: Some(track.tokens_used),
+                    tool_uses: Some(track.tool_uses),
+                    summary: None,
+                    started_at: Some(track.started_at),
+                    ended_at: Some(end_now),
+                });
+            }
+        });
+
+        (callback, handle)
     }
 
     fn notify_session_updated(&self, session: &Session) {
@@ -3277,12 +4398,23 @@ impl HarnessManager {
 fn build_runtime_system_prompt(
     store: &Store,
     config: &Config,
+    session_id: &str,
     project_id: &str,
     cwd: &Path,
     blirp_home: &Path,
     inject_memory: bool,
 ) -> Option<String> {
     let mut sections = Vec::new();
+    if let Some(rules) =
+        crate::harness_rules::render_runtime_rules_section(config, cwd, Some(blirp_home))
+    {
+        sections.push(rules);
+    }
+    if let Ok(board) = store.get_harness_board(session_id)
+        && let Some(reminder) = crate::context::render_board_reminder(&board)
+    {
+        sections.push(reminder);
+    }
     if inject_memory && let Some(mem_block) = render_project_memory_block(store, config, project_id)
     {
         sections.push(mem_block);
@@ -3387,6 +4519,8 @@ mod tests {
             context_limit: 200_000,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         }
     }
 
@@ -3633,9 +4767,11 @@ mod tests {
             "anthropic",
             "claude-sonnet-4-6",
             CancellationToken::new(),
+            0,
         );
         let res1 = (spawner)(SubagentRequest {
-            role: "worker".into(),
+            description: "Worker task".into(),
+            agent_type: "coder".into(),
             prompt: "test ceiling".into(),
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
@@ -3647,7 +4783,7 @@ mod tests {
         .await;
         assert!(
             res1.is_err(),
-            "failed subagent must return Err to spawn_subagent, got {res1:?}"
+            "failed subagent must return Err to spawn_agent, got {res1:?}"
         );
         assert_eq!(live.state.lock().unwrap().active_subagents, 0);
         let child_id = {
@@ -3657,13 +4793,24 @@ mod tests {
         let child_sess = store.get_session(&child_id).unwrap().unwrap();
         assert_eq!(child_sess.permission_mode, Some(PermissionMode::Ask));
         assert_eq!(child_sess.status, SessionStatus::Failed);
+        assert_eq!(
+            child_sess.spawned_by_tool_call_id.as_deref(),
+            Some("call-sub-1")
+        );
+        assert_eq!(child_sess.agent_type.as_deref(), Some("coder"));
 
         let cancel_tok = CancellationToken::new();
         cancel_tok.cancel();
-        let cancelled_spawner =
-            mgr.make_subagent_spawner(live.clone(), "anthropic", "claude-sonnet-4-6", cancel_tok);
+        let cancelled_spawner = mgr.make_subagent_spawner(
+            live.clone(),
+            "anthropic",
+            "claude-sonnet-4-6",
+            cancel_tok,
+            0,
+        );
         let res_cancelled = (cancelled_spawner)(SubagentRequest {
-            role: "cancelled-worker".into(),
+            description: "Cancelled worker".into(),
+            agent_type: "general".into(),
             prompt: "test cancel".into(),
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
@@ -3673,13 +4820,18 @@ mod tests {
             call_id: "call-sub-2".into(),
         })
         .await;
-        assert_eq!(
-            res_cancelled.unwrap_err(),
-            "subagent `cancelled-worker` was cancelled"
-        );
+        assert_eq!(res_cancelled.unwrap(), "Subagent was stopped by user.");
+        let cancelled_child_id = {
+            let st = live.state.lock().unwrap();
+            st.subagent_ids[1].clone()
+        };
+        let cancelled_sess = store.get_session(&cancelled_child_id).unwrap().unwrap();
+        assert_eq!(cancelled_sess.status, SessionStatus::Detached);
+        assert!(cancelled_sess.stopped_by_user);
 
         let _ = (spawner)(SubagentRequest {
-            role: "reviewer".into(),
+            description: "Reviewer task".into(),
+            agent_type: "reviewer".into(),
             prompt: "test stricter".into(),
             provider_id: Some("anthropic".into()),
             model_id: Some("claude-sonnet-4-6".into()),
@@ -4312,13 +5464,30 @@ mod tests {
             "CancelSubagent must not stop a live continue_from/fork session"
         );
 
-        // An unmanaged session with agent = "subagent:worker" must also not be stopped.
+        // ensure_live_session refuses to resume managed subagent child rows.
         let mut unmanaged_sub = make_session(&project.id, &work, PermissionMode::Plan);
         unmanaged_sub.agent = "subagent:worker".into();
         unmanaged_sub.origin = SessionOrigin::Blirp;
         unmanaged_sub.parent_session_id = Some(parent.id.clone());
         store.insert_session(&unmanaged_sub).unwrap();
-        let unmanaged_live = mgr.ensure_live_session(&unmanaged_sub.id).unwrap();
+        assert!(matches!(
+            mgr.ensure_live_session(&unmanaged_sub.id),
+            Err(AgentError::Invalid(_))
+        ));
+
+        // Even if an unmanaged LiveHarnessSession (managed_by_parent = false) is
+        // present in `mgr.sessions`, CancelSubagent must still not stop it.
+        let unmanaged_live = Arc::new(LiveHarnessSession::new(
+            &store,
+            &unmanaged_sub,
+            work.clone(),
+            false,
+            None,
+        ));
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(unmanaged_sub.id.clone(), unmanaged_live.clone());
         assert!(!unmanaged_live.managed_by_parent);
 
         mgr.handle_client_message(
@@ -4399,6 +5568,8 @@ mod tests {
             CancellationToken::new(),
             parent_live.gate.clone(),
         ));
+        let aborted_closed = aborted_live.subscribe_closed();
+        assert!(!*aborted_closed.borrow());
         mgr.sessions
             .write()
             .unwrap()
@@ -4412,14 +5583,20 @@ mod tests {
                 store: store.clone(),
                 parent: parent_live.clone(),
                 role_label: "worker (anthropic/claude-sonnet-4-6)".into(),
+                description: "Worker task".into(),
+                agent_type: "general".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                started_at: child_aborted.started_at,
                 call_id: "call-abort-1".into(),
                 server_events: mgr.server_events.clone(),
             };
         }
 
+        assert!(*aborted_closed.borrow());
         assert!(mgr.get_live(&child_aborted.id).is_none());
         let stored_aborted = store.get_session(&child_aborted.id).unwrap().unwrap();
         assert_eq!(stored_aborted.status, SessionStatus::Detached);
+        assert!(stored_aborted.stopped_by_user);
         assert!(stored_aborted.ended_at.is_some());
 
         let srv_ev = server_rx.try_recv().unwrap();
@@ -4430,15 +5607,25 @@ mod tests {
         ));
 
         let parent_ev = parent_rx.try_recv().unwrap();
-        assert_eq!(
+        assert!(matches!(
             parent_ev.event,
             HarnessEvent::SubagentSpawned {
-                child_session_id: child_aborted.id.clone(),
-                role: "worker (anthropic/claude-sonnet-4-6)".into(),
+                ref child_session_id,
+                ref role,
                 status: SessionStatus::Detached,
-                call_id: Some("call-abort-1".into()),
-            }
-        );
+                ref call_id,
+                ref description,
+                ref agent_type,
+                ref model_id,
+                ended_at: Some(_),
+                ..
+            } if child_session_id == &child_aborted.id
+                && role == "worker (anthropic/claude-sonnet-4-6)"
+                && call_id.as_deref() == Some("call-abort-1")
+                && description.as_deref() == Some("Worker task")
+                && agent_type.as_deref() == Some("general")
+                && model_id.as_deref() == Some("claude-sonnet-4-6")
+        ));
 
         // 2. Normal completion (completed = true) removes child from live sessions without
         //    overwriting Completed status or emitting a duplicate SubagentSpawned event.
@@ -4455,6 +5642,8 @@ mod tests {
             CancellationToken::new(),
             parent_live.gate.clone(),
         ));
+        let done_closed = done_live.subscribe_closed();
+        assert!(!*done_closed.borrow());
         mgr.sessions
             .write()
             .unwrap()
@@ -4468,12 +5657,17 @@ mod tests {
                 store: store.clone(),
                 parent: parent_live.clone(),
                 role_label: "worker (anthropic/claude-sonnet-4-6)".into(),
+                description: "Done task".into(),
+                agent_type: "general".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                started_at: child_done.started_at,
                 call_id: "call-done-1".into(),
                 server_events: mgr.server_events.clone(),
             };
             guard.completed = true;
         }
 
+        assert!(*done_closed.borrow());
         assert!(mgr.get_live(&child_done.id).is_none());
         let stored_done = store.get_session(&child_done.id).unwrap().unwrap();
         assert_eq!(stored_done.status, SessionStatus::Completed);
@@ -4621,5 +5815,1180 @@ mod tests {
             user_events[1].meta.as_ref().unwrap()["turn_seq"],
             serde_json::json!(turns[1].turn_seq)
         );
+    }
+
+    #[test]
+    fn runtime_commands_are_scoped_by_provider_and_cwd() {
+        let (dir, _paths, _store, work_a, mgr) = make_manager();
+        let work_b = dir.path().join("work_b");
+        std::fs::create_dir_all(&work_b).unwrap();
+
+        let cmd_a = CustomCommandItem {
+            name: "/alpha".into(),
+            description: "Repo A command".into(),
+            source: "cli:claude".into(),
+            prompt: "/alpha $ARGUMENTS".into(),
+        };
+        let cmd_b = CustomCommandItem {
+            name: "/beta".into(),
+            description: "Repo B command".into(),
+            source: "cli:claude".into(),
+            prompt: "/beta $ARGUMENTS".into(),
+        };
+
+        mgr.record_runtime_commands("claude_code", &work_a, vec![cmd_a.clone()]);
+        mgr.record_runtime_commands("claude_code", &work_b, vec![cmd_b.clone()]);
+
+        assert_eq!(
+            mgr.runtime_commands_for_session("claude_code", &work_a),
+            vec![cmd_a]
+        );
+        assert_eq!(
+            mgr.runtime_commands_for_session("claude_code", &work_b),
+            vec![cmd_b]
+        );
+        assert!(
+            mgr.runtime_commands_for_session("codex", &work_a)
+                .is_empty()
+        );
+    }
+
+    fn sse_text_response(text: &str, input_tokens: i64, output_tokens: i64) -> String {
+        let escaped = serde_json::to_string(text).unwrap();
+        format!(
+            "event: message_start\n\
+             data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}}}}\n\n\
+             event: content_block_start\n\
+             data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{escaped}}}}}\n\n\
+             event: content_block_stop\n\
+             data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+             event: message_delta\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tokens}}}}}\n\n\
+             event: message_stop\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    }
+
+    fn sse_tool_calls_response(
+        calls: &[(&str, &str, serde_json::Value)],
+        input_tokens: i64,
+        output_tokens: i64,
+    ) -> String {
+        let mut out = format!(
+            "event: message_start\n\
+             data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":{input_tokens},\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}}}}\n\n"
+        );
+        for (idx, (id, name, input)) in calls.iter().enumerate() {
+            let input_str = serde_json::to_string(input).unwrap();
+            let partial_json = serde_json::to_string(&input_str).unwrap();
+            out.push_str(&format!(
+                "event: content_block_start\n\
+                 data: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n\
+                 event: content_block_delta\n\
+                 data: {{\"type\":\"content_block_delta\",\"index\":{idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial_json}}}}}\n\n\
+                 event: content_block_stop\n\
+                 data: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
+            ));
+        }
+        out.push_str(&format!(
+            "event: message_delta\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":{output_tokens}}}}}\n\n\
+             event: message_stop\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        ));
+        out
+    }
+
+    fn setup_mock_anthropic_manager(
+        addr: std::net::SocketAddr,
+    ) -> (
+        tempfile::TempDir,
+        Paths,
+        Arc<Store>,
+        PathBuf,
+        HarnessManager,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        blirp_core::secrets::store_provider_secret(
+            &paths,
+            "anthropic",
+            &blirp_core::secrets::ProviderSecretPayload {
+                api_key: Some("sk-ant-test-key-12345678".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "anthropic".into(),
+            blirp_core::config::ProviderConfig {
+                enabled: true,
+                base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        );
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let mgr = HarnessManager::new(paths.clone(), store.clone(), cfg, None).unwrap();
+        (dir, paths, store, work, mgr)
+    }
+
+    async fn wait_for_turn_finished(
+        rx: &mut broadcast::Receiver<SequencedHarnessEvent>,
+    ) -> StopReason {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let HarnessEvent::TurnFinished { stop_reason, .. } = ev.event {
+                            return stop_reason;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("broadcast channel closed before TurnFinished");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for TurnFinished")
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_research_isolation_and_rollup() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+
+        #[derive(Clone, Default)]
+        struct CaptureState {
+            parent_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+            child_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+        }
+
+        let state = CaptureState::default();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(st): State<CaptureState>, body: String| async move {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let sys_str = parsed
+                        .get("system")
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default();
+                    let is_research_child = sys_str.contains("read-only codebase researcher");
+                    let sse = if is_research_child {
+                        let step = {
+                            let mut v = st.child_bodies.lock().unwrap();
+                            v.push(parsed);
+                            v.len() - 1
+                        };
+                        if step == 0 {
+                            // Try both allowed `read_file` and disallowed `write_file`.
+                            sse_tool_calls_response(
+                                &[
+                                    (
+                                        "toolu_child_read",
+                                        "read_file",
+                                        serde_json::json!({ "path": "note.txt" }),
+                                    ),
+                                    (
+                                        "toolu_child_write",
+                                        "write_file",
+                                        serde_json::json!({ "path": "hack.txt", "content": "nope" }),
+                                    ),
+                                ],
+                                400,
+                                60,
+                            )
+                        } else {
+                            sse_text_response("Summary: note contains SECRET_LINE_42.", 500, 40)
+                        }
+                    } else {
+                        let step = {
+                            let mut v = st.parent_bodies.lock().unwrap();
+                            v.push(parsed);
+                            v.len() - 1
+                        };
+                        if step == 0 {
+                            sse_tool_calls_response(
+                                &[(
+                                    "toolu_spawn_1",
+                                    "spawn_agent",
+                                    serde_json::json!({
+                                        "description": "Inspect note file",
+                                        "agent_type": "research",
+                                        "prompt": "Read note.txt and summarize SECRET_LINE_42."
+                                    }),
+                                )],
+                                100,
+                                30,
+                            )
+                        } else {
+                            sse_text_response("Parent done: SECRET_LINE_42 verified.", 150, 20)
+                        }
+                    };
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, _paths, store, work, mgr) = setup_mock_anthropic_manager(addr);
+        std::fs::write(
+            work.join("note.txt"),
+            "SECRET_LINE_42\nRAW_EXTRA_LINE_NEVER_IN_PARENT\n",
+        )
+        .unwrap();
+
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::Bypass);
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        parent_live.enqueue_prompt(
+            "PARENT_SECRET_CONTEXT_DO_NOT_LEAK: please inspect note.txt via research agent".into(),
+            Vec::new(),
+            PromptQueueMode::Queue,
+        );
+        let stop_reason = wait_for_turn_finished(&mut parent_rx).await;
+        assert_eq!(stop_reason, StopReason::EndTurn);
+        parent_live.flush_persisted_events().await;
+
+        // 1. Exactly 1 child session exists with expected metadata and Plan mode.
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 1);
+        let child = &children[0];
+        assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(
+            child.spawned_by_tool_call_id.as_deref(),
+            Some("toolu_spawn_1")
+        );
+        assert_eq!(child.agent_type.as_deref(), Some("research"));
+        assert_eq!(child.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(child.status, SessionStatus::Completed);
+        assert_eq!(child.title.as_deref(), Some("Inspect note file"));
+
+        // 2. Child had fresh isolated history (no parent prompt) and read-only tools only.
+        {
+            let child_reqs = state.child_bodies.lock().unwrap();
+            assert_eq!(child_reqs.len(), 2);
+            let first_child_str = child_reqs[0].to_string();
+            assert!(!first_child_str.contains("PARENT_SECRET_CONTEXT_DO_NOT_LEAK"));
+            let child_tool_names: Vec<&str> = child_reqs[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert!(child_tool_names.contains(&"read_file"));
+            assert!(child_tool_names.contains(&"glob"));
+            assert!(child_tool_names.contains(&"grep"));
+            assert!(!child_tool_names.contains(&"edit_file"));
+            assert!(!child_tool_names.contains(&"write_file"));
+            assert!(!child_tool_names.contains(&"run_shell"));
+            // Attempted write_file was rejected and never created hack.txt.
+            assert!(!work.join("hack.txt").exists());
+            assert!(
+                child_reqs[1]
+                    .to_string()
+                    .contains("not allowed for this agent type")
+            );
+        }
+
+        // 3. Parent has 0 read_file calls and canonical turns only hold child's final summary,
+        //    never the raw note.txt contents.
+        let parent_turns = store.list_harness_turns(&parent.id).unwrap();
+        let parent_turns_concat: String = parent_turns
+            .iter()
+            .map(|t| t.canonical_json.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parent_turns_concat.contains("Summary: note contains SECRET_LINE_42."));
+        assert!(!parent_turns_concat.contains("RAW_EXTRA_LINE_NEVER_IN_PARENT"));
+        assert!(!parent_turns_concat.contains("\"read_file\""));
+
+        // 4. Child events persisted live in `harness_events` with `session_id == child.id`.
+        let child_events = store.list_harness_events(&child.id).unwrap();
+        assert!(!child_events.is_empty());
+        assert!(child_events.iter().all(|e| e.session_id == child.id));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ToolCallStarted { name, .. } if name == "read_file"
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TextDelta { text, .. } if text.contains("SECRET_LINE_42")
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        )));
+
+        // 5. Child tokens & cost rolled up into parent without overwriting parent's context_used.
+        let updated_parent = store.get_session(&parent.id).unwrap().unwrap();
+        // Parent own: 100 + 150 = 250 in, 30 + 20 = 50 out. Child: 400 + 500 = 900 in, 60 + 40 = 100 out.
+        assert_eq!(updated_parent.tokens_in, 1_150);
+        assert_eq!(updated_parent.tokens_out, 150);
+        assert!(updated_parent.cost_usd > 0.0);
+        assert_eq!(updated_parent.context_used, 150);
+
+        // 6. Completed child transcript stays read-only (SendPrompt refused).
+        let ro_err = mgr
+            .handle_client_message(
+                &child.id,
+                HarnessClientMessage::SendPrompt {
+                    text: "wake up".into(),
+                    attachments: Vec::new(),
+                    mode: PromptQueueMode::Steer,
+                },
+            )
+            .await;
+        assert!(ro_err.is_err());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_parallel_three_run_concurrently() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct ParallelState {
+            parent_step: Arc<AtomicUsize>,
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+
+        let state = ParallelState {
+            parent_step: Arc::new(AtomicUsize::new(0)),
+            barrier: Arc::new(tokio::sync::Barrier::new(3)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(st): State<ParallelState>, body: String| async move {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let sys = parsed
+                        .get("system")
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_default();
+                    let is_child = sys.contains("child agent");
+                    let sse = if is_child {
+                        // All 3 children MUST arrive concurrently or this times out!
+                        tokio::time::timeout(Duration::from_secs(5), st.barrier.wait())
+                            .await
+                            .expect("expected 3 subagents to execute concurrently");
+                        sse_text_response("parallel worker ok", 50, 10)
+                    } else {
+                        let step = st.parent_step.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            sse_tool_calls_response(
+                                &[
+                                    (
+                                        "toolu_p1",
+                                        "spawn_agent",
+                                        serde_json::json!({
+                                            "description": "Worker 1",
+                                            "agent_type": "research",
+                                            "prompt": "Task 1"
+                                        }),
+                                    ),
+                                    (
+                                        "toolu_p2",
+                                        "spawn_agent",
+                                        serde_json::json!({
+                                            "description": "Worker 2",
+                                            "agent_type": "research",
+                                            "prompt": "Task 2"
+                                        }),
+                                    ),
+                                    (
+                                        "toolu_p3",
+                                        "spawn_agent",
+                                        serde_json::json!({
+                                            "description": "Worker 3",
+                                            "agent_type": "research",
+                                            "prompt": "Task 3"
+                                        }),
+                                    ),
+                                ],
+                                100,
+                                40,
+                            )
+                        } else {
+                            sse_text_response("All 3 finished.", 120, 15)
+                        }
+                    };
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, _paths, store, work, mgr) = setup_mock_anthropic_manager(addr);
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::Bypass);
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        parent_live.enqueue_prompt("Run 3 agents".into(), Vec::new(), PromptQueueMode::Queue);
+        assert_eq!(
+            wait_for_turn_finished(&mut parent_rx).await,
+            StopReason::EndTurn
+        );
+
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 3);
+        let ids: HashSet<&str> = children.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(
+            children
+                .iter()
+                .all(|c| c.status == SessionStatus::Completed)
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_steer_child_without_interrupting_parent() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct SteerChildState {
+            parent_step: Arc<AtomicUsize>,
+            child_step: Arc<AtomicUsize>,
+            child_entered: Arc<Notify>,
+            release_child: Arc<Notify>,
+            child_second_body: Arc<Mutex<Option<String>>>,
+        }
+
+        let state = SteerChildState {
+            parent_step: Arc::new(AtomicUsize::new(0)),
+            child_step: Arc::new(AtomicUsize::new(0)),
+            child_entered: Arc::new(Notify::new()),
+            release_child: Arc::new(Notify::new()),
+            child_second_body: Arc::new(Mutex::new(None)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(
+                    |State(st): State<SteerChildState>, body: String| async move {
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let sys = parsed
+                            .get("system")
+                            .map(serde_json::Value::to_string)
+                            .unwrap_or_default();
+                        let is_child = sys.contains("child agent");
+                        let sse = if is_child {
+                            let step = st.child_step.fetch_add(1, Ordering::SeqCst);
+                            if step == 0 {
+                                st.child_entered.notify_one();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    st.release_child.notified(),
+                                )
+                                .await;
+                                sse_text_response("initial child answer", 60, 15)
+                            } else {
+                                *st.child_second_body.lock().unwrap() = Some(body);
+                                sse_text_response(
+                                    "steered child answer with steered-token-99",
+                                    80,
+                                    20,
+                                )
+                            }
+                        } else {
+                            let step = st.parent_step.fetch_add(1, Ordering::SeqCst);
+                            if step == 0 {
+                                sse_tool_calls_response(
+                                    &[(
+                                        "toolu_steer_1",
+                                        "spawn_agent",
+                                        serde_json::json!({
+                                            "description": "Steerable worker",
+                                            "agent_type": "coder",
+                                            "prompt": "Do work"
+                                        }),
+                                    )],
+                                    90,
+                                    20,
+                                )
+                            } else {
+                                sse_text_response("Parent got steered result.", 110, 15)
+                            }
+                        };
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, _paths, store, work, mgr) = setup_mock_anthropic_manager(addr);
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::Bypass);
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        parent_live.enqueue_prompt("Delegate task".into(), Vec::new(), PromptQueueMode::Queue);
+
+        // Wait until child has started its first provider call.
+        tokio::time::timeout(Duration::from_secs(5), state.child_entered.notified())
+            .await
+            .expect("child should enter mock server");
+
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 1);
+        let child_id = children[0].id.clone();
+
+        // Steer the running child via its own WS SendPrompt without touching parent.
+        mgr.handle_client_message(
+            &child_id,
+            HarnessClientMessage::SendPrompt {
+                text: "Also include steered-token-99".into(),
+                attachments: Vec::new(),
+                mode: PromptQueueMode::Queue,
+            },
+        )
+        .await
+        .unwrap();
+
+        state.release_child.notify_one();
+
+        assert_eq!(
+            wait_for_turn_finished(&mut parent_rx).await,
+            StopReason::EndTurn
+        );
+        parent_live.flush_persisted_events().await;
+
+        // Child saw the steering prompt on its second step.
+        let second_body = state
+            .child_second_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child should run second step for steer message");
+        assert!(second_body.contains("Also include steered-token-99"));
+
+        // Child's persisted events contain the live UserMessage steer.
+        let child_events = store.list_harness_events(&child_id).unwrap();
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::UserMessage { text, .. } if text == "Also include steered-token-99"
+        )));
+
+        // Parent transcript was NOT polluted with the child steer UserMessage, and parent received final steered answer.
+        let parent_events = store.list_harness_events(&parent.id).unwrap();
+        assert!(!parent_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::UserMessage { text, .. } if text.contains("steered-token-99")
+        )));
+        let parent_turns = store.list_harness_turns(&parent.id).unwrap();
+        assert!(parent_turns.iter().any(|t| {
+            t.canonical_json
+                .contains("steered child answer with steered-token-99")
+        }));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_stop_single_child_parent_continues() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct StopChildState {
+            parent_step: Arc<AtomicUsize>,
+            slow_entered: Arc<Notify>,
+            parent_second_body: Arc<Mutex<Option<String>>>,
+        }
+
+        let state = StopChildState {
+            parent_step: Arc::new(AtomicUsize::new(0)),
+            slow_entered: Arc::new(Notify::new()),
+            parent_second_body: Arc::new(Mutex::new(None)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(
+                    |State(st): State<StopChildState>, body: String| async move {
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let sys = parsed
+                            .get("system")
+                            .map(serde_json::Value::to_string)
+                            .unwrap_or_default();
+                        let is_child = sys.contains("child agent");
+                        let sse = if is_child {
+                            if body.contains("SLOW_CHILD_MARKER") {
+                                st.slow_entered.notify_one();
+                                // Wait long enough for the test to stop only this child.
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                sse_text_response("should have been stopped", 10, 5)
+                            } else {
+                                sse_text_response("FAST_CHILD_OK", 40, 10)
+                            }
+                        } else {
+                            let step = st.parent_step.fetch_add(1, Ordering::SeqCst);
+                            if step == 0 {
+                                sse_tool_calls_response(
+                                    &[
+                                        (
+                                            "toolu_slow",
+                                            "spawn_agent",
+                                            serde_json::json!({
+                                                "description": "Slow child",
+                                                "agent_type": "research",
+                                                "prompt": "SLOW_CHILD_MARKER"
+                                            }),
+                                        ),
+                                        (
+                                            "toolu_fast",
+                                            "spawn_agent",
+                                            serde_json::json!({
+                                                "description": "Fast child",
+                                                "agent_type": "research",
+                                                "prompt": "FAST_CHILD_MARKER"
+                                            }),
+                                        ),
+                                    ],
+                                    100,
+                                    30,
+                                )
+                            } else {
+                                *st.parent_second_body.lock().unwrap() = Some(body);
+                                sse_text_response("Parent continued cleanly.", 120, 15)
+                            }
+                        };
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, _paths, store, work, mgr) = setup_mock_anthropic_manager(addr);
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::Bypass);
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        parent_live.enqueue_prompt(
+            "Run two children".into(),
+            Vec::new(),
+            PromptQueueMode::Queue,
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), state.slow_entered.notified())
+            .await
+            .expect("slow child should start");
+
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        let slow_child = children
+            .iter()
+            .find(|c| c.spawned_by_tool_call_id.as_deref() == Some("toolu_slow"))
+            .expect("slow child in store");
+
+        // Cancel ONLY the slow child via its own WS CancelTurn.
+        mgr.handle_client_message(&slow_child.id, HarnessClientMessage::CancelTurn)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            wait_for_turn_finished(&mut parent_rx).await,
+            StopReason::EndTurn
+        );
+
+        let updated_children = store.list_child_sessions(&parent.id).unwrap();
+        let slow_after = updated_children
+            .iter()
+            .find(|c| c.spawned_by_tool_call_id.as_deref() == Some("toolu_slow"))
+            .unwrap();
+        let fast_after = updated_children
+            .iter()
+            .find(|c| c.spawned_by_tool_call_id.as_deref() == Some("toolu_fast"))
+            .unwrap();
+        assert_eq!(slow_after.status, SessionStatus::Detached);
+        assert!(slow_after.stopped_by_user);
+        assert_eq!(fast_after.status, SessionStatus::Completed);
+        assert!(!fast_after.stopped_by_user);
+
+        let parent_body = state
+            .parent_second_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("parent should run step 2 after child stop");
+        assert!(parent_body.contains("Subagent was stopped by user."));
+        assert!(parent_body.contains("FAST_CHILD_OK"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_nested_depth_limit() {
+        use axum::{Router, extract::State, response::IntoResponse, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct NestedState {
+            parent_step: Arc<AtomicUsize>,
+            child_step: Arc<AtomicUsize>,
+            grandchild_step: Arc<AtomicUsize>,
+            grandchild_tools: Arc<Mutex<Vec<String>>>,
+            grandchild_second_body: Arc<Mutex<Option<String>>>,
+        }
+
+        let state = NestedState::default();
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(st): State<NestedState>, body: String| async move {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let first_msg = parsed["messages"][0].to_string();
+                    let sse = if first_msg.contains("GRANDCHILD_LEVEL_2") {
+                        let step = st.grandchild_step.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            let names: Vec<String> = parsed["tools"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                                .collect();
+                            *st.grandchild_tools.lock().unwrap() = names;
+                            // Even if model fabricates a spawn_agent call at depth 2, engine must block it.
+                            sse_tool_calls_response(
+                                &[(
+                                    "toolu_depth3",
+                                    "spawn_agent",
+                                    serde_json::json!({
+                                        "description": "Great-grandchild",
+                                        "agent_type": "coder",
+                                        "prompt": "GREAT_GRANDCHILD_LEVEL_3"
+                                    }),
+                                )],
+                                40,
+                                15,
+                            )
+                        } else {
+                            *st.grandchild_second_body.lock().unwrap() = Some(body);
+                            sse_text_response("grandchild-done", 45, 10)
+                        }
+                    } else if first_msg.contains("CHILD_LEVEL_1") {
+                        let step = st.child_step.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            sse_tool_calls_response(
+                                &[(
+                                    "toolu_depth2",
+                                    "spawn_agent",
+                                    serde_json::json!({
+                                        "description": "Grandchild worker",
+                                        "agent_type": "coder",
+                                        "prompt": "GRANDCHILD_LEVEL_2"
+                                    }),
+                                )],
+                                60,
+                                20,
+                            )
+                        } else {
+                            sse_text_response("child-done", 70, 10)
+                        }
+                    } else {
+                        let step = st.parent_step.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            sse_tool_calls_response(
+                                &[(
+                                    "toolu_depth1",
+                                    "spawn_agent",
+                                    serde_json::json!({
+                                        "description": "Child worker",
+                                        "agent_type": "coder",
+                                        "prompt": "CHILD_LEVEL_1"
+                                    }),
+                                )],
+                                80,
+                                20,
+                            )
+                        } else {
+                            sse_text_response("parent-done", 90, 10)
+                        }
+                    };
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, _paths, store, work, mgr) = setup_mock_anthropic_manager(addr);
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::Bypass);
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        parent_live.enqueue_prompt(
+            "Spawn nested chain".into(),
+            Vec::new(),
+            PromptQueueMode::Queue,
+        );
+        assert_eq!(
+            wait_for_turn_finished(&mut parent_rx).await,
+            StopReason::EndTurn
+        );
+
+        let depth1 = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(depth1.len(), 1);
+        let depth2 = store.list_child_sessions(&depth1[0].id).unwrap();
+        assert_eq!(depth2.len(), 1);
+        assert_eq!(depth2[0].status, SessionStatus::Completed);
+        let depth3 = store.list_child_sessions(&depth2[0].id).unwrap();
+        assert!(
+            depth3.is_empty(),
+            "depth 3 great-grandchild must be blocked"
+        );
+
+        // Verify depth-2 grandchild usage rolled up to BOTH depth-1 and depth-0 root
+        // without double-counting when depth-1 ran its subsequent step!
+        // depth-2 own: 40 + 45 = 85 in, 15 + 10 = 25 out
+        // depth-1 own: 60 + 70 = 130 in, 20 + 10 = 30 out -> total with depth-2 = 215 in, 55 out
+        // depth-0 own: 80 + 90 = 170 in, 20 + 10 = 30 out -> total with depth-1 + depth-2 = 385 in, 85 out
+        let stored_d2 = store.get_session(&depth2[0].id).unwrap().unwrap();
+        let stored_d1 = store.get_session(&depth1[0].id).unwrap().unwrap();
+        let stored_root = store.get_session(&parent.id).unwrap().unwrap();
+        assert_eq!((stored_d2.tokens_in, stored_d2.tokens_out), (85, 25));
+        assert_eq!((stored_d1.tokens_in, stored_d1.tokens_out), (215, 55));
+        assert_eq!((stored_root.tokens_in, stored_root.tokens_out), (385, 85));
+
+        {
+            let gc_tools = state.grandchild_tools.lock().unwrap();
+            assert!(!gc_tools.iter().any(|t| t == "spawn_agent"));
+            assert!(!gc_tools.iter().any(|t| t == "spawn_subagent"));
+        }
+
+        let gc_body = state
+            .grandchild_second_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("grandchild step 2");
+        assert!(gc_body.contains("disabled at this nesting depth"));
+
+        // Direct invocation at MAX_SUBAGENT_DEPTH also returns explicit error.
+        let blocked_spawner = mgr.make_subagent_spawner(
+            parent_live,
+            "anthropic",
+            "claude-sonnet-4-6",
+            CancellationToken::new(),
+            MAX_SUBAGENT_DEPTH,
+        );
+        let err = (blocked_spawner)(SubagentRequest {
+            description: "Blocked".into(),
+            agent_type: "general".into(),
+            prompt: "Should fail".into(),
+            provider_id: None,
+            model_id: None,
+            isolated_worktree: false,
+            run_in_background: false,
+            permission_mode: None,
+            call_id: "call_blocked".into(),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("maximum subagent nesting depth (2) reached"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_parent_tool_use_id_routes_to_real_child_session() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.engine_kind = EngineKind::Runtime;
+        parent.provider_id = Some("claude_code".into());
+        parent.model_id = Some("claude-sonnet-4-6".into());
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+
+        let (cb, router_task) = mgr.spawn_external_subagent_router(parent_live.clone());
+        let mut claude_state = crate::runtimes::claude::ClaudeStreamState {
+            active_model: Some("claude-sonnet-4-6".into()),
+            context_limit: 1_000_000,
+            ..Default::default()
+        };
+
+        let frames = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_agent_1","name":"Agent","input":{"description":"Explore quota","subagent_type":"Explore","prompt":"Inspect crates/blirp-agent/src/quota.rs"}}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"task_42","tool_use_id":"toolu_agent_1","description":"Explore quota","task_type":"Explore"}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_agent_1","message":{"content":[{"type":"thinking","thinking":"Opening quota.rs"},{"type":"tool_use","id":"toolu_read_1","name":"Read","input":{"file_path":"crates/blirp-agent/src/quota.rs"}}],"usage":{"input_tokens":2000,"output_tokens":120,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}"#,
+            r#"{"type":"user","parent_tool_use_id":"toolu_agent_1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_read_1","is_error":false,"content":"pub struct QuotaTracker"}]}}"#,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_agent_1","message":{"content":[{"type":"text","text":"QuotaTracker tracks per-provider limits."}],"usage":{"input_tokens":500,"output_tokens":80}}}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"task_42","usage":{"total_tokens":3200,"tool_uses":1}}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"task_42","status":"completed","summary":"Found quota tracker","usage":{"total_tokens":3500,"tool_uses":1}}"#,
+        ];
+
+        let mut parent_emitted = Vec::new();
+        for line in frames {
+            let parsed = crate::runtimes::claude::parse_claude_line(
+                "turn_claude_1",
+                line,
+                &mut claude_state,
+            )
+            .unwrap();
+            for ev in parsed.events {
+                parent_emitted.push(ev.clone());
+                parent_live.emit(ev);
+            }
+            for action in parsed.subagent_actions {
+                cb(action);
+            }
+        }
+        drop(cb);
+        router_task.await.unwrap();
+        parent_live.flush_persisted_events().await;
+
+        let children = store.list_child_sessions(&parent.id).unwrap();
+        assert_eq!(children.len(), 1);
+        let child = &children[0];
+        assert_eq!(child.origin, SessionOrigin::External);
+        assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(
+            child.spawned_by_tool_call_id.as_deref(),
+            Some("toolu_agent_1")
+        );
+        assert_eq!(child.agent_type.as_deref(), Some("research"));
+        assert_eq!(child.title.as_deref(), Some("Explore quota"));
+        assert_eq!(child.status, SessionStatus::Completed);
+        assert_eq!(
+            child.summary.as_ref().and_then(serde_json::Value::as_str),
+            Some("Found quota tracker")
+        );
+        assert!(mgr.get_live(&child.id).is_none());
+
+        // Because ExternalSubagentAction::Finish awaits flush_persisted_events()
+        // before returning, all child events including TurnFinished are already committed.
+        let child_events = store.list_harness_events(&child.id).unwrap();
+        assert!(child_events.iter().all(|e| e.session_id == child.id));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::UserMessage { text, .. } if text.contains("quota.rs")
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ThinkingDelta { text, .. } if text == "Opening quota.rs"
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ToolCallStarted { name, .. } if name == "Read"
+        )));
+        assert!(
+            child_events
+                .iter()
+                .any(|e| matches!(&e.event, HarnessEvent::ToolCallFinished { ok: true, .. }))
+        );
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TextDelta { text, .. } if text.contains("QuotaTracker")
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        )));
+
+        // Child thinking/Read/text NEVER leaked onto parent events!
+        let parent_events = store.list_harness_events(&parent.id).unwrap();
+        assert!(!parent_events.iter().any(|e| match &e.event {
+            HarnessEvent::ThinkingDelta { .. } | HarnessEvent::TextDelta { .. } => true,
+            HarnessEvent::ToolCallStarted { name, .. } => name == "Read",
+            _ => false,
+        }));
+        assert!(
+            parent_emitted
+                .iter()
+                .all(|e| !matches!(e, HarnessEvent::SubagentEvent { .. }))
+        );
+
+        // Parent received final SubagentSpawned with summary/tokens/tool_uses.
+        assert!(parent_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::SubagentSpawned {
+                child_session_id,
+                status: SessionStatus::Completed,
+                call_id,
+                summary,
+                tokens_used: Some(3500),
+                tool_uses: Some(1),
+                ..
+            } if child_session_id == &child.id
+                && call_id.as_deref() == Some("toolu_agent_1")
+                && summary.as_deref() == Some("Found quota tracker")
+        )));
+    }
+
+    #[tokio::test]
+    async fn child_guards_reject_disallowed_messages_and_stop_session_defers_to_guard() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&parent).unwrap();
+        let _parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+
+        // 1. Managed Blirp subagent child: rejects SwitchModel/SetEffort/SetPermissionMode/
+        //    Compact/CreateLoop/CancelLoop/RemoveQueuedPrompt/SteerQueuedPrompt, and
+        //    stop_session cancels the token without removing or setting Completed.
+        let mut child = make_session(&project.id, &work, PermissionMode::Plan);
+        child.agent = "subagent:coder".into();
+        child.status = SessionStatus::Working;
+        child.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&child).unwrap();
+        let child_cancel = CancellationToken::new();
+        let child_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &child,
+            work.clone(),
+            child_cancel.clone(),
+            Arc::new(ApprovalGate::new()),
+        ));
+        let closed_rx = child_live.subscribe_closed();
+        assert!(!*closed_rx.borrow());
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(child.id.clone(), child_live.clone());
+
+        for msg in [
+            HarnessClientMessage::SwitchModel {
+                provider_id: "anthropic".into(),
+                model_id: "claude-opus-4-6".into(),
+            },
+            HarnessClientMessage::SetEffort {
+                effort: EffortLevel::High,
+            },
+            HarnessClientMessage::SetPermissionMode {
+                mode: PermissionMode::Bypass,
+            },
+            HarnessClientMessage::Compact { focus: None },
+            HarnessClientMessage::CreateLoop {
+                interval_secs: Some(60),
+                prompt: "loop".into(),
+            },
+            HarnessClientMessage::CancelLoop { loop_id: None },
+            HarnessClientMessage::RemoveQueuedPrompt { index: 0 },
+            HarnessClientMessage::SteerQueuedPrompt { index: 0 },
+        ] {
+            assert!(
+                matches!(
+                    mgr.handle_client_message(&child.id, msg).await,
+                    Err(AgentError::Invalid(_))
+                ),
+                "disallowed client message on managed child must fail"
+            );
+        }
+
+        mgr.stop_session(&child.id).unwrap();
+        assert!(child_cancel.is_cancelled());
+        assert!(
+            mgr.get_live(&child.id).is_some(),
+            "stop_session must leave managed child in map until its runner/guard cleans up"
+        );
+        assert_eq!(
+            store.get_session(&child.id).unwrap().unwrap().status,
+            SessionStatus::Working
+        );
+
+        // 2. External Claude Code child: also rejects SendPrompt, CancelTurn, and stop_session.
+        let mut ext_child = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        ext_child.origin = SessionOrigin::External;
+        ext_child.agent = "subagent:research".into();
+        ext_child.status = SessionStatus::Working;
+        ext_child.parent_session_id = Some(parent.id.clone());
+        store.insert_session(&ext_child).unwrap();
+        let ext_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &ext_child,
+            work.clone(),
+            CancellationToken::new(),
+            Arc::new(ApprovalGate::new()),
+        ));
+        assert!(ext_live.externally_managed);
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(ext_child.id.clone(), ext_live);
+
+        assert!(matches!(
+            mgr.handle_client_message(
+                &ext_child.id,
+                HarnessClientMessage::SendPrompt {
+                    text: "steer".into(),
+                    attachments: Vec::new(),
+                    mode: PromptQueueMode::Steer,
+                }
+            )
+            .await,
+            Err(AgentError::Invalid(_))
+        ));
+        assert!(matches!(
+            mgr.handle_client_message(&ext_child.id, HarnessClientMessage::CancelTurn)
+                .await,
+            Err(AgentError::Invalid(_))
+        ));
+        assert!(matches!(
+            mgr.stop_session(&ext_child.id),
+            Err(AgentError::Invalid(_))
+        ));
+
+        // 3. Non-child stop_session marks closed watch = true.
+        let parent_closed = mgr.get_live(&parent.id).unwrap().subscribe_closed();
+        assert!(!*parent_closed.borrow());
+        mgr.stop_session(&parent.id).unwrap();
+        assert!(*parent_closed.borrow());
     }
 }

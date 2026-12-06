@@ -141,6 +141,8 @@ pub async fn run(paths: &Paths, args: RunArgs) -> anyhow::Result<ExitCode> {
         context_limit,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        spawned_by_tool_call_id: None,
+        agent_type: None,
     };
     store.insert_session(&session)?;
 

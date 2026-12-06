@@ -68,10 +68,11 @@ vi.mock('svelte', () => ({
 }));
 
 const toastMock = vi.hoisted(() => vi.fn());
+const sessionByIdMock = vi.hoisted(() => new Map<string, Session>());
 vi.mock('../app.svelte', () => ({
   app: {
     control: true,
-    sessionById: new Map<string, Session>(),
+    sessionById: sessionByIdMock,
     toast: toastMock,
   },
 }));
@@ -81,8 +82,14 @@ const {
   extractSubagentModel,
   extractSubagentPrompt,
   extractSubagentRole,
+  formatMinSec,
+  formatSubagentToolLine,
+  formatTokens,
+  formatWholeSeconds,
   isSubagentTool,
 } = await import('./stream.svelte');
+
+const { clearScrollPositions, consumeScrollPos, saveScrollPos } = await import('./nav.svelte');
 
 const {
   clampQuotaPct,
@@ -153,19 +160,22 @@ async function openStore(
   return { store, ws };
 }
 
-describe('subagent tool detection & role extraction', () => {
-  it('detects subagent tools by category, name, or structured payload', () => {
-    expect(isSubagentTool('invoke_subagent', 'mcp', null)).toBe(true);
+describe('subagent tool detection, formatters & nav scroll store', () => {
+  it('strictly matches only exact spawn tool names in isSubagentTool', () => {
+    expect(isSubagentTool('spawn_agent', 'agent', null)).toBe(true);
     expect(isSubagentTool('spawn_subagent', 'mcp', null)).toBe(true);
+    expect(isSubagentTool('invoke_subagent', 'mcp', null)).toBe(true);
     expect(isSubagentTool('Task', 'mcp', null)).toBe(true);
     expect(isSubagentTool('Agent', 'mcp', null)).toBe(true);
-    expect(isSubagentTool('custom_subagent_runner', 'mcp', null)).toBe(true);
-    expect(isSubagentTool('custom_tool', 'agent', null)).toBe(true);
-    expect(
-      isSubagentTool('delegate', 'mcp', { Role: 'Reviewer', TypeName: 'explore' }),
-    ).toBe(true);
-    expect(isSubagentTool('delegate', 'mcp', { subagent_type: 'research' })).toBe(true);
 
+    // Never falsely classify arbitrary tools, substrings, or category === 'agent' file reads.
+    expect(isSubagentTool('custom_subagent_runner', 'mcp', null)).toBe(false);
+    expect(isSubagentTool('custom_tool', 'agent', null)).toBe(false);
+    expect(isSubagentTool('Read crates/blirp-agent/src/quota.rs', 'agent', null)).toBe(false);
+    expect(isSubagentTool('delegate', 'mcp', { Role: 'Reviewer', TypeName: 'explore' })).toBe(
+      false,
+    );
+    expect(isSubagentTool('delegate', 'mcp', { subagent_type: 'research' })).toBe(false);
     expect(isSubagentTool('read_file', 'read', { path: 'src/main.ts' })).toBe(false);
     expect(isSubagentTool('bash', 'shell', { command: 'ls' })).toBe(false);
     expect(isSubagentTool('search', 'search', ['a', 'b'])).toBe(false);
@@ -204,8 +214,112 @@ describe('subagent tool detection & role extraction', () => {
       'claude-opus',
     );
     expect(extractSubagentModel({ model_id: 'gpt-5' })).toBe('gpt-5');
-    expect(extractSubagentModel({ subagent_type: 'explore' })).toBe('explore');
+    expect(extractSubagentModel({ subagent_type: 'explore' })).toBeUndefined();
     expect(extractSubagentModel({})).toBeUndefined();
+  });
+
+  it('formats durations as m:ss and whole seconds without ever showing ms', () => {
+    expect(formatMinSec(0)).toBe('0:00');
+    expect(formatMinSec(500)).toBe('0:00');
+    expect(formatMinSec(-5000)).toBe('0:00');
+    expect(formatMinSec(42_000)).toBe('0:42');
+    expect(formatMinSec(74_000)).toBe('1:14');
+    expect(formatMinSec(244_000)).toBe('4:04');
+    for (const ms of [0, 120, 999, 42_000, 74_000, 244_000]) {
+      expect(formatMinSec(ms)).not.toContain('ms');
+    }
+
+    expect(formatWholeSeconds(150)).toBe('1s');
+    expect(formatWholeSeconds(3_000)).toBe('3s');
+    expect(formatWholeSeconds(3_400)).toBe('3s');
+    expect(formatWholeSeconds(72_000)).toBe('1m 12s');
+    expect(formatWholeSeconds(120_000)).toBe('2m');
+    for (const ms of [0, 50, 499, 3_000, 72_000]) {
+      expect(formatWholeSeconds(ms)).not.toContain('ms');
+    }
+  });
+
+  it('formats token counts cleanly with one decimal below 100k', () => {
+    expect(formatTokens(420)).toBe('420');
+    expect(formatTokens(4_100)).toBe('4.1k');
+    expect(formatTokens(11_000)).toBe('11.0k');
+    expect(formatTokens(18_200)).toBe('18.2k');
+    expect(formatTokens(31_500)).toBe('31.5k');
+    expect(formatTokens(125_000)).toBe('125k');
+    expect(formatTokens(1_500_000)).toBe('1.5M');
+    expect(formatTokens(120_000_000)).toBe('120M');
+  });
+
+  it('formats subagent tool lines cleanly across common tool names', () => {
+    expect(
+      formatSubagentToolLine('read_file', { path: 'crates/blirp-agent/src/quota.rs' }),
+    ).toEqual({
+      verb: 'Read',
+      target: 'crates/blirp-agent/src/quota.rs',
+    });
+    expect(formatSubagentToolLine('Read', { file_path: 'src/lib.rs' })).toEqual({
+      verb: 'Read',
+      target: 'src/lib.rs',
+    });
+    expect(formatSubagentToolLine('grep', { pattern: 'fetchQuota', path: 'crates/blirp-agent' })).toEqual({
+      verb: 'Grep',
+      target: '"fetchQuota" in crates/blirp-agent',
+    });
+    expect(formatSubagentToolLine('Grep', { pattern: 'subagent_spawned' })).toEqual({
+      verb: 'Grep',
+      target: '"subagent_spawned"',
+    });
+    expect(formatSubagentToolLine('glob', { pattern: '**/*.rs', path: 'crates' })).toEqual({
+      verb: 'Glob',
+      target: '**/*.rs in crates',
+    });
+    expect(formatSubagentToolLine('glob', { pattern: 'web/src/**/*.svelte' })).toEqual({
+      verb: 'Glob',
+      target: 'web/src/**/*.svelte',
+    });
+    expect(formatSubagentToolLine('edit_file', { path: 'web/src/app.css' })).toEqual({
+      verb: 'Edit',
+      target: 'web/src/app.css',
+    });
+    expect(formatSubagentToolLine('write_file', { path: 'notes.md' })).toEqual({
+      verb: 'Write',
+      target: 'notes.md',
+    });
+    expect(formatSubagentToolLine('run_shell', { command: 'cargo test -p blirp-agent' })).toEqual({
+      verb: 'Run',
+      target: 'cargo test -p blirp-agent',
+    });
+    const longCmd = 'cargo test --workspace ' + 'a'.repeat(100);
+    const formattedLong = formatSubagentToolLine('run_shell', { command: longCmd });
+    expect(formattedLong.verb).toBe('Run');
+    expect(formattedLong.target.length).toBeLessThanOrEqual(72);
+    expect(formattedLong.target.endsWith('…')).toBe(true);
+    expect(formatSubagentToolLine('web_fetch', { url: 'https://example.com' })).toEqual({
+      verb: 'Fetch',
+      target: 'https://example.com',
+    });
+    expect(formatSubagentToolLine('web_search', { query: 'svelte runes' })).toEqual({
+      verb: 'Search',
+      target: 'svelte runes',
+    });
+    expect(formatSubagentToolLine('load_skill', { name: 'rust-audit' })).toEqual({
+      verb: 'Skill',
+      target: 'rust-audit',
+    });
+    expect(formatSubagentToolLine('spawn_agent', { description: 'Audit auth' })).toEqual({
+      verb: 'Spawn',
+      target: 'Audit auth',
+    });
+  });
+
+  it('saves, consumes once, and clears scroll positions in nav store', () => {
+    clearScrollPositions();
+    saveScrollPos('sess-a', 420);
+    saveScrollPos('sess-b', -15);
+    expect(consumeScrollPos('sess-a')).toBe(420);
+    expect(consumeScrollPos('sess-a')).toBeNull();
+    expect(consumeScrollPos('sess-b')).toBe(0);
+    expect(consumeScrollPos('missing')).toBeNull();
   });
 });
 
@@ -214,6 +328,7 @@ describe('HarnessStreamStore', () => {
     FakeWebSocket.instances = [];
     toastMock.mockReset();
     untrackSpy.mockClear();
+    sessionByIdMock.clear();
   });
 
   afterEach(() => {
@@ -471,109 +586,106 @@ describe('HarnessStreamStore', () => {
     store.dispose();
   });
 
-  it('tracks runtime subagent tool calls in stream.subagents without duplicating spawn_subagent', async () => {
+  it('never creates fake tool-based subagents for file reads, grep, shell, or raw tool calls', async () => {
     const { store, ws } = await openStore(makeSession({ status: 'working' }));
 
-    // Runtime tool-backed subagent (invoke_subagent)
     ws.receive({
       type: 'event',
       entry: seqEvent(1, 1000, {
         type: 'tool_call_started',
         turn_id: 't1',
-        call_id: 'call-sub-1',
+        call_id: 'call-read-1',
+        name: 'Read crates/blirp-agent/src/quota.rs',
+        category: 'agent',
+        input_preview: { path: 'crates/blirp-agent/src/quota.rs' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-grep-1',
+        name: 'grep',
+        category: 'search',
+        input_preview: { pattern: 'quota', path: 'crates/' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-shell-1',
+        name: 'run_shell',
+        category: 'shell',
+        input_preview: { command: 'cargo test' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-invoke-1',
         name: 'invoke_subagent',
         category: 'agent',
         input_preview: { Role: 'Explorer', TypeName: 'explore' },
       }),
     });
-    expect(store.subagents).toEqual([
-      {
-        id: 'tool:call-sub-1',
-        role: 'Explorer (explore)',
-        status: 'working',
-        ts: 1000,
-        kind: 'tool',
-        toolCallId: 'call-sub-1',
-        turnSeq: 1,
-      },
-    ]);
-
-    // Tool finishes successfully -> status transitions to completed
     ws.receive({
       type: 'event',
-      entry: seqEvent(2, 2000, {
-        type: 'tool_call_finished',
-        turn_id: 't1',
-        call_id: 'call-sub-1',
-        ok: true,
-        duration_ms: 1000,
-        summary: 'done',
-      }),
-    });
-    expect(store.subagents[0]?.status).toBe('completed');
-
-    // Failed Task subagent -> status transitions to failed
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(3, 3000, {
+      entry: seqEvent(5, 1400, {
         type: 'tool_call_started',
         turn_id: 't1',
-        call_id: 'call-sub-2',
+        call_id: 'call-task-1',
         name: 'Task',
-        category: 'mcp',
+        category: 'agent',
         input_preview: { description: 'Run security audit' },
       }),
     });
     ws.receive({
       type: 'event',
-      entry: seqEvent(4, 3500, {
-        type: 'tool_call_finished',
-        turn_id: 't1',
-        call_id: 'call-sub-2',
-        ok: false,
-        duration_ms: 500,
-        summary: 'timed out',
+      entry: seqEvent(6, 1500, {
+        type: 'subagent_event',
+        call_id: 'call-task-1',
+        kind: 'text',
+        text: 'Legacy tool event',
+        tool_name: 'Explorer',
       }),
     });
-    expect(store.subagents[1]).toMatchObject({
-      id: 'tool:call-sub-2',
-      role: 'Run security audit',
-      status: 'failed',
-      kind: 'tool',
-      toolCallId: 'call-sub-2',
-    });
 
-    // Native spawn_subagent tool does not create a duplicate tool: entry; subagent_spawned creates session entry
+    expect(store.subagents).toEqual([]);
+    expect(store.runningSubagentsCount).toBe(0);
+
+    // Real child session via subagent_spawned creates a real SubagentEntry.
     ws.receive({
       type: 'event',
-      entry: seqEvent(5, 4000, {
-        type: 'tool_call_started',
-        turn_id: 't1',
-        call_id: 'call-native-spawn',
-        name: 'spawn_subagent',
-        category: 'agent',
-        input_preview: { role: 'Implementer' },
-      }),
-    });
-    expect(store.subagents).toHaveLength(2);
-
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(6, 4100, {
+      entry: seqEvent(7, 4100, {
         type: 'subagent_spawned',
         child_session_id: 'child-sess-9',
         role: 'Implementer',
+        description: 'Implement quota parser',
+        agent_type: 'coder',
+        model_id: 'claude-sonnet-4',
         status: 'working',
+        started_at: 4050,
       }),
     });
-    expect(store.subagents).toHaveLength(3);
-    expect(store.subagents[2]).toEqual({
-      id: 'child-sess-9',
-      role: 'Implementer',
-      status: 'working',
-      ts: 4100,
-      kind: 'session',
-    });
+    expect(store.subagents).toEqual([
+      {
+        id: 'child-sess-9',
+        description: 'Implement quota parser',
+        agentType: 'coder',
+        model: 'claude-sonnet-4',
+        status: 'working',
+        startedAt: 4050,
+        endedAt: null,
+        tokensUsed: 0,
+        toolUses: 0,
+      },
+    ]);
+    expect(store.runningSubagentsCount).toBe(1);
 
     store.dispose();
   });
@@ -971,7 +1083,7 @@ describe('HarnessStreamStore', () => {
     store.dispose();
   });
 
-  it('updates existing subagent card in place on duplicate subagent_spawned events', async () => {
+  it('creates and updates real SubagentEntry records with rich fields and tracks runningSubagentsCount', async () => {
     const { store, ws } = await openStore(makeSession({ status: 'working' }));
 
     ws.receive({
@@ -979,43 +1091,78 @@ describe('HarnessStreamStore', () => {
       entry: seqEvent(1, 1000, {
         type: 'subagent_spawned',
         child_session_id: 'child-1',
-        role: 'Implementer',
+        role: 'Audit quota providers',
+        description: 'Audit quota providers',
+        agent_type: 'research',
+        model_id: 'claude-sonnet-4',
         status: 'working',
+        started_at: 1000,
       }),
     });
     ws.receive({
       type: 'event',
-      entry: seqEvent(2, 2500, {
+      entry: seqEvent(2, 1500, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-2',
+        role: 'Check tests (reviewer)',
+        status: 'starting',
+      }),
+    });
+
+    expect(store.runningSubagentsCount).toBe(2);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 45_000, {
         type: 'subagent_spawned',
         child_session_id: 'child-1',
         role: '',
         status: 'completed',
+        tokens_used: 18_200,
+        tool_uses: 9,
+        summary: 'Found 3 quota endpoints across providers.',
+        ended_at: 45_000,
       }),
     });
 
     const subItems = store.items.filter((it) => it.kind === 'subagent');
-    expect(subItems).toHaveLength(1);
+    expect(subItems).toHaveLength(2);
     expect(subItems[0]).toMatchObject({
       kind: 'subagent',
+      id: 'sub-child-1',
       childSessionId: 'child-1',
-      role: 'Implementer',
+      role: 'Audit quota providers',
       status: 'completed',
     });
 
-    expect(store.subagents).toEqual([
-      {
-        id: 'child-1',
-        role: 'Implementer',
-        status: 'completed',
-        ts: 1000,
-        kind: 'session',
-      },
-    ]);
+    expect(store.subagents[0]).toEqual({
+      id: 'child-1',
+      description: 'Audit quota providers',
+      agentType: 'research',
+      model: 'claude-sonnet-4',
+      status: 'completed',
+      startedAt: 1000,
+      endedAt: 45_000,
+      tokensUsed: 18_200,
+      toolUses: 9,
+      summary: 'Found 3 quota endpoints across providers.',
+    });
+    expect(store.subagents[1]).toEqual({
+      id: 'child-2',
+      description: 'Check tests',
+      agentType: 'reviewer',
+      status: 'starting',
+      startedAt: 1500,
+      endedAt: null,
+      tokensUsed: 0,
+      toolUses: 0,
+    });
+    expect(store.runningSubagentsCount).toBe(1);
 
     store.dispose();
   });
 
-  it('enriches duplicate tool_call_started in place without duplicating tool items or audit entries', async () => {
+  it('enriches duplicate tool_call_started in place without duplicating tool items or creating fake subagents', async () => {
     const { store, ws } = await openStore(makeSession({ status: 'working' }));
 
     ws.receive({
@@ -1031,13 +1178,7 @@ describe('HarnessStreamStore', () => {
     });
     expect(store.items).toHaveLength(1);
     expect(store.auditLog).toHaveLength(1);
-    expect(store.subagents[0]).toMatchObject({
-      id: 'tool:call-enrich-1',
-      role: 'Agent',
-      status: 'working',
-      ts: 1000,
-      turnSeq: 1,
-    });
+    expect(store.subagents).toEqual([]);
 
     ws.receive({
       type: 'event',
@@ -1069,163 +1210,33 @@ describe('HarnessStreamStore', () => {
       },
     });
     expect(store.auditLog[0]?.detail).toContain('Explorer');
-    expect(store.subagents).toEqual([
-      {
-        id: 'tool:call-enrich-1',
-        role: 'Explorer (explore)',
-        status: 'working',
-        ts: 1000,
-        kind: 'tool',
-        toolCallId: 'call-enrich-1',
-        turnSeq: 1,
-        prompt: 'Inspect stream store',
-        model: 'claude-sonnet',
-      },
-    ]);
-
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(3, 1300, {
-        type: 'tool_output_delta',
-        turn_id: 't1',
-        call_id: 'call-enrich-1',
-        stream: 'stdout',
-        chunk: 'line 1\n',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(4, 1500, {
-        type: 'tool_output_delta',
-        turn_id: 't1',
-        call_id: 'call-enrich-1',
-        stream: 'stdout',
-        chunk: 'line 2',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(5, 2200, {
-        type: 'tool_call_finished',
-        turn_id: 't1',
-        call_id: 'call-enrich-1',
-        ok: true,
-        duration_ms: 1200,
-        summary: 'Found 2 items',
-      }),
-    });
-
-    expect(store.subagents[0]).toEqual({
-      id: 'tool:call-enrich-1',
-      role: 'Explorer (explore)',
-      status: 'completed',
-      ts: 1000,
-      kind: 'tool',
-      toolCallId: 'call-enrich-1',
-      turnSeq: 1,
-      prompt: 'Inspect stream store',
-      model: 'claude-sonnet',
-      output: 'line 1\nline 2',
-      summary: 'Found 2 items',
-      durationMs: 1200,
-    });
+    expect(store.subagents).toEqual([]);
 
     store.dispose();
   });
 
-  it('finalizes open tool-backed subagents on turn_finished, exit, and non-live snapshots', async () => {
-    // 1) turn_finished: end_turn -> completed, error -> failed, cancelled -> detached
-    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+  it('hydrates real child sessions from snapshot.subagent_ids via app.sessionById', async () => {
+    const childSession = makeSession({
+      id: 'child-snap-1',
+      parent_session_id: 'sess-ended',
+      title: 'Verify auth routes',
+      agent: 'subagent:reviewer',
+      agent_type: 'reviewer',
+      model_id: 'claude-sonnet-4',
+      status: 'completed',
+      started_at: 2000,
+      ended_at: 64_000,
+      tokens_in: 12_000,
+      tokens_out: 6_200,
+      stopped_by_user: false,
+      spawned_by_tool_call_id: 'call-snap-1',
+    });
+    sessionByIdMock.set(childSession.id, childSession);
 
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(1, 1000, {
-        type: 'tool_call_started',
-        turn_id: 't1',
-        call_id: 'c-end',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'End turn worker' },
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(2, 1200, {
-        type: 'turn_finished',
-        turn_id: 't1',
-        stop_reason: 'end_turn',
-        duration_ms: 200,
-      }),
-    });
-    expect(store.subagents[0]?.status).toBe('completed');
-
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(3, 2000, {
-        type: 'tool_call_started',
-        turn_id: 't2',
-        call_id: 'c-err',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'Error worker' },
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(4, 2200, {
-        type: 'turn_finished',
-        turn_id: 't2',
-        stop_reason: 'error',
-        duration_ms: 200,
-      }),
-    });
-    expect(store.subagents[1]?.status).toBe('failed');
-
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(5, 3000, {
-        type: 'tool_call_started',
-        turn_id: 't3',
-        call_id: 'c-cancel',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'Cancelled worker' },
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(6, 3200, {
-        type: 'turn_finished',
-        turn_id: 't3',
-        stop_reason: 'cancelled',
-        duration_ms: 200,
-      }),
-    });
-    expect(store.subagents[2]?.status).toBe('detached');
-
-    // 2) exit frame finalizes lingering working tool subagent
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(7, 4000, {
-        type: 'tool_call_started',
-        turn_id: 't4',
-        call_id: 'c-exit',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'Exit worker' },
-      }),
-    });
-    expect(store.subagents[3]?.status).toBe('working');
-    ws.receive({ type: 'exit', status: 'failed' });
-    expect(store.subagents[3]?.status).toBe('failed');
-
-    store.dispose();
-
-    // 3) non-live snapshot finalizes lingering tool subagent and does not default subagent_ids to working
     const endedSession = makeSession({
       id: 'sess-ended',
       status: 'completed',
-      ended_at: 5000,
+      ended_at: 70_000,
     });
     const { store: snapStore, ws: snapWs } = await openStore(endedSession);
 
@@ -1238,25 +1249,38 @@ describe('HarnessStreamStore', () => {
         seqEvent(1, 1000, {
           type: 'tool_call_started',
           turn_id: 't1',
-          call_id: 'c-snap-open',
-          name: 'Task',
-          category: 'agent',
-          input_preview: { description: 'Snapshot worker' },
+          call_id: 'call-read-snap',
+          name: 'read_file',
+          category: 'read',
+          input_preview: { path: 'src/auth.rs' },
         }),
       ],
       last_seq: 1,
       queued_prompts: [],
-      subagent_ids: ['unknown-child-sess'],
+      subagent_ids: ['child-snap-1'],
       loops: [],
     });
 
-    expect(snapStore.subagents.find((s) => s.id === 'tool:c-snap-open')?.status).toBe('completed');
-    expect(snapStore.subagents.find((s) => s.id === 'unknown-child-sess')?.status).toBe('completed');
+    expect(snapStore.subagents).toEqual([
+      {
+        id: 'child-snap-1',
+        description: 'Verify auth routes',
+        agentType: 'reviewer',
+        model: 'claude-sonnet-4',
+        status: 'completed',
+        startedAt: 2000,
+        endedAt: 64_000,
+        toolCallId: 'call-snap-1',
+        tokensUsed: 18_200,
+        toolUses: 0,
+      },
+    ]);
+    expect(snapStore.runningSubagentsCount).toBe(0);
 
     snapStore.dispose();
   });
 
-  it('prunes rewound tool-backed subagents on turn_rewound and keeps session subagent index in sync', async () => {
+  it('keeps real session subagent index in sync on turn_rewound', async () => {
     const { store, ws } = await openStore(makeSession({ status: 'working' }));
 
     ws.receive({
@@ -1271,18 +1295,7 @@ describe('HarnessStreamStore', () => {
     });
     ws.receive({
       type: 'event',
-      entry: seqEvent(2, 1100, {
-        type: 'tool_call_started',
-        turn_id: 't1',
-        call_id: 'call-t1',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'Turn 1 subagent' },
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(3, 1200, {
+      entry: seqEvent(2, 1200, {
         type: 'subagent_spawned',
         child_session_id: 'child-keep',
         role: 'Reviewer',
@@ -1291,7 +1304,7 @@ describe('HarnessStreamStore', () => {
     });
     ws.receive({
       type: 'event',
-      entry: seqEvent(4, 2000, {
+      entry: seqEvent(3, 2000, {
         type: 'user_message',
         turn_id: 't2',
         turn_seq: 2,
@@ -1299,27 +1312,10 @@ describe('HarnessStreamStore', () => {
         attachments: [],
       }),
     });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(5, 2100, {
-        type: 'tool_call_started',
-        turn_id: 't2',
-        call_id: 'call-t2',
-        name: 'Task',
-        category: 'agent',
-        input_preview: { description: 'Turn 2 subagent' },
-      }),
-    });
-
-    expect(store.subagents.map((s) => s.id)).toEqual([
-      'tool:call-t1',
-      'child-keep',
-      'tool:call-t2',
-    ]);
 
     ws.receive({
       type: 'event',
-      entry: seqEvent(6, 3000, {
+      entry: seqEvent(4, 3000, {
         type: 'turn_rewound',
         target_turn_seq: 1,
         restored_files: [],
@@ -1327,12 +1323,12 @@ describe('HarnessStreamStore', () => {
       }),
     });
 
-    expect(store.subagents.map((s) => s.id)).toEqual(['tool:call-t1', 'child-keep']);
+    expect(store.subagents.map((s) => s.id)).toEqual(['child-keep']);
 
     // Subsequent subagent_spawned for child-keep still updates in place after index rebuild
     ws.receive({
       type: 'event',
-      entry: seqEvent(7, 3500, {
+      entry: seqEvent(5, 3500, {
         type: 'subagent_spawned',
         child_session_id: 'child-keep',
         role: 'Reviewer',
@@ -1349,154 +1345,22 @@ describe('HarnessStreamStore', () => {
     store.dispose();
   });
 
-  it('accumulates subagent_event activity, coalesces consecutive text chunks, and caps at 200 items', async () => {
+  it('links spawn_agent tool call_id to real SubagentEntry and captures summary, error, and stopped state', async () => {
     const { store, ws } = await openStore(makeSession({ status: 'working' }));
 
-    // Arrives before any tool_call_started -> creates placeholder tool subagent.
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(1, 1000, {
-        type: 'subagent_event',
-        call_id: 'call-act-1',
-        kind: 'text',
-        text: 'Hello ',
-        tool_name: 'Explorer',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(2, 1050, {
-        type: 'subagent_event',
-        call_id: 'call-act-1',
-        kind: 'text',
-        text: 'world',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(3, 1100, {
-        type: 'subagent_event',
-        call_id: 'call-act-1',
-        kind: 'tool',
-        text: 'read_file src/lib.rs',
-        tool_name: 'read_file',
-        ok: true,
-      }),
-    });
-
-    expect(store.subagents).toHaveLength(1);
-    expect(store.subagents[0]).toMatchObject({
-      id: 'tool:call-act-1',
-      role: 'Explorer',
-      status: 'working',
-      kind: 'tool',
-      toolCallId: 'call-act-1',
-    });
-    expect(store.subagents[0]?.activity).toHaveLength(2);
-    expect(store.subagents[0]?.activity?.[0]).toMatchObject({
-      kind: 'text',
-      text: 'Hello world',
-    });
-    expect(store.subagents[0]?.activity?.[1]).toMatchObject({
-      kind: 'tool',
-      text: 'read_file src/lib.rs',
-      toolName: 'read_file',
-      ok: true,
-    });
-
-    // Exceed 200 activity items -> keeps only the most recent 200.
-    for (let i = 0; i < 205; i++) {
-      ws.receive({
-        type: 'event',
-        entry: seqEvent(10 + i, 2000 + i, {
-          type: 'subagent_event',
-          call_id: 'call-act-1',
-          kind: 'tool',
-          text: `step-${i}`,
-          tool_name: 'bash',
-        }),
-      });
-    }
-    expect(store.subagents[0]?.activity).toHaveLength(200);
-    expect(store.subagents[0]?.activity?.[199]?.text).toBe('step-204');
-
-    store.dispose();
-  });
-
-  it('coalesces consecutive thinking subagent events and keeps unique IDs past 200 cap', async () => {
-    const { store, ws } = await openStore(makeSession({ status: 'working' }));
-
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(0, 1000, {
-        type: 'subagent_event',
-        call_id: 'call-think-1',
-        kind: 'thinking',
-        text: 'Step 1. ',
-        tool_name: 'Planner',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(0, 1010, {
-        type: 'subagent_event',
-        call_id: 'call-think-1',
-        kind: 'thinking',
-        text: 'Step 2. ',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(0, 1020, {
-        type: 'subagent_event',
-        call_id: 'call-think-1',
-        kind: 'thinking',
-        text: 'Step 3.',
-      }),
-    });
-
-    expect(store.subagents[0]?.activity).toHaveLength(1);
-    expect(store.subagents[0]?.activity?.[0]).toMatchObject({
-      kind: 'thinking',
-      text: 'Step 1. Step 2. Step 3.',
-    });
-
-    for (let i = 0; i < 250; i++) {
-      ws.receive({
-        type: 'event',
-        entry: seqEvent(0, 2000 + i, {
-          type: 'subagent_event',
-          call_id: 'call-think-1',
-          kind: 'tool',
-          text: `unseq-${i}`,
-          tool_name: 'read_file',
-        }),
-      });
-    }
-
-    const activity = store.subagents[0]?.activity ?? [];
-    expect(activity).toHaveLength(200);
-    const ids = activity.map((item) => item.id);
-    expect(new Set(ids).size).toBe(200);
-    expect(activity[199]?.text).toBe('unseq-249');
-
-    store.dispose();
-  });
-
-  it('links subagent_spawned call_id to spawn_subagent tool prompt/model/output/summary/durationMs and activity', async () => {
-    const { store, ws } = await openStore(makeSession({ status: 'working' }));
-
+    // 1) Successful spawn_agent captures tool output as summary
     ws.receive({
       type: 'event',
       entry: seqEvent(1, 1000, {
         type: 'tool_call_started',
         turn_id: 't1',
         call_id: 'call-spawn-1',
-        name: 'spawn_subagent',
+        name: 'spawn_agent',
         category: 'agent',
         input_preview: {
-          role: 'Reviewer',
-          prompt: 'Audit stream store',
+          description: 'Audit stream store',
+          agent_type: 'reviewer',
+          prompt: 'Check for edge cases',
           model: 'claude-sonnet-4',
         },
       }),
@@ -1511,31 +1375,20 @@ describe('HarnessStreamStore', () => {
         call_id: 'call-spawn-1',
       }),
     });
-
     expect(store.subagents).toHaveLength(1);
     expect(store.subagents[0]).toMatchObject({
       id: 'child-linked-1',
-      role: 'Reviewer',
+      description: 'Audit stream store',
+      agentType: 'reviewer',
       status: 'working',
-      kind: 'session',
       toolCallId: 'call-spawn-1',
-      prompt: 'Audit stream store',
+      prompt: 'Check for edge cases',
       model: 'claude-sonnet-4',
     });
 
-    // Live subagent_event, tool_output_delta, and tool_call_finished route to the linked session subagent.
     ws.receive({
       type: 'event',
-      entry: seqEvent(3, 1200, {
-        type: 'subagent_event',
-        call_id: 'call-spawn-1',
-        kind: 'text',
-        text: 'Inspecting files...',
-      }),
-    });
-    ws.receive({
-      type: 'event',
-      entry: seqEvent(4, 1300, {
+      entry: seqEvent(3, 1300, {
         type: 'tool_output_delta',
         turn_id: 't1',
         call_id: 'call-spawn-1',
@@ -1545,7 +1398,7 @@ describe('HarnessStreamStore', () => {
     });
     ws.receive({
       type: 'event',
-      entry: seqEvent(5, 2500, {
+      entry: seqEvent(4, 2500, {
         type: 'tool_call_finished',
         turn_id: 't1',
         call_id: 'call-spawn-1',
@@ -1554,34 +1407,137 @@ describe('HarnessStreamStore', () => {
         summary: 'Review done',
       }),
     });
+    expect(store.subagents[0]?.summary).toBe('No issues found.');
 
-    expect(store.subagents[0]).toMatchObject({
-      id: 'child-linked-1',
-      status: 'working',
-      output: 'No issues found.',
-      summary: 'Review done',
-      durationMs: 1500,
-    });
-    expect(store.subagents[0]?.activity).toHaveLength(1);
-    expect(store.subagents[0]?.activity?.[0]?.text).toBe('Inspecting files...');
-
-    // turn_finished cancelled does not mark kind: 'session' subagents as detached.
+    // 2) Failed spawn_agent captures error
     ws.receive({
       type: 'event',
-      entry: seqEvent(6, 2600, {
-        type: 'turn_finished',
+      entry: seqEvent(5, 3000, {
+        type: 'tool_call_started',
         turn_id: 't1',
-        stop_reason: 'cancelled',
-        duration_ms: 1600,
+        call_id: 'call-spawn-fail',
+        name: 'spawn_agent',
+        category: 'agent',
+        input_preview: { description: 'Failing task', agent_type: 'coder' },
       }),
     });
-    expect(store.subagents[0]?.status).toBe('working');
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 3050, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-fail-1',
+        role: 'Failing task',
+        status: 'working',
+        call_id: 'call-spawn-fail',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 3500, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-spawn-fail',
+        ok: false,
+        duration_ms: 450,
+        summary: 'Rate limit exceeded',
+      }),
+    });
+    expect(store.subagents[1]?.error).toBe('Rate limit exceeded');
+
+    // 3) Stopped spawn_agent does NOT treat "Subagent was stopped by user." as summary
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(8, 4000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-spawn-stop',
+        name: 'spawn_agent',
+        category: 'agent',
+        input_preview: { description: 'Stopped task', agent_type: 'research' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(9, 4050, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-stop-1',
+        role: 'Stopped task',
+        status: 'working',
+        call_id: 'call-spawn-stop',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(10, 4100, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-spawn-stop',
+        stream: 'stdout',
+        chunk: 'Subagent was stopped by user.',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(11, 4200, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-spawn-stop',
+        ok: true,
+        duration_ms: 200,
+        summary: 'stopped',
+      }),
+    });
+    expect(store.subagents[2]?.summary).toBeUndefined();
+    expect(store.subagents[2]?.stoppedByUser).toBe(true);
 
     // cancelSubagent sends cancel_subagent WS frame.
     expect(store.cancelSubagent('child-linked-1')).toBe(true);
     expect(ws.sent.map((raw) => JSON.parse(raw))).toEqual([
       { type: 'cancel_subagent', subagent_id: 'child-linked-1' },
     ]);
+
+    store.dispose();
+  });
+
+  it('reports isStreamingAssistant only while working with an assistant tail item', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+    expect(store.isStreamingAssistant).toBe(false);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, { type: 'text_delta', turn_id: 't1', text: 'Working...' }),
+    });
+    expect(store.isStreamingAssistant).toBe(true);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'c-1',
+        name: 'read_file',
+        category: 'read',
+        input_preview: { path: 'a.rs' },
+      }),
+    });
+    expect(store.isStreamingAssistant).toBe(false);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, { type: 'text_delta', turn_id: 't1', text: 'Done.' }),
+    });
+    expect(store.isStreamingAssistant).toBe(true);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 300,
+      }),
+    });
+    expect(store.isStreamingAssistant).toBe(false);
 
     store.dispose();
   });
@@ -1828,6 +1784,213 @@ describe('HarnessStreamStore', () => {
 
     store.updateSessionMeta(makeSession({ id: 'other-session', status: 'idle' }));
     expect(untrackSpy).toHaveBeenCalledTimes(1);
+
+    store.dispose();
+  });
+
+  it('transitions child sessions to terminal status on turn_finished and never reverts terminal status to idle', async () => {
+    // 1) stop_reason: 'error' -> 'failed' and never reverts on later turn_finished
+    const errChild = makeSession({
+      id: 'child-err',
+      agent: 'subagent:research',
+      parent_session_id: 'parent-1',
+      status: 'working',
+    });
+    const { store: errStore, ws: errWs } = await openStore(errChild);
+    errWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'error',
+        duration_ms: 400,
+      }),
+    });
+    expect(errStore.status).toBe('failed');
+
+    // Subsequent turn_finished must not revert terminal 'failed' back to 'idle' or 'completed'
+    errWs.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 400,
+      }),
+    });
+    expect(errStore.status).toBe('failed');
+    errStore.dispose();
+
+    // 2) stop_reason: 'cancelled' -> 'detached'
+    const cancelChild = makeSession({
+      id: 'child-cancel',
+      agent: 'subagent:research',
+      parent_session_id: 'parent-1',
+      status: 'working',
+    });
+    const { store: cancelStore, ws: cancelWs } = await openStore(cancelChild);
+    cancelWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'cancelled',
+        duration_ms: 250,
+      }),
+    });
+    expect(cancelStore.status).toBe('detached');
+    cancelStore.dispose();
+
+    // 3) stop_reason: 'end_turn' -> 'completed'
+    const okChild = makeSession({
+      id: 'child-ok',
+      agent: 'subagent:research',
+      parent_session_id: 'parent-1',
+      status: 'working',
+    });
+    const { store: okStore, ws: okWs } = await openStore(okChild);
+    okWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 800,
+      }),
+    });
+    expect(okStore.status).toBe('completed');
+    okStore.dispose();
+
+    // 4) Non-subagent main session already terminal ('failed') is not clobbered to 'idle'
+    const failedMain = makeSession({
+      id: 'main-failed',
+      agent: 'codex',
+      parent_session_id: null,
+      status: 'failed',
+    });
+    const { store: mainStore, ws: mainWs } = await openStore(failedMain);
+    mainWs.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'error',
+        duration_ms: 300,
+      }),
+    });
+    expect(mainStore.status).toBe('failed');
+    mainStore.dispose();
+  });
+
+  it('prefers the longer non-stopped report when merging subagent_spawned and tool_call_finished', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+    const shortPreview = 'Short preview of findings.';
+    const fullReport =
+      'Complete detailed audit report covering every endpoint, edge case, and follow-up recommendation across all modules.';
+
+    // Case A: short preview arrives first in subagent_spawned, then full report in tool_call_finished
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-a',
+        name: 'spawn_agent',
+        category: 'agent',
+        input_preview: { description: 'Audit A', agent_type: 'research' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-a',
+        role: 'Audit A',
+        status: 'completed',
+        call_id: 'call-a',
+        summary: shortPreview,
+      }),
+    });
+    expect(store.subagents[0]?.summary).toBe(shortPreview);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-a',
+        stream: 'stdout',
+        chunk: fullReport,
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-a',
+        ok: true,
+        duration_ms: 300,
+        summary: 'done',
+      }),
+    });
+    expect(store.subagents[0]?.summary).toBe(fullReport);
+
+    // Case B: full report arrives first in tool_call_finished, then short preview in subagent_spawned
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 2000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'call-b',
+        name: 'spawn_agent',
+        category: 'agent',
+        input_preview: { description: 'Audit B', agent_type: 'research' },
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 2050, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-b',
+        role: 'Audit B',
+        status: 'working',
+        call_id: 'call-b',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 2100, {
+        type: 'tool_output_delta',
+        turn_id: 't1',
+        call_id: 'call-b',
+        stream: 'stdout',
+        chunk: fullReport,
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(8, 2200, {
+        type: 'tool_call_finished',
+        turn_id: 't1',
+        call_id: 'call-b',
+        ok: true,
+        duration_ms: 200,
+        summary: 'done',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(9, 2300, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-b',
+        role: 'Audit B',
+        status: 'completed',
+        call_id: 'call-b',
+        summary: shortPreview,
+      }),
+    });
+    expect(store.subagents[1]?.summary).toBe(fullReport);
 
     store.dispose();
   });

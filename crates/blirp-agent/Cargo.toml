@@ -8,6 +8,7 @@ repository.workspace = true
 description = "blirp native agent harness, multi-provider SDK, and headless subscription runtimes"
 
 [dependencies]
+axum.workspace = true
 blirp-core.workspace = true
 blake3.workspace = true
 bytes.workspace = true
@@ -30,7 +31,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 

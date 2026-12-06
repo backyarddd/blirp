@@ -841,16 +841,26 @@ async fn session_commands(
         .await;
     }
     let store = s.store.clone();
+    let harness = s.harness.clone();
     let blirp_home = s.paths.home().to_path_buf();
     let commands: Vec<CustomCommandItem> = blocking(move || {
         let session = store
             .get_session(&id)?
             .ok_or_else(|| ApiError::not_found("session"))?;
         let cwd = PathBuf::from(&session.cwd);
-        Ok(blirp_agent::skills::discover_custom_commands_in(
-            &cwd,
-            Some(&blirp_home),
-        ))
+        let mut cmds = blirp_agent::skills::discover_custom_commands_in(&cwd, Some(&blirp_home));
+        let provider_id = session.provider_id.as_deref().unwrap_or(&session.agent);
+        let mut seen: std::collections::HashSet<String> = cmds
+            .iter()
+            .map(|c| c.name.trim().trim_start_matches('/').to_ascii_lowercase())
+            .collect();
+        for cmd in harness.runtime_commands_for_session(provider_id, &cwd) {
+            let key = cmd.name.trim().trim_start_matches('/').to_ascii_lowercase();
+            if !key.is_empty() && seen.insert(key) {
+                cmds.push(cmd);
+            }
+        }
+        Ok(cmds)
     })
     .await?;
     Ok(Json(commands).into_response())
@@ -1043,7 +1053,14 @@ async fn resolve_session_approval(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn usage_summary(State(s): State<SharedState>) -> ApiResult<Json<UsageSummary>> {
+async fn usage_summary(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<ProvidersQuery>,
+) -> ApiResult<Json<UsageSummary>> {
+    let force_refresh = q.refresh.as_deref().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    });
     let store = s.store.clone();
     let ((today_usd, week_usd, total_usd, sessions_today), providers) = blocking(move || {
         let now = blirp_core::now_ms();
@@ -1053,7 +1070,7 @@ async fn usage_summary(State(s): State<SharedState>) -> ApiResult<Json<UsageSumm
         ))
     })
     .await?;
-    let quotas = s.harness.usage_quotas().await;
+    let quotas = s.harness.usage_quotas_with_refresh(force_refresh).await;
     let openrouter_remaining_usd = quotas
         .iter()
         .find(|q| q.provider_id == "openrouter")
@@ -1224,6 +1241,56 @@ enum WsEnd {
     Shutdown,
 }
 
+async fn wait_closed(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn fetch_session_status(s: &SharedState, id: &str) -> SessionStatus {
+    let store = s.store.clone();
+    let sid = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        store
+            .get_session(&sid)
+            .ok()
+            .flatten()
+            .map_or(SessionStatus::Completed, |sess| sess.status)
+    })
+    .await
+    .unwrap_or(SessionStatus::Completed)
+}
+
+async fn drain_buffered_events(
+    rx: &mut tokio::sync::broadcast::Receiver<SequencedHarnessEvent>,
+    socket: &mut WebSocket,
+    last_sent_seq: &mut i64,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(entry) => {
+                if entry.seq <= *last_sent_seq {
+                    continue;
+                }
+                *last_sent_seq = entry.seq;
+                if !send_msg(socket, &HarnessServerMessage::Event { entry }).await {
+                    return false;
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => return true,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_harness_ws(
     s: SharedState,
@@ -1235,6 +1302,7 @@ async fn run_harness_ws(
     control: bool,
     after_seq: Option<i64>,
 ) {
+    let mut closed_rx = live.subscribe_closed();
     let mut last_sent_seq: i64 = 0;
 
     let init_ok = if let Some(seq) = after_seq.filter(|&seq| seq > 0) {
@@ -1250,7 +1318,7 @@ async fn run_harness_ws(
                             send_msg(&mut socket, &snap).await
                         }
                         Err(e) => {
-                            let _ = send_error(&mut socket, &e).await;
+                            let _ = send_error(&mut socket, &id, &e).await;
                             false
                         }
                     }
@@ -1272,7 +1340,7 @@ async fn run_harness_ws(
                 send_msg(&mut socket, &snap).await
             }
             Err(e) => {
-                let _ = send_error(&mut socket, &e).await;
+                let _ = send_error(&mut socket, &id, &e).await;
                 false
             }
         }
@@ -1285,6 +1353,17 @@ async fn run_harness_ws(
 
     if !control && !send_msg(&mut socket, &HarnessServerMessage::Readonly).await {
         super::close_ws(&mut socket, None).await;
+        return;
+    }
+
+    if *closed_rx.borrow() {
+        if drain_buffered_events(&mut rx, &mut socket, &mut last_sent_seq).await {
+            let status = fetch_session_status(&s, &id).await;
+            let _ = send_msg(&mut socket, &HarnessServerMessage::Exit { status }).await;
+            super::close_ws(&mut socket, Some(super::WS_DONE)).await;
+        } else {
+            super::close_ws(&mut socket, None).await;
+        }
         return;
     }
 
@@ -1313,27 +1392,25 @@ async fn run_harness_ws(
                                 }
                             }
                             Err(e) => {
-                                let _ = send_error(&mut socket, &e).await;
+                                let _ = send_error(&mut socket, &id, &e).await;
                                 break WsEnd::Client;
                             }
                         }
                     }
                     Err(RecvError::Closed) => {
-                        let store = s.store.clone();
-                        let sid = id.clone();
-                        let status = tokio::task::spawn_blocking(move || {
-                            store
-                                .get_session(&sid)
-                                .ok()
-                                .flatten()
-                                .map_or(SessionStatus::Completed, |sess| sess.status)
-                        })
-                        .await
-                        .unwrap_or(SessionStatus::Completed);
+                        let status = fetch_session_status(&s, &id).await;
                         let _ = send_msg(&mut socket, &HarnessServerMessage::Exit { status }).await;
                         break WsEnd::Exited;
                     }
                 }
+            }
+            _ = wait_closed(&mut closed_rx) => {
+                if !drain_buffered_events(&mut rx, &mut socket, &mut last_sent_seq).await {
+                    break WsEnd::Client;
+                }
+                let status = fetch_session_status(&s, &id).await;
+                let _ = send_msg(&mut socket, &HarnessServerMessage::Exit { status }).await;
+                break WsEnd::Exited;
             }
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(_))) if !control => {}
@@ -1341,7 +1418,7 @@ async fn run_harness_ws(
                     match serde_json::from_str::<HarnessClientMessage>(&text) {
                         Ok(client_msg) => {
                             if let Err(e) = s.harness.handle_client_message(&id, client_msg).await
-                                && !send_error(&mut socket, &e).await
+                                && !send_error(&mut socket, &id, &e).await
                             {
                                 break WsEnd::Client;
                             }
@@ -1349,6 +1426,7 @@ async fn run_harness_ws(
                         Err(e) => {
                             let err_msg = HarnessServerMessage::Event {
                                 entry: SequencedHarnessEvent {
+                                    session_id: id.clone(),
                                     seq: 0,
                                     ts: blirp_core::now_ms(),
                                     event: HarnessEvent::Error {
@@ -1378,9 +1456,10 @@ async fn run_harness_ws(
     }
 }
 
-async fn send_error(socket: &mut WebSocket, err: &AgentError) -> bool {
+async fn send_error(socket: &mut WebSocket, session_id: &str, err: &AgentError) -> bool {
     let msg = HarnessServerMessage::Event {
         entry: SequencedHarnessEvent {
+            session_id: session_id.to_string(),
             seq: 0,
             ts: blirp_core::now_ms(),
             event: HarnessEvent::Error {
@@ -1895,6 +1974,8 @@ mod tests {
             context_limit: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         };
         store.insert_session(&session).unwrap();
 

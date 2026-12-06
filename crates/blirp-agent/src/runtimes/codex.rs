@@ -1137,6 +1137,7 @@ async fn cancel_codex_turn(
         final_text: std::mem::take(&mut state.final_text),
         stop_reason: StopReason::Cancelled,
         quota_updates: std::mem::take(&mut state.quota_updates),
+        discovered_commands: Vec::new(),
     })
 }
 
@@ -1412,63 +1413,164 @@ pub async fn run_turn(
     {
         thread_params.insert("developerInstructions".to_string(), json!(sys));
     }
-    let thread_method = if let Some(ext_id) = req
+    let wants_resume = req
         .external_session_id
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        thread_params.insert("threadId".to_string(), json!(ext_id));
-        "thread/resume"
-    } else {
-        "thread/start"
-    };
-    let thread_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": thread_method,
-        "params": JsonValue::Object(thread_params),
-    });
-    write_json_line(&mut stdin, &thread_req).await?;
-    let (thread_res, _) = match wait_for_rpc_response(
-        2,
-        &req.turn_id,
-        &mut stdin,
-        &mut lines,
-        &mut child,
-        &mut stderr_task,
-        &tx,
-        &approve,
-        &cancel,
-        &mut state,
-        req.quota.as_ref(),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(RuntimeError::Cancelled) => {
-            child.kill_tree().await;
-            return Err(RuntimeError::Cancelled);
+        .is_some_and(|s| !s.trim().is_empty());
+    let mut resumed_existing = false;
+    let mut next_rpc_id: u64 = 3;
+
+    let thread_res = if wants_resume {
+        let mut resume_params = thread_params.clone();
+        if let Some(ext_id) = req
+            .external_session_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            resume_params.insert("threadId".to_string(), json!(ext_id));
         }
-        Err(e) => return Err(e),
+        let resume_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/resume",
+            "params": JsonValue::Object(resume_params),
+        });
+        write_json_line(&mut stdin, &resume_req).await?;
+        match wait_for_rpc_response(
+            2,
+            &req.turn_id,
+            &mut stdin,
+            &mut lines,
+            &mut child,
+            &mut stderr_task,
+            &tx,
+            &approve,
+            &cancel,
+            &mut state,
+            req.quota.as_ref(),
+        )
+        .await
+        {
+            Ok((res, _)) => {
+                resumed_existing = true;
+                res
+            }
+            Err(RuntimeError::Cancelled) => {
+                child.kill_tree().await;
+                return Err(RuntimeError::Cancelled);
+            }
+            Err(RuntimeError::Protocol(err_msg)) => {
+                tracing::debug!(
+                    error = %err_msg,
+                    "codex thread/resume failed; falling back to thread/start with handoff"
+                );
+                let start_id = next_rpc_id;
+                next_rpc_id += 1;
+                let start_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": start_id,
+                    "method": "thread/start",
+                    "params": JsonValue::Object(thread_params),
+                });
+                write_json_line(&mut stdin, &start_req).await?;
+                match wait_for_rpc_response(
+                    start_id,
+                    &req.turn_id,
+                    &mut stdin,
+                    &mut lines,
+                    &mut child,
+                    &mut stderr_task,
+                    &tx,
+                    &approve,
+                    &cancel,
+                    &mut state,
+                    req.quota.as_ref(),
+                )
+                .await
+                {
+                    Ok((res, _)) => res,
+                    Err(RuntimeError::Cancelled) => {
+                        child.kill_tree().await;
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        let start_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": JsonValue::Object(thread_params),
+        });
+        write_json_line(&mut stdin, &start_req).await?;
+        match wait_for_rpc_response(
+            2,
+            &req.turn_id,
+            &mut stdin,
+            &mut lines,
+            &mut child,
+            &mut stderr_task,
+            &tx,
+            &approve,
+            &cancel,
+            &mut state,
+            req.quota.as_ref(),
+        )
+        .await
+        {
+            Ok((res, _)) => res,
+            Err(RuntimeError::Cancelled) => {
+                child.kill_tree().await;
+                return Err(RuntimeError::Cancelled);
+            }
+            Err(e) => return Err(e),
+        }
     };
 
     let thread_id = extract_thread_id(&thread_res)
-        .or_else(|| req.external_session_id.clone())
+        .or_else(|| {
+            resumed_existing
+                .then(|| req.external_session_id.clone())
+                .flatten()
+        })
         .ok_or_else(|| {
             RuntimeError::Protocol(format!(
-                "codex `{thread_method}` response missing threadId: {thread_res}"
+                "codex thread response missing threadId: {thread_res}"
             ))
         })?;
     state.main_thread_id = Some(thread_id.clone());
 
-    let mut next_rpc_id: u64 = 4;
+    let mut accumulated_prompt = req.prompt.clone();
+    let initial_prompt = if !resumed_existing
+        && let Some(handoff) = req
+            .resume_handoff
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        && !req.prompt.contains("[blirp harness session continuation")
+        && !req.prompt.contains("[Cross-engine model handoff")
+    {
+        format!("{handoff}\n\n{}", req.prompt)
+    } else {
+        req.prompt.clone()
+    };
 
     // 4. turn/start
-    let turn_req =
-        build_codex_turn_start_request(3, &thread_id, &req, &req.prompt, &req.attachments);
+    let turn_start_rpc_id = next_rpc_id;
+    next_rpc_id += 1;
+    let turn_req = build_codex_turn_start_request(
+        turn_start_rpc_id,
+        &thread_id,
+        &req,
+        &initial_prompt,
+        &req.attachments,
+    );
     write_json_line(&mut stdin, &turn_req).await?;
     let (turn_res, mut turn_outcome) = match wait_for_rpc_response(
-        3,
+        turn_start_rpc_id,
         &req.turn_id,
         &mut stdin,
         &mut lines,
@@ -1531,6 +1633,28 @@ pub async fn run_turn(
                     ignored_turn_ids.insert(tid.clone());
                 }
                 if let Some(steer_msg) = fallback_steer.take() {
+                    let board = req
+                        .board_reader
+                        .as_ref()
+                        .map(|reader| reader())
+                        .unwrap_or_default();
+                    let framed = crate::context::format_mid_turn_steer(
+                        &steer_msg.text,
+                        Some(&accumulated_prompt),
+                        &board,
+                        true,
+                    );
+                    if !steer_msg.text.trim().is_empty() {
+                        accumulated_prompt.push_str(&format!(
+                            "\n\nFollow-up update:\n{}",
+                            steer_msg.text.trim()
+                        ));
+                    }
+                    let start_text = if framed.is_empty() {
+                        steer_msg.text.as_str()
+                    } else {
+                        framed.as_str()
+                    };
                     let start_id = next_rpc_id;
                     next_rpc_id += 1;
                     state.streamed_text = false;
@@ -1538,7 +1662,7 @@ pub async fn run_turn(
                         start_id,
                         &thread_id,
                         &req,
-                        &steer_msg.text,
+                        start_text,
                         &steer_msg.attachments,
                     );
                     write_json_line(&mut stdin, &start_req).await?;
@@ -1547,6 +1671,22 @@ pub async fn run_turn(
                 continue;
             }
             steer_msg = recv_steer(req.steer.as_ref()), if pending_steer.is_none() && fallback_steer.is_none() && pending_fallback_start.is_none() => {
+                let board = req
+                    .board_reader
+                    .as_ref()
+                    .map(|reader| reader())
+                    .unwrap_or_default();
+                let framed = crate::context::format_mid_turn_steer(
+                    &steer_msg.text,
+                    None,
+                    &board,
+                    false,
+                );
+                let steer_input_text = if framed.is_empty() {
+                    steer_msg.text.as_str()
+                } else {
+                    framed.as_str()
+                };
                 let steer_id = next_rpc_id;
                 next_rpc_id += 1;
                 let mut params = serde_json::Map::new();
@@ -1557,7 +1697,7 @@ pub async fn run_turn(
                 params.insert(
                     "input".to_string(),
                     build_codex_turn_input(
-                        &steer_msg.text,
+                        steer_input_text,
                         &req.cwd,
                         &req.blirp_home,
                         &req.session_id,
@@ -1656,6 +1796,26 @@ pub async fn run_turn(
                 };
                 if let Some(steer_msg) = next_steer {
                     fallback_deadline = None;
+                    let board = req
+                        .board_reader
+                        .as_ref()
+                        .map(|reader| reader())
+                        .unwrap_or_default();
+                    let framed = crate::context::format_mid_turn_steer(
+                        &steer_msg.text,
+                        Some(&accumulated_prompt),
+                        &board,
+                        is_expected_interrupt,
+                    );
+                    if !steer_msg.text.trim().is_empty() {
+                        accumulated_prompt
+                            .push_str(&format!("\n\nFollow-up update:\n{}", steer_msg.text.trim()));
+                    }
+                    let start_text = if framed.is_empty() {
+                        steer_msg.text.as_str()
+                    } else {
+                        framed.as_str()
+                    };
                     let start_id = next_rpc_id;
                     next_rpc_id += 1;
                     state.streamed_text = false;
@@ -1663,7 +1823,7 @@ pub async fn run_turn(
                         start_id,
                         &thread_id,
                         &req,
-                        &steer_msg.text,
+                        start_text,
                         &steer_msg.attachments,
                     );
                     write_json_line(&mut stdin, &start_req).await?;
@@ -1698,10 +1858,18 @@ pub async fn run_turn(
                         fallback_steer = Some(steer_msg);
                         fallback_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                    } else if let Some(res) = msg.get("result")
-                        && let Some(tid) = extract_turn_id(res)
-                    {
-                        state.active_turn_id = Some(tid);
+                    } else {
+                        if !steer_msg.text.trim().is_empty() {
+                            accumulated_prompt.push_str(&format!(
+                                "\n\nFollow-up update:\n{}",
+                                steer_msg.text.trim()
+                            ));
+                        }
+                        if let Some(res) = msg.get("result")
+                            && let Some(tid) = extract_turn_id(res)
+                        {
+                            state.active_turn_id = Some(tid);
+                        }
                     }
                 }
             } else if pending_fallback_start == Some(resp_id) {
@@ -1733,6 +1901,7 @@ pub async fn run_turn(
             final_text: state.final_text,
             stop_reason: StopReason::EndTurn,
             quota_updates: state.quota_updates,
+            discovered_commands: Vec::new(),
         }),
         Some(Err(err)) => Err(RuntimeError::Protocol(err)),
         None => Err(RuntimeError::Exited(

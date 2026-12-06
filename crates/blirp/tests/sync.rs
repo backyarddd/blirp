@@ -1188,6 +1188,8 @@ async fn presence_follows_connections() {
         context_limit: 0,
         cache_read_tokens: 0,
         cache_write_tokens: 0,
+        spawned_by_tool_call_id: None,
+        agent_type: None,
     };
     store
         .insert_session(&mk("on-c", &c_id, SessionStatus::Working, now - 7_200_000))

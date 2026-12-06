@@ -149,7 +149,7 @@ export class UsageStore {
     this.error = null;
     const task = (async () => {
       try {
-        const fetched = await api.usage();
+        const fetched = await api.usage(force);
         const merged = mergeQuotas(this.quotas, fetched.quotas);
         this.quotas = merged;
         this.summary = { ...fetched, quotas: merged };

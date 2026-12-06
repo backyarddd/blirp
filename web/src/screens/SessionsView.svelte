@@ -161,43 +161,45 @@
   {/if}
 
   <section class="main" class:harness-canvas={isSingleHarness}>
-    <div class="bar">
-      <button type="button" class="icon-btn drawer-btn" aria-label="Show sessions list" onclick={() => (app.sidebarOpen = true)}>
-        <Menu size={18} />
-      </button>
-      <nav class="crumbs ellipsis" aria-label="Breadcrumb">
-        {#if project?.chats}
-          <span>Chats</span>
-        {:else if project}
-          <a href={href.project(project.id)}>{project.name}</a>
-        {:else}
-          <span>All projects</span>
-        {/if}
-        <span class="sep" aria-hidden="true">/</span>
-        <a href={href.sessions()} aria-current={session ? undefined : 'page'}>Sessions</a>
-        {#if session}
+    {#if !isSingleHarness}
+      <div class="bar">
+        <button type="button" class="icon-btn drawer-btn" aria-label="Show sessions list" onclick={() => (app.sidebarOpen = true)}>
+          <Menu size={18} />
+        </button>
+        <nav class="crumbs ellipsis" aria-label="Breadcrumb">
+          {#if project?.chats}
+            <span>Chats</span>
+          {:else if project}
+            <a href={href.project(project.id)}>{project.name}</a>
+          {:else}
+            <span>All projects</span>
+          {/if}
           <span class="sep" aria-hidden="true">/</span>
-          <span class="current ellipsis" aria-current="page">{sessionTitle(session)}</span>
+          <a href={href.sessions()} aria-current={session ? undefined : 'page'}>Sessions</a>
+          {#if session}
+            <span class="sep" aria-hidden="true">/</span>
+            <span class="current ellipsis" aria-current="page">{sessionTitle(session)}</span>
+          {/if}
+        </nav>
+        <span class="spacer"></span>
+        {#if session}
+          <SessionToolbar {session} />
+          {#if !split}
+            <button
+              type="button"
+              class="icon-btn sm"
+              aria-label="Close session view"
+              title="Close session view ({shortcutLabel('W', isMac)})"
+              onclick={() => closeCurrentSession(session.id)}
+            >
+              <X size={15} />
+            </button>
+          {/if}
         {/if}
-      </nav>
-      <span class="spacer"></span>
+      </div>
       {#if session}
-        <SessionToolbar {session} />
-        {#if !split}
-          <button
-            type="button"
-            class="icon-btn sm"
-            aria-label="Close session view"
-            title="Close session view ({shortcutLabel('W', isMac)})"
-            onclick={() => closeCurrentSession(session.id)}
-          >
-            <X size={15} />
-          </button>
-        {/if}
+        {#key session.id}<CompactionHint {session} />{/key}
       {/if}
-    </div>
-    {#if session}
-      {#key session.id}<CompactionHint {session} />{/key}
     {/if}
 
     <div class="frame" class:card={!isSingleHarness && !split} class:split class:harness-frame={isSingleHarness}>
@@ -264,7 +266,19 @@
           {/each}
         </div>
       {:else if session}
-        <SessionPane {session} autofocus sharedOverview={overview} />
+        <SessionPane
+          {session}
+          autofocus
+          sharedOverview={overview}
+          unifiedHeader={isSingleHarness
+            ? {
+                projectName: project?.chats ? 'Chats' : (project?.name ?? 'All projects'),
+                projectHref: project && !project.chats ? href.project(project.id) : null,
+                onopensidebar: () => (app.sidebarOpen = true),
+                onclose: () => closeCurrentSession(session.id),
+              }
+            : undefined}
+        />
       {:else if sessionId && missing}
         <div class="empty">
           <h2>Session unavailable</h2>
@@ -320,12 +334,6 @@
   .main.harness-canvas {
     padding: 0;
     gap: 0;
-  }
-  .main.harness-canvas > .bar {
-    padding: 8px 16px;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg);
-    min-height: 44px;
   }
   .bar {
     display: flex;
@@ -499,9 +507,6 @@
     }
     .main.harness-canvas {
       padding: 0;
-    }
-    .main.harness-canvas > .bar {
-      padding: 6px 10px;
     }
     .frame {
       border-radius: 8px;

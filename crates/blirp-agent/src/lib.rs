@@ -4,8 +4,10 @@
 
 pub mod catalog;
 pub mod compact;
+pub mod context;
 pub mod diff;
 pub mod engine;
+pub mod harness_rules;
 pub mod hooks;
 pub mod ir;
 pub mod loops;

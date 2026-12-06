@@ -1,13 +1,16 @@
-//! Local-only SQLite persistence for native/runtime harness turns, file
-//! checkpoints, task boards, and permission allowlists (V21).
+//! Local-only SQLite persistence for native/runtime harness turns, live
+//! events, file checkpoints, task boards, and permission allowlists (V21/V22).
 //!
 //! None of these tables enter `outbox` or `hub_log`: exact provider blobs
 //! (thinking signatures, encrypted reasoning content, raw pre-edit file bytes)
 //! stay local to the machine running the session, while human-readable redacted
 //! summaries replicate through `events`.
 
+use super::sessions::IS_CHILD;
 use super::{Result, Store, all, one};
-use crate::model::{BoardItem, HarnessCheckpoint, ProviderUsageSummary};
+use crate::model::{
+    BoardItem, HarnessCheckpoint, HarnessEvent, ProviderUsageSummary, SequencedHarnessEvent,
+};
 use rusqlite::params;
 
 /// One persisted canonical turn row for exact provider replay.
@@ -379,78 +382,147 @@ impl Store {
         })
     }
 
-    /// Spend rollup across non-deleted sessions: `(today_usd, week_usd, total_usd, sessions_today)`.
+    /// Persist or update a sequenced live harness event for `ev.session_id`.
+    /// Coalesced deltas sharing the same `(session_id, seq)` overwrite in place.
+    pub fn append_harness_event(&self, ev: &SequencedHarnessEvent) -> Result<()> {
+        let json = serde_json::to_string(&ev.event)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO harness_events(session_id, seq, ts, event_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, seq) DO UPDATE SET
+                    ts = excluded.ts,
+                    event_json = excluded.event_json",
+                params![ev.session_id, ev.seq, ev.ts, json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Load persisted live harness events for `session_id` ordered by `seq ASC`.
+    /// Corrupt or unparseable rows are skipped cleanly rather than failing the load.
+    pub fn list_harness_events(&self, session_id: &str) -> Result<Vec<SequencedHarnessEvent>> {
+        let rows: Vec<(i64, i64, String)> = self.read(|c| {
+            all(
+                c,
+                "SELECT seq, ts, event_json
+                   FROM harness_events
+                  WHERE session_id = ?1
+                  ORDER BY seq ASC",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, ts, event_json) in rows {
+            match serde_json::from_str::<HarnessEvent>(&event_json) {
+                Ok(event) => out.push(SequencedHarnessEvent {
+                    session_id: session_id.to_string(),
+                    seq,
+                    ts,
+                    event,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id,
+                        seq,
+                        error = %err,
+                        "skipping corrupt harness_events row"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete all persisted live harness events for `session_id`.
+    pub fn delete_harness_events(&self, session_id: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM harness_events WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Spend rollup across non-deleted, non-child sessions:
+    /// `(today_usd, week_usd, total_usd, sessions_today)`.
+    /// Child subagent sessions are excluded because their usage/cost rolls up
+    /// into their parent session rows.
     pub fn spend_summary(&self, now_ms: i64) -> Result<(f64, f64, f64, i64)> {
         let today_cutoff = now_ms.saturating_sub(86_400_000);
         let week_cutoff = now_ms.saturating_sub(7 * 86_400_000);
+        let sql = format!(
+            "SELECT
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
+                 COALESCE(SUM(cost_usd), 0.0),
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0)
+               FROM sessions
+              WHERE NOT {IS_CHILD}
+                AND NOT EXISTS (
+                  SELECT 1 FROM projects p
+                   WHERE p.id = sessions.project_id
+                     AND p.deleted = 1
+                     AND p.merged_into IS NULL
+              )"
+        );
         self.read(|c| {
-            let row = c.query_row(
-                "SELECT
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
-                     COALESCE(SUM(cost_usd), 0.0),
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0)
-                   FROM sessions
-                  WHERE NOT EXISTS (
-                      SELECT 1 FROM projects p
-                       WHERE p.id = sessions.project_id
-                         AND p.deleted = 1
-                         AND p.merged_into IS NULL
-                  )",
-                params![today_cutoff, week_cutoff],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+            let row = c.query_row(&sql, params![today_cutoff, week_cutoff], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             Ok(row)
         })
     }
 
-    /// Per-provider usage rollup across non-deleted projects, grouped by
-    /// `COALESCE(NULLIF(provider_id, ''), agent)` and `engine_kind`.
+    /// Per-provider usage rollup across non-deleted projects (excluding child
+    /// subagent sessions whose usage/cost already rolls up into their parent),
+    /// grouped by `COALESCE(NULLIF(provider_id, ''), agent)` and `engine_kind`.
     pub fn provider_usage_summary(&self, now_ms: i64) -> Result<Vec<ProviderUsageSummary>> {
         let today_cutoff = now_ms.saturating_sub(86_400_000);
         let week_cutoff = now_ms.saturating_sub(7 * 86_400_000);
+        let sql = format!(
+            "SELECT
+                 COALESCE(NULLIF(provider_id, ''), agent) AS resolved_provider,
+                 engine_kind,
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
+                 COALESCE(SUM(cost_usd), 0.0),
+                 COALESCE(SUM(tokens_in), 0),
+                 COALESCE(SUM(tokens_out), 0),
+                 COALESCE(SUM(cache_read_tokens), 0),
+                 COALESCE(SUM(cache_write_tokens), 0),
+                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0),
+                 COUNT(*)
+               FROM sessions
+              WHERE NOT {IS_CHILD}
+                AND NOT EXISTS (
+                  SELECT 1 FROM projects p
+                   WHERE p.id = sessions.project_id
+                     AND p.deleted = 1
+                     AND p.merged_into IS NULL
+              )
+              GROUP BY resolved_provider, engine_kind
+              ORDER BY COALESCE(SUM(cost_usd), 0.0) DESC,
+                       (COALESCE(SUM(tokens_in), 0) + COALESCE(SUM(tokens_out), 0)) DESC"
+        );
         self.read(|c| {
-            all(
-                c,
-                "SELECT
-                     COALESCE(NULLIF(provider_id, ''), agent) AS resolved_provider,
-                     engine_kind,
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
-                     COALESCE(SUM(cost_usd), 0.0),
-                     COALESCE(SUM(tokens_in), 0),
-                     COALESCE(SUM(tokens_out), 0),
-                     COALESCE(SUM(cache_read_tokens), 0),
-                     COALESCE(SUM(cache_write_tokens), 0),
-                     COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0),
-                     COUNT(*)
-                   FROM sessions
-                  WHERE NOT EXISTS (
-                      SELECT 1 FROM projects p
-                       WHERE p.id = sessions.project_id
-                         AND p.deleted = 1
-                         AND p.merged_into IS NULL
-                  )
-                  GROUP BY resolved_provider, engine_kind
-                  ORDER BY COALESCE(SUM(cost_usd), 0.0) DESC,
-                           (COALESCE(SUM(tokens_in), 0) + COALESCE(SUM(tokens_out), 0)) DESC",
-                params![today_cutoff, week_cutoff],
-                |r| {
-                    Ok(ProviderUsageSummary {
-                        provider_id: r.get(0)?,
-                        engine_kind: r.get(1)?,
-                        today_usd: r.get(2)?,
-                        week_usd: r.get(3)?,
-                        total_usd: r.get(4)?,
-                        tokens_in: r.get(5)?,
-                        tokens_out: r.get(6)?,
-                        cache_read_tokens: r.get(7)?,
-                        cache_write_tokens: r.get(8)?,
-                        sessions_today: r.get(9)?,
-                        sessions_total: r.get(10)?,
-                    })
-                },
-            )
+            all(c, &sql, params![today_cutoff, week_cutoff], |r| {
+                Ok(ProviderUsageSummary {
+                    provider_id: r.get(0)?,
+                    engine_kind: r.get(1)?,
+                    today_usd: r.get(2)?,
+                    week_usd: r.get(3)?,
+                    total_usd: r.get(4)?,
+                    tokens_in: r.get(5)?,
+                    tokens_out: r.get(6)?,
+                    cache_read_tokens: r.get(7)?,
+                    cache_write_tokens: r.get(8)?,
+                    sessions_today: r.get(9)?,
+                    sessions_total: r.get(10)?,
+                })
+            })
         })
     }
 }
@@ -541,6 +613,8 @@ mod tests {
             context_limit: 0,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
         }
     }
 
@@ -767,5 +841,222 @@ mod tests {
         assert_eq!(providers[2].engine_kind, EngineKind::Runtime);
         assert_eq!(providers[2].sessions_today, 0);
         assert_eq!(providers[2].sessions_total, 1);
+    }
+
+    #[test]
+    fn harness_events_append_coalesce_list_and_delete() {
+        let (_dir, store) = temp_store();
+        let ev1 = SequencedHarnessEvent {
+            session_id: "s1".into(),
+            seq: 1,
+            ts: 1_000,
+            event: HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: "Hel".into(),
+            },
+        };
+        let ev2 = SequencedHarnessEvent {
+            session_id: "s1".into(),
+            seq: 2,
+            ts: 2_000,
+            event: HarnessEvent::SubagentSpawned {
+                child_session_id: "child-1".into(),
+                role: "research".into(),
+                status: SessionStatus::Working,
+                call_id: Some("call-1".into()),
+                description: Some("Inspect codebase".into()),
+                agent_type: Some("research".into()),
+                model_id: Some("claude-sonnet-4-6".into()),
+                tokens_used: Some(1_234),
+                tool_uses: Some(3),
+                summary: None,
+                started_at: Some(2_000),
+                ended_at: None,
+            },
+        };
+        let other = SequencedHarnessEvent {
+            session_id: "s2".into(),
+            seq: 1,
+            ts: 1_500,
+            event: HarnessEvent::TextDelta {
+                turn_id: "t2".into(),
+                text: "other".into(),
+            },
+        };
+
+        store.append_harness_event(&ev2).unwrap();
+        store.append_harness_event(&ev1).unwrap();
+        store.append_harness_event(&other).unwrap();
+
+        // Coalesce seq 1 in place with updated text and ts.
+        let ev1_updated = SequencedHarnessEvent {
+            session_id: "s1".into(),
+            seq: 1,
+            ts: 1_250,
+            event: HarnessEvent::TextDelta {
+                turn_id: "t1".into(),
+                text: "Hello world".into(),
+            },
+        };
+        store.append_harness_event(&ev1_updated).unwrap();
+
+        // Inject a corrupt row for s1 to ensure list_harness_events skips it cleanly.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_events(session_id, seq, ts, event_json) VALUES (?1, ?2, ?3, ?4)",
+                    params!["s1", 3_i64, 3_000_i64, "{not valid json"],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let listed = store.list_harness_events("s1").unwrap();
+        assert_eq!(listed, vec![ev1_updated, ev2]);
+
+        store.delete_harness_events("s1").unwrap();
+        assert!(store.list_harness_events("s1").unwrap().is_empty());
+        assert_eq!(
+            store.list_harness_events("s2").unwrap(),
+            vec![other.clone()]
+        );
+
+        // Deleting a session cleans up its harness_events (and child subagents' harness_events).
+        let parent = sample_session("s2", "p1", 5_000, 0.0);
+        let mut child = sample_session("s2-child", "p1", 5_100, 0.0);
+        child.agent = "subagent:research".into();
+        child.parent_session_id = Some("s2".into());
+        store.insert_session(&parent).unwrap();
+        store.insert_session(&child).unwrap();
+        store
+            .append_harness_event(&SequencedHarnessEvent {
+                session_id: "s2-child".into(),
+                seq: 1,
+                ts: 5_100,
+                event: HarnessEvent::TextDelta {
+                    turn_id: "tc".into(),
+                    text: "child".into(),
+                },
+            })
+            .unwrap();
+        store.delete_session("s2").unwrap();
+        assert!(store.list_harness_events("s2").unwrap().is_empty());
+        assert!(store.list_harness_events("s2-child").unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_subagent_columns_roundtrip_and_list_child_sessions() {
+        let (_dir, store) = temp_store();
+        let parent = sample_session("parent-1", "p1", 1_000, 0.0);
+        store.insert_session(&parent).unwrap();
+
+        let mut child_b = sample_session("child-b", "p1", 2_000, 0.1);
+        child_b.agent = "subagent:coder".into();
+        child_b.parent_session_id = Some("parent-1".into());
+        child_b.spawned_by_tool_call_id = Some("toolu_b".into());
+        child_b.agent_type = Some("coder".into());
+
+        let mut child_a = sample_session("child-a", "p1", 1_500, 0.05);
+        child_a.agent = "subagent:research".into();
+        child_a.parent_session_id = Some("parent-1".into());
+        child_a.spawned_by_tool_call_id = Some("toolu_a".into());
+        child_a.agent_type = Some("research".into());
+
+        // A user-forked/continued session has parent_session_id set, origin Blirp, regular agent:
+        // must NOT be returned by list_child_sessions (IS_CHILD excludes it).
+        let mut fork = sample_session("fork-1", "p1", 1_800, 0.0);
+        fork.agent = "claude".into();
+        fork.origin = SessionOrigin::Blirp;
+        fork.parent_session_id = Some("parent-1".into());
+
+        store.insert_session(&child_b).unwrap();
+        store.insert_session(&child_a).unwrap();
+        store.insert_session(&fork).unwrap();
+
+        let loaded_a = store.get_session("child-a").unwrap().unwrap();
+        assert_eq!(loaded_a.spawned_by_tool_call_id.as_deref(), Some("toolu_a"));
+        assert_eq!(loaded_a.agent_type.as_deref(), Some("research"));
+
+        let children = store.list_child_sessions("parent-1").unwrap();
+        assert_eq!(
+            children.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["child-a", "child-b"]
+        );
+        assert_eq!(
+            children[0].spawned_by_tool_call_id.as_deref(),
+            Some("toolu_a")
+        );
+        assert_eq!(children[0].agent_type.as_deref(), Some("research"));
+        assert_eq!(
+            children[1].spawned_by_tool_call_id.as_deref(),
+            Some("toolu_b")
+        );
+        assert_eq!(children[1].agent_type.as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn spend_and_provider_usage_exclude_child_subagents_to_avoid_double_counting() {
+        let (_dir, store) = temp_store();
+        let now = 100 * 86_400_000_i64;
+
+        let active_proj = Project {
+            id: "p-active".into(),
+            name: "Active".into(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            chats: false,
+            merged_into: None,
+        };
+        store.apply(Change::Project(active_proj)).unwrap();
+
+        // Parent row already includes its own usage ($1.00, 1000 in, 400 out)
+        // plus rolled-up child usage ($0.50, 500 in, 200 out) = $1.50, 1500 in, 600 out.
+        let mut parent = sample_session("parent-rollup", "p-active", now - 1_000, 1.50);
+        parent.tokens_in = 1500;
+        parent.tokens_out = 600;
+        store.insert_session(&parent).unwrap();
+
+        // Native subagent child row records its own usage ($0.50, 500 in, 200 out).
+        let mut child = sample_session("child-rollup", "p-active", now - 900, 0.50);
+        child.agent = "subagent:coder".into();
+        child.parent_session_id = Some("parent-rollup".into());
+        child.tokens_in = 500;
+        child.tokens_out = 200;
+        store.insert_session(&child).unwrap();
+
+        // External CLI subagent child row must also be excluded.
+        let mut ext_child = sample_session("ext-child-rollup", "p-active", now - 800, 0.75);
+        ext_child.origin = SessionOrigin::External;
+        ext_child.agent = "subagent:research".into();
+        ext_child.parent_session_id = Some("parent-rollup".into());
+        ext_child.tokens_in = 800;
+        ext_child.tokens_out = 300;
+        store.insert_session(&ext_child).unwrap();
+
+        // User-forked/continued session (origin Blirp, regular agent) is NOT a child subagent
+        // and MUST still be counted.
+        let mut fork = sample_session("fork-session", "p-active", now - 500, 0.25);
+        fork.agent = "native".into();
+        fork.origin = SessionOrigin::Blirp;
+        fork.parent_session_id = Some("parent-rollup".into());
+        fork.tokens_in = 250;
+        fork.tokens_out = 100;
+        store.insert_session(&fork).unwrap();
+
+        let (today, week, total, sessions_today) = store.spend_summary(now).unwrap();
+        assert!((today - 1.75).abs() < 1e-9, "today={today}");
+        assert!((week - 1.75).abs() < 1e-9, "week={week}");
+        assert!((total - 1.75).abs() < 1e-9, "total={total}");
+        assert_eq!(sessions_today, 2);
+
+        let providers = store.provider_usage_summary(now).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].provider_id, "anthropic");
+        assert!((providers[0].total_usd - 1.75).abs() < 1e-9);
+        assert_eq!(providers[0].tokens_in, 1750);
+        assert_eq!(providers[0].tokens_out, 700);
+        assert_eq!(providers[0].sessions_today, 2);
+        assert_eq!(providers[0].sessions_total, 2);
     }
 }
