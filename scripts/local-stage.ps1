@@ -9,14 +9,17 @@
   Pass -Sandbox to launch the freshly built binary in a throwaway BLIRP_HOME on a random port
   without touching your real ~/.blirp database or live sessions.
 
-  Pass -Install to immediately run `target/release/blirp.exe update --from-local target/release/blirp.exe`,
+  Pass -Install to run `target/release/blirp.exe update --from-local target/release/blirp.exe`,
   which backs up your currently installed binary and atomically installs the local build.
+  By default, -Install spawns the updater detached from the caller's process tree/Job Object
+  (safe from inside blirp sessions); pass -Foreground alongside -Install to run synchronously.
 #>
 [CmdletBinding()]
 param(
   [switch]$Sandbox,
   [switch]$Install,
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$Foreground
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,9 +67,30 @@ try {
 
   if ($Install) {
     Write-Host ""
-    Write-Host '==> Installing local build with automatic rollback backup...' -ForegroundColor Cyan
-    & $BinPath update --from-local $BinPath
-    if ($LASTEXITCODE -ne 0) { throw "blirp update --from-local failed ($LASTEXITCODE)" }
+    if ($Foreground) {
+      Write-Host '==> Installing local build with automatic rollback backup...' -ForegroundColor Cyan
+      & $BinPath update --from-local $BinPath
+      if ($LASTEXITCODE -ne 0) { throw "blirp update --from-local failed ($LASTEXITCODE)" }
+      return
+    }
+
+    Write-Host '==> Spawning detached local updater (safe from inside blirp sessions)...' -ForegroundColor Cyan
+    $cmdLine = "`"$BinPath`" update --from-local `"$BinPath`""
+    $envBlock = [string[]](Get-ChildItem Env: | ForEach-Object { "$($_.Name)=$($_.Value)" })
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -Property @{
+      ShowWindow = [uint16]0
+      EnvironmentVariables = $envBlock
+    } -ClientOnly
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+      CommandLine = $cmdLine
+      CurrentDirectory = $RepoRoot
+      ProcessStartupInformation = $startup
+    }
+    if ($null -eq $res -or $res.ReturnValue -ne 0) {
+      throw "Failed to spawn detached updater via Win32_Process.Create (ReturnValue=$($res.ReturnValue)). Run from an external terminal with -Install -Foreground."
+    }
+    Write-Host "Detached updater started (PID $($res.ProcessId))." -ForegroundColor Green
+    Write-Host "The daemon will stop, swap blirp.exe, and restart shortly. Check ~/.blirp/logs/update.log and ~/.blirp/runtime.json."
     return
   }
 
