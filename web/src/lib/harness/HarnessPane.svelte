@@ -6,6 +6,7 @@
   import { api, errorMessage } from '../api/client';
   import type { ProvidersOverview, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
+  import { readNumberPref, writePref } from '../prefs';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive, isSubagent } from '../status';
@@ -218,6 +219,79 @@
     window.addEventListener('pointerup', onUp);
   }
 
+  const MIN_DRAWER_W = 290;
+  const MAX_DRAWER_W = 1100;
+  let customDrawerWidth: number | null = $state(
+    readNumberPref('blirp.drawer.width', MIN_DRAWER_W, MAX_DRAWER_W, 0) || null,
+  );
+  let resizingDrawer = $state(false);
+  let mainEl: HTMLDivElement | undefined = $state();
+  let stopDrawerResize: (() => void) | null = null;
+  $effect(() => () => stopDrawerResize?.());
+
+  function startDrawerResize(e: PointerEvent, currentElWidth: number): void {
+    if (e.button !== 0 || compact || inSplit) return;
+    e.preventDefault();
+    stopDrawerResize?.();
+    const handleEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const pointerId = e.pointerId;
+    if (handleEl) {
+      try {
+        handleEl.setPointerCapture(pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable (e.g. synthetic events).
+      }
+    }
+    const startX = e.clientX;
+    const startW = customDrawerWidth ?? currentElWidth;
+    resizingDrawer = true;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: PointerEvent): void => {
+      const containerW = mainEl?.clientWidth || window.innerWidth;
+      const maxW = Math.min(MAX_DRAWER_W, Math.max(MIN_DRAWER_W, containerW - 320));
+      customDrawerWidth = Math.round(
+        Math.min(maxW, Math.max(MIN_DRAWER_W, startW + (startX - ev.clientX))),
+      );
+    };
+    const finish = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      if (handleEl) {
+        try {
+          if (handleEl.hasPointerCapture(pointerId)) {
+            handleEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore if pointer capture was already released.
+        }
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      resizingDrawer = false;
+      stopDrawerResize = null;
+      if (customDrawerWidth !== null) {
+        writePref('blirp.drawer.width', String(customDrawerWidth));
+      }
+    };
+    stopDrawerResize = finish;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
+  }
+
+  function resetDrawerWidth(): void {
+    customDrawerWidth = null;
+    try {
+      localStorage.removeItem('blirp.drawer.width');
+    } catch {
+      // Storage unavailable (private mode / blocked site data).
+    }
+  }
+
   function toggleDrawer(tab: DrawerTab): void {
     activeDrawer = activeDrawer === tab ? null : tab;
   }
@@ -367,7 +441,7 @@
     {/if}
   {/if}
 
-  <div class="harness-main">
+  <div class="harness-main" bind:this={mainEl}>
     <div class="stream-col">
       <HarnessStream
         bind:this={streamRef}
@@ -455,9 +529,14 @@
         tab={activeDrawer}
         {diffTick}
         {compact}
+        showHeader={compact || isChildSession}
         {inSplit}
         {focusMemoryTick}
         fileTarget={openFileTarget}
+        customWidth={customDrawerWidth}
+        resizing={resizingDrawer}
+        onstartresize={startDrawerResize}
+        onresetwidth={resetDrawerWidth}
         onselecttab={(t) => (activeDrawer = t)}
         onclose={() => (activeDrawer = null)}
         onopenmcp={() => (activePopup = { kind: 'mcp' })}

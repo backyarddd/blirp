@@ -13,6 +13,7 @@
   import { copyText } from '../manage';
   import {
     engineBadgeLabel,
+    findModelSpec,
     formatCost,
     formatTokens,
     permissionLabel,
@@ -72,7 +73,7 @@
   const activeProviderId = $derived(stream.providerId || session.provider_id || '');
   const activeModelId = $derived(stream.modelId || session.model_id || '');
   const activeProvider = $derived(overview?.providers.find((p) => p.id === activeProviderId) ?? null);
-  const activeModel = $derived(activeProvider?.models.find((m) => m.model_id === activeModelId) ?? null);
+  const activeModel = $derived(findModelSpec(overview, activeProviderId, activeModelId) ?? null);
   const effectiveContextLimit = $derived(stream.contextLimit || activeModel?.context_limit || 0);
 
   const activeQuotaProviderId = $derived(
@@ -225,10 +226,12 @@
             </span>
           </div>
 
-          <div class="kv">
-            <span class="k faint">Effort</span>
-            <span class="v mono">{stream.effort}</span>
-          </div>
+          {#if !activeModel || activeModel.effort_levels.length > 1}
+            <div class="kv">
+              <span class="k faint">Effort</span>
+              <span class="v mono">{stream.effort}</span>
+            </div>
+          {/if}
 
           <div class="kv">
             <span class="k faint">Permissions</span>

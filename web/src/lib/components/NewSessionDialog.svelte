@@ -128,7 +128,7 @@
     selectedProviderModels.find((m) => m.model_id === modelId),
   );
   const availableEfforts = $derived(
-    selectedModel && selectedModel.effort_levels.length > 0 ? selectedModel.effort_levels : EFFORT_ORDER,
+    selectedModel ? selectedModel.effort_levels : EFFORT_ORDER,
   );
   const secondProvider: ProviderInfo | undefined = $derived(allProviders.find((p) => p.id === secondProviderId));
   const secondProviderModels: ModelSpec[] = $derived(secondProvider?.models ?? []);
@@ -1213,23 +1213,25 @@
       {/if}
 
       <div class="harness-row">
-        <div class="field">
-          <span id="ns-effort">Effort</span>
-          <div class="pills" role="radiogroup" aria-labelledby="ns-effort">
-            {#each availableEfforts as lvl (lvl)}
-              <button
-                type="button"
-                class="pill sm-pill"
-                role="radio"
-                aria-checked={effort === lvl}
-                class:active={effort === lvl}
-                onclick={() => (effort = lvl)}
-              >
-                {lvl}
-              </button>
-            {/each}
+        {#if availableEfforts.length > 1}
+          <div class="field">
+            <span id="ns-effort">Effort</span>
+            <div class="pills" role="radiogroup" aria-labelledby="ns-effort">
+              {#each availableEfforts as lvl (lvl)}
+                <button
+                  type="button"
+                  class="pill sm-pill"
+                  role="radio"
+                  aria-checked={effort === lvl}
+                  class:active={effort === lvl}
+                  onclick={() => (effort = lvl)}
+                >
+                  {lvl}
+                </button>
+              {/each}
+            </div>
           </div>
-        </div>
+        {/if}
 
         <div class="field">
           <span id="ns-perm">Permissions</span>

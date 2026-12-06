@@ -227,3 +227,100 @@ export function removeAndRenumberImageToken(draft: string, removedIndex: number)
     return n > removedIndex ? `[Image #${n - 1}]` : match;
   });
 }
+
+export interface InlineTokenDeleteResult {
+  text: string;
+  caret: number;
+  removedIndex: number;
+}
+
+/**
+ * If a collapsed caret is adjacent to or inside an `[Image #N]` token, remove the
+ * entire token atomically on Backspace (`backward`) or Delete (`forward`).
+ * Also handles the single auto-inserted trailing space right after `[Image #N] `
+ * on backward delete so backspacing right after pasting an image removes it in one keypress.
+ */
+export function deleteInlineImageTokenAtCaret(
+  draft: string,
+  selStart: number,
+  selEnd: number,
+  direction: 'backward' | 'forward',
+): InlineTokenDeleteResult | null {
+  if (selStart !== selEnd || !draft) return null;
+  const pos = Math.min(Math.max(0, selStart), draft.length);
+
+  let matched: { start: number; end: number; index: number } | null = null;
+  for (const m of draft.matchAll(INLINE_IMAGE_TOKEN_RE)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const index = Number(m[1]);
+
+    if (direction === 'backward') {
+      // Strictly inside the token, immediately after `]`, or immediately after a single space following `]`.
+      const singleTrailingSpace = end < draft.length && draft[end] === ' ' && pos === end + 1;
+      if ((pos > start && pos <= end) || singleTrailingSpace) {
+        matched = { start, end, index };
+        break;
+      }
+    } else {
+      // Strictly inside the token, or immediately before `[`.
+      if (pos >= start && pos < end) {
+        matched = { start, end, index };
+        break;
+      }
+    }
+  }
+
+  if (!matched) return null;
+
+  let cutStart = matched.start;
+  let cutEnd = matched.end;
+  // Consume the single trailing space if cursor was right after `[Image #N] ` on backward delete,
+  // or clean up double horizontal spaces created when removing the token between words.
+  if (direction === 'backward' && pos === matched.end + 1 && draft[matched.end] === ' ') {
+    cutEnd = matched.end + 1;
+  } else if (
+    cutStart > 0 &&
+    draft[cutStart - 1] === ' ' &&
+    cutEnd < draft.length &&
+    draft[cutEnd] === ' '
+  ) {
+    // Keep one space between surrounding words.
+    cutEnd += 1;
+  } else if (
+    (cutStart === 0 || draft[cutStart - 1] === '\n' || draft[cutStart - 1] === '\r') &&
+    draft[cutEnd] === ' '
+  ) {
+    cutEnd += 1;
+  }
+
+  const text = draft.slice(0, cutStart) + draft.slice(cutEnd);
+  return { text, caret: cutStart, removedIndex: matched.index };
+}
+
+export function hasInlineImageToken(draft: string, imageIndex: number): boolean {
+  for (const m of draft.matchAll(INLINE_IMAGE_TOKEN_RE)) {
+    if (Number(m[1]) === imageIndex) return true;
+  }
+  return false;
+}
+
+export function renumberImageTokensAbove(
+  draft: string,
+  removedIndex: number,
+  caret: number,
+): { text: string; caret: number } {
+  let delta = 0;
+  const text = draft.replace(INLINE_IMAGE_TOKEN_RE, (match: string, num: string, offset: number) => {
+    const n = Number(num);
+    if (n <= removedIndex) return match;
+    const replacement = `[Image #${n - 1}]`;
+    const end = offset + match.length;
+    if (end <= caret) {
+      delta += replacement.length - match.length;
+    }
+    return replacement;
+  });
+  const nextCaret = Math.max(0, Math.min(text.length, caret + delta));
+  return { text, caret: nextCaret };
+}

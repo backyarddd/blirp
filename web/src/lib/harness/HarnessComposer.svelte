@@ -54,10 +54,13 @@
   import HooksPopup from './HooksPopup.svelte';
   import McpPopup from './McpPopup.svelte';
   import {
+    deleteInlineImageTokenAtCaret,
     formatFileSize,
+    hasInlineImageToken,
     insertInlineToken,
     mediaKindFromMime,
     removeAndRenumberImageToken,
+    renumberImageTokensAbove,
   } from './media';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import ModelPicker from './ModelPicker.svelte';
@@ -66,6 +69,7 @@
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
+    findModelSpec,
     formatCost,
     formatTokens,
     nextEffort,
@@ -541,17 +545,13 @@
   }
 
   // Active ModelSpec lookup from catalog.
-  const activeModelSpec: ModelSpec | undefined = $derived.by(() => {
-    const pid = stream.providerId || session.provider_id;
-    const mid = stream.modelId || session.model_id;
-    if (!overview || !mid) return undefined;
-    for (const p of overview.providers) {
-      if (pid && p.id !== pid) continue;
-      const found = p.models.find((m) => m.model_id === mid);
-      if (found) return found;
-    }
-    return undefined;
-  });
+  const activeModelSpec: ModelSpec | undefined = $derived(
+    findModelSpec(overview, stream.providerId || session.provider_id, stream.modelId || session.model_id),
+  );
+
+  const showEffortControl = $derived(
+    !activeModelSpec || activeModelSpec.effort_levels.length > 1,
+  );
 
   const modelDisplayName = $derived(
     activeModelSpec?.display_name ??
@@ -725,10 +725,17 @@
       }
       case '/effort':
       case '/reasoning': {
+        const allowedEfforts: readonly EffortLevel[] = activeModelSpec
+          ? activeModelSpec.effort_levels
+          : EFFORT_ORDER;
+        if (allowedEfforts.length <= 1) {
+          app.toast('This model does not support changing reasoning effort.', 'info');
+          return 'ui';
+        }
         if (arg) {
           const lower = arg.toLowerCase();
-          if (!(EFFORT_ORDER as readonly string[]).includes(lower)) {
-            app.toast(`Unknown effort "${arg}". Use: ${EFFORT_ORDER.join(', ')}`);
+          if (!(allowedEfforts as readonly string[]).includes(lower)) {
+            app.toast(`Unknown effort "${arg}". Use: ${allowedEfforts.join(', ')}`);
             return 'ui';
           }
           const target = lower as EffortLevel;
@@ -736,27 +743,40 @@
           app.toast(`Reasoning effort: ${target}`, 'info');
           return 'ui';
         }
-        const target = nextEffort(stream.effort, activeModelSpec?.effort_levels);
+        const target = nextEffort(stream.effort, allowedEfforts);
         if (!stream.setEffort(target)) return 'failed';
         app.toast(`Reasoning effort: ${target}`, 'info');
         return 'ui';
       }
       case '/fast': {
+        const allowedEfforts: readonly EffortLevel[] = activeModelSpec
+          ? activeModelSpec.effort_levels
+          : EFFORT_ORDER;
+        if (allowedEfforts.length <= 1) {
+          app.toast('This model does not support changing reasoning effort.', 'info');
+          return 'ui';
+        }
+        const fastLow: EffortLevel = allowedEfforts[0] ?? 'low';
+        const fastHigh: EffortLevel = allowedEfforts.includes('high')
+          ? 'high'
+          : (allowedEfforts[allowedEfforts.length - 1] ?? 'high');
         const lower = arg.toLowerCase();
         let target: EffortLevel;
         if (lower === 'on') {
-          target = 'low';
+          target = fastLow;
         } else if (lower === 'off') {
-          target = 'high';
+          target = fastHigh;
         } else if (!lower) {
-          target = stream.effort === 'low' ? 'high' : 'low';
+          target = stream.effort === fastLow ? fastHigh : fastLow;
         } else {
           app.toast('Usage: /fast [on|off]');
           return 'ui';
         }
         if (!stream.setEffort(target)) return 'failed';
         app.toast(
-          target === 'low' ? 'Fast mode enabled (effort: low)' : 'Fast mode disabled (effort: high)',
+          target === fastLow
+            ? `Fast mode enabled (effort: ${fastLow})`
+            : `Fast mode disabled (effort: ${fastHigh})`,
           'info',
         );
         return 'ui';
@@ -1094,6 +1114,51 @@
         e.preventDefault();
         const picked = matchingCommands[cmdIndex];
         if (picked) executePickedCommand(picked);
+        return;
+      }
+    }
+
+    if ((e.key === 'Backspace' || e.key === 'Delete') && !e.altKey && !e.metaKey && !e.isComposing) {
+      const selStart = textareaEl?.selectionStart ?? caretPos;
+      const selEnd = textareaEl?.selectionEnd ?? caretPos;
+      const res = deleteInlineImageTokenAtCaret(
+        draft,
+        selStart,
+        selEnd,
+        e.key === 'Backspace' ? 'backward' : 'forward',
+      );
+      if (res) {
+        e.preventDefault();
+        let nextText = res.text;
+        let nextCaret = res.caret;
+        if (!hasInlineImageToken(nextText, res.removedIndex)) {
+          const attIdx = attachments.findIndex((a) => a.imageIndex === res.removedIndex);
+          if (attIdx !== -1) {
+            const target = attachments[attIdx];
+            if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+            attachments = attachments
+              .filter((_, i) => i !== attIdx)
+              .map((a) =>
+                a.imageIndex !== undefined && a.imageIndex > res.removedIndex
+                  ? { ...a, imageIndex: a.imageIndex - 1 }
+                  : a,
+              );
+            nextImageIndex =
+              attachments.reduce((cnt, a) => cnt + (a.kind === 'image' ? 1 : 0), 0) + 1;
+            const renumbered = renumberImageTokensAbove(nextText, res.removedIndex, nextCaret);
+            nextText = renumbered.text;
+            nextCaret = renumbered.caret;
+          }
+        }
+        if (textareaEl) {
+          textareaEl.value = nextText;
+          textareaEl.setSelectionRange(nextCaret, nextCaret);
+        }
+        draft = nextText;
+        caretPos = nextCaret;
+        draftStore.saveText(session.id, draft);
+        draftStore.saveAttachments(session.id, attachments, nextImageIndex);
+        requestAnimationFrame(() => textareaEl?.setSelectionRange(nextCaret, nextCaret));
         return;
       }
     }
@@ -1819,16 +1884,18 @@
               <ChevronDown size={12} class="faint" aria-hidden="true" />
             </button>
 
-            <button
-              type="button"
-              class="ctrl-pill"
-              {disabled}
-              title="Cycle reasoning effort (/effort)"
-              onclick={cycleEffort}
-            >
-              <Gauge size={12} aria-hidden="true" />
-              <span>{stream.effort}</span>
-            </button>
+            {#if showEffortControl}
+              <button
+                type="button"
+                class="ctrl-pill"
+                {disabled}
+                title="Cycle reasoning effort (/effort)"
+                onclick={cycleEffort}
+              >
+                <Gauge size={12} aria-hidden="true" />
+                <span>{stream.effort}</span>
+              </button>
+            {/if}
 
             <button
               type="button"

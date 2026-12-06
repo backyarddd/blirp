@@ -6,7 +6,7 @@
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import type { ModelSpec, ProviderInfo, ProvidersOverview } from '../api/types.gen';
   import { href } from '../router';
-  import { formatTokens } from './stream.svelte';
+  import { formatTokens, stripModelEffortSuffix } from './stream.svelte';
 
   interface Props {
     overview: ProvidersOverview | null;
@@ -46,6 +46,8 @@
   $effect(() => {
     inputEl?.focus();
   });
+
+  const normalizedModelId = $derived(stripModelEffortSuffix(modelId));
 
   const providerTabs: ProviderInfo[] = $derived.by(() =>
     [...(overview?.providers ?? [])]
@@ -207,7 +209,9 @@
       {#if apiRows.length > 0}
         <div class="group-hdr">Direct APIs</div>
         {#each apiRows as row, idx (`${row.provider.id}:${row.model.model_id}`)}
-          {@const selected = row.provider.id === providerId && row.model.model_id === modelId}
+          {@const selected =
+            row.provider.id === providerId &&
+            (row.model.model_id === modelId || row.model.model_id === normalizedModelId)}
           {@const auth = authLabel(row.provider)}
           <button
             type="button"
@@ -240,7 +244,9 @@
         <div class="group-hdr">Subscriptions (Headless Runtimes)</div>
         {#each subRows as row, sIdx (`${row.provider.id}:${row.model.model_id}`)}
           {@const idx = apiRows.length + sIdx}
-          {@const selected = row.provider.id === providerId && row.model.model_id === modelId}
+          {@const selected =
+            row.provider.id === providerId &&
+            (row.model.model_id === modelId || row.model.model_id === normalizedModelId)}
           {@const auth = authLabel(row.provider)}
           <button
             type="button"

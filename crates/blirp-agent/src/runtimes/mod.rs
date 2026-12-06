@@ -11,7 +11,7 @@ pub mod steer;
 
 pub use steer::{RuntimeSteerMessage, RuntimeSteerQueue};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -758,22 +758,109 @@ pub(crate) fn truncate_summary(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Probe `<binary> --version`, returning the first non-empty output line.
-fn probe_version(path: &Path) -> Option<String> {
-    let cmd = wrap_for_platform(path, vec!["--version".into()]).ok()?;
-    let out = process::run(cmd.std_command(), Duration::from_secs(5), 64 * 1024).ok()?;
+/// Outcome of a `<binary> --version` probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VersionProbe {
+    /// The binary answered; first non-empty output line.
+    Version(String),
+    /// The binary started but did not answer in time. Large CLIs (the
+    /// Antigravity `agy.exe` is ~280 MB) can take well over 5 s to start on a
+    /// cold or busy Windows machine, so this is not evidence it is missing.
+    TimedOut,
+    /// The binary could not be run or exited non-zero (e.g. a stale npm shim).
+    Failed,
+}
+
+/// Generous enough for a cold start of a large CLI binary; a timeout is still
+/// treated as "installed but slow" rather than "missing".
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a successful version probe is reused for an unchanged binary.
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct CachedVersion {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    probed_at: std::time::Instant,
+    version: String,
+}
+
+static VERSION_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedVersion>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn binary_fingerprint(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Probe `<binary> --version`, reusing a recent successful answer for the
+/// same unchanged binary so `/api/providers` doesn't spawn every CLI each call.
+fn probe_version_status(path: &Path) -> VersionProbe {
+    let fingerprint = binary_fingerprint(path);
+    if let Some((len, modified)) = fingerprint
+        && let Ok(cache) = VERSION_CACHE.lock()
+        && let Some(hit) = cache.get(path)
+        && hit.len == len
+        && hit.modified == modified
+        && hit.probed_at.elapsed() < VERSION_CACHE_TTL
+    {
+        return VersionProbe::Version(hit.version.clone());
+    }
+
+    let result = run_version_probe(path, VERSION_PROBE_TIMEOUT);
+    if let (VersionProbe::Version(v), Some((len, modified))) = (&result, fingerprint)
+        && let Ok(mut cache) = VERSION_CACHE.lock()
+    {
+        cache.insert(
+            path.to_path_buf(),
+            CachedVersion {
+                len,
+                modified,
+                probed_at: std::time::Instant::now(),
+                version: v.clone(),
+            },
+        );
+    }
+    result
+}
+
+fn run_version_probe(path: &Path, timeout: Duration) -> VersionProbe {
+    let Ok(cmd) = wrap_for_platform(path, vec!["--version".into()]) else {
+        return VersionProbe::Failed;
+    };
+    let out = match process::run(cmd.std_command(), timeout, 64 * 1024) {
+        Ok(out) => out,
+        Err(process::RunError::Timeout { .. }) => {
+            tracing::warn!(
+                path = %path.display(),
+                secs = timeout.as_secs(),
+                "runtime `--version` probe timed out; treating the CLI as installed but slow"
+            );
+            return VersionProbe::TimedOut;
+        }
+        Err(_) => return VersionProbe::Failed,
+    };
     if !out.success() {
-        return None;
+        return VersionProbe::Failed;
     }
     let text = String::from_utf8_lossy(if out.stdout.is_empty() {
         &out.stderr
     } else {
         &out.stdout
     });
-    text.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(120).collect())
+    match text.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) => VersionProbe::Version(line.chars().take(120).collect()),
+        None => VersionProbe::Failed,
+    }
+}
+
+/// Probe `<binary> --version`, returning the first non-empty output line.
+fn probe_version(path: &Path) -> Option<String> {
+    match probe_version_status(path) {
+        VersionProbe::Version(v) => Some(v),
+        VersionProbe::TimedOut | VersionProbe::Failed => None,
+    }
 }
 
 /// Probe `codex login status`. Returns `Some(true)` if logged in, `Some(false)`
@@ -1072,11 +1159,70 @@ fn load_codex_models_from_cache() -> Vec<ModelSpec> {
         .unwrap_or_default()
 }
 
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let len = suffix.len();
+    if s.len() >= len && s.is_char_boundary(s.len() - len) {
+        let (prefix, tail) = s.split_at(s.len() - len);
+        if tail.eq_ignore_ascii_case(suffix) {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn split_agy_effort_variant<'a>(
+    id: &'a str,
+    label: &'a str,
+) -> Option<(&'a str, &'a str, EffortLevel)> {
+    const SUFFIXES: [(&str, &str, EffortLevel); 4] = [
+        ("-xhigh", "(xhigh)", EffortLevel::Xhigh),
+        ("-high", "(high)", EffortLevel::High),
+        ("-medium", "(medium)", EffortLevel::Medium),
+        ("-low", "(low)", EffortLevel::Low),
+    ];
+    for (id_suffix, label_suffix, effort) in SUFFIXES {
+        if let Some(base_id) = strip_ascii_suffix_ci(id, id_suffix)
+            && !base_id.is_empty()
+        {
+            let trimmed_label = label.trim();
+            let stripped_label = strip_ascii_suffix_ci(trimmed_label, label_suffix)
+                .map(str::trim_end)
+                .unwrap_or(trimmed_label);
+            let clean_label = if stripped_label.is_empty() {
+                base_id
+            } else {
+                stripped_label
+            };
+            return Some((base_id, clean_label, effort));
+        }
+    }
+    None
+}
+
+fn effort_sort_rank(effort: EffortLevel) -> u8 {
+    match effort {
+        EffortLevel::Low => 0,
+        EffortLevel::Medium => 1,
+        EffortLevel::High => 2,
+        EffortLevel::Xhigh => 3,
+    }
+}
+
+fn insert_sorted_effort(efforts: &mut Vec<EffortLevel>, effort: EffortLevel) {
+    if !efforts.contains(&effort) {
+        efforts.push(effort);
+        efforts.sort_by_key(|&e| effort_sort_rank(e));
+    }
+}
+
 /// Parse `agy models` stdout (`<model_id>\t<display_name>` lines), skipping
-/// status headers such as `"Fetching available models..."`.
+/// status headers such as `"Fetching available models..."` and collapsing
+/// effort-suffixed variants (`-low`, `-medium`, `-high`, `-xhigh`) into one
+/// canonical [`ModelSpec`].
 pub(crate) fn parse_agy_models_output(text: &str) -> Vec<ModelSpec> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen_raw = HashSet::new();
+    let mut out: Vec<ModelSpec> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -1086,19 +1232,39 @@ pub(crate) fn parse_agy_models_output(text: &str) -> Vec<ModelSpec> {
             continue;
         };
         let id = raw_id.trim();
-        if id.is_empty() || id.chars().any(char::is_whitespace) || !seen.insert(id.to_string()) {
+        if id.is_empty() || id.chars().any(char::is_whitespace) || !seen_raw.insert(id.to_string())
+        {
             continue;
         }
         let label = raw_label.trim();
         let display = if label.is_empty() { id } else { label };
-        out.push(runtime_model(
-            "antigravity",
-            id,
-            display,
-            crate::catalog::infer_context_limit("antigravity", id),
-            crate::catalog::infer_max_output_tokens("antigravity", id),
-            vec![EffortLevel::Medium, EffortLevel::High],
-        ));
+        if let Some((base_id, clean_label, effort)) = split_agy_effort_variant(id, display) {
+            if let Some(&idx) = index_by_id.get(base_id) {
+                insert_sorted_effort(&mut out[idx].effort_levels, effort);
+            } else {
+                let idx = out.len();
+                index_by_id.insert(base_id.to_string(), idx);
+                out.push(runtime_model(
+                    "antigravity",
+                    base_id,
+                    clean_label,
+                    crate::catalog::infer_context_limit("antigravity", base_id),
+                    crate::catalog::infer_max_output_tokens("antigravity", base_id),
+                    vec![effort],
+                ));
+            }
+        } else if !index_by_id.contains_key(id) {
+            let idx = out.len();
+            index_by_id.insert(id.to_string(), idx);
+            out.push(runtime_model(
+                "antigravity",
+                id,
+                display,
+                crate::catalog::infer_context_limit("antigravity", id),
+                crate::catalog::infer_max_output_tokens("antigravity", id),
+                Vec::new(),
+            ));
+        }
     }
     out
 }
@@ -1107,7 +1273,7 @@ fn probe_agy_models(paths: &Paths, binary_path: &Path, force_refresh: bool) -> V
     if is_offline_or_test() {
         return Vec::new();
     }
-    let cache_path = paths.home().join("cache").join("agy_models_v2.json");
+    let cache_path = paths.home().join("cache").join("agy_models_v3.json");
     if !force_refresh
         && is_cache_fresh(&cache_path, CLI_MODELS_CACHE_TTL)
         && let Some(models) = read_cached_models(&cache_path)
@@ -1340,23 +1506,37 @@ fn acp_models(
     dynamic_models: Vec<ModelSpec>,
 ) -> Vec<ModelSpec> {
     let mut models = Vec::new();
-    if let Some(custom) = configured_default.filter(|m| !m.trim().is_empty()) {
-        models.push(runtime_model(
-            provider_id,
-            custom,
-            custom,
-            crate::catalog::infer_context_limit(provider_id, custom),
-            crate::catalog::infer_max_output_tokens(provider_id, custom),
-            vec![EffortLevel::Medium, EffortLevel::High],
-        ));
-    }
     let has_dynamic = !dynamic_models.is_empty();
     for m in dynamic_models {
         if !models
             .iter()
-            .any(|existing| existing.model_id == m.model_id)
+            .any(|existing: &ModelSpec| existing.model_id == m.model_id)
         {
             models.push(m);
+        }
+    }
+    if let Some(custom) = configured_default.map(str::trim).filter(|m| !m.is_empty()) {
+        let custom_base = if provider_id == "antigravity" {
+            split_agy_effort_variant(custom, custom).map_or(custom, |(b, _, _)| b)
+        } else {
+            custom
+        };
+        let already_present = models.iter().any(|existing| {
+            existing.model_id.eq_ignore_ascii_case(custom)
+                || existing.model_id.eq_ignore_ascii_case(custom_base)
+        });
+        if !already_present {
+            models.insert(
+                0,
+                runtime_model(
+                    provider_id,
+                    custom,
+                    custom,
+                    crate::catalog::infer_context_limit(provider_id, custom),
+                    crate::catalog::infer_max_output_tokens(provider_id, custom),
+                    vec![EffortLevel::Medium, EffortLevel::High],
+                ),
+            );
         }
     }
     if provider_id == "gemini_cli" && !has_dynamic {
@@ -1602,8 +1782,18 @@ fn detect_acp_provider(
         .and_then(|p| p.command.as_deref())
         .unwrap_or(default_binary);
     let path = resolve_runtime_binary(binary);
-    let version = path.as_deref().and_then(probe_version);
-    let ready = path.is_some() && version.is_some();
+    let probe = path
+        .as_deref()
+        .map_or(VersionProbe::Failed, probe_version_status);
+    // A slow `--version` still means the CLI is there; only a real failure
+    // (non-zero exit, spawn error) marks it missing. Otherwise a cold start of a
+    // large binary drops its whole model list and sessions fall off it.
+    let ready = path.is_some() && probe != VersionProbe::Failed;
+    let slow = probe == VersionProbe::TimedOut;
+    let version = match probe {
+        VersionProbe::Version(v) => Some(v),
+        VersionProbe::TimedOut | VersionProbe::Failed => None,
+    };
 
     let dynamic_models = match (id, ready, path.as_deref()) {
         ("antigravity", true, Some(bin_path)) => probe_agy_models(paths, bin_path, force_refresh),
@@ -1614,7 +1804,11 @@ fn detect_acp_provider(
         _ => Vec::new(),
     };
 
-    let detail = if ready {
+    let detail = if slow {
+        Some(format!(
+            "`{binary} --version` was slow to respond; assuming it is installed"
+        ))
+    } else if ready {
         None
     } else if path.is_some() {
         Some(format!(
@@ -2100,6 +2294,56 @@ mod tests {
         assert_eq!(classify_tool_category("Task"), ToolCategory::Agent);
     }
 
+    /// A slow `--version` (cold start of a huge CLI such as `agy.exe`) must read
+    /// as "installed but slow", not "missing", while a non-zero exit is a failure.
+    #[test]
+    fn version_probe_distinguishes_slow_from_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let (ok, fail, slow) = {
+            let ok = dir.path().join("ok.cmd");
+            let fail = dir.path().join("fail.cmd");
+            let slow = dir.path().join("slow.cmd");
+            std::fs::write(&ok, "@echo 1.5.25\r\n").unwrap();
+            std::fs::write(&fail, "@exit /b 1\r\n").unwrap();
+            std::fs::write(&slow, "@ping -n 6 127.0.0.1 >nul\r\n@echo 1.0\r\n").unwrap();
+            (ok, fail, slow)
+        };
+        #[cfg(unix)]
+        let (ok, fail, slow) = {
+            use std::os::unix::fs::PermissionsExt;
+            let write = |name: &str, body: &str| {
+                let p = dir.path().join(name);
+                std::fs::write(&p, body).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                p
+            };
+            (
+                write("ok", "#!/bin/sh\necho 1.5.25\n"),
+                write("fail", "#!/bin/sh\nexit 1\n"),
+                write("slow", "#!/bin/sh\nsleep 5\necho 1.0\n"),
+            )
+        };
+
+        let t = Duration::from_secs(1);
+        assert_eq!(
+            run_version_probe(&ok, Duration::from_secs(10)),
+            VersionProbe::Version("1.5.25".into())
+        );
+        assert_eq!(
+            run_version_probe(&fail, Duration::from_secs(10)),
+            VersionProbe::Failed
+        );
+        assert_eq!(run_version_probe(&slow, t), VersionProbe::TimedOut);
+
+        // A successful probe is cached for the unchanged binary.
+        assert_eq!(
+            probe_version_status(&ok),
+            VersionProbe::Version("1.5.25".into())
+        );
+        assert!(VERSION_CACHE.lock().unwrap().contains_key(ok.as_path()));
+    }
+
     #[test]
     fn runtime_fallback_dirs_handles_agy_and_empty_env() {
         #[cfg(windows)]
@@ -2231,10 +2475,14 @@ mod tests {
         let agy_output = "gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
         let agy_models = parse_agy_models_output(agy_output);
         assert_eq!(agy_models.len(), 2);
-        assert_eq!(agy_models[0].model_id, "gemini-4-neon-high");
+        assert_eq!(agy_models[0].model_id, "gemini-4-neon");
+        assert_eq!(agy_models[0].display_name, "Gemini 4 Neon");
+        assert_eq!(agy_models[0].effort_levels, vec![EffortLevel::High]);
         assert_eq!(agy_models[0].context_limit, 1_000_000);
         assert_eq!(agy_models[0].max_output_tokens, 65_536);
-        assert_eq!(agy_models[1].model_id, "claude-opus-5-5-high");
+        assert_eq!(agy_models[1].model_id, "claude-opus-5-5");
+        assert_eq!(agy_models[1].display_name, "Claude Opus 5.5");
+        assert_eq!(agy_models[1].effort_levels, vec![EffortLevel::High]);
         assert_eq!(agy_models[1].context_limit, 1_000_000);
         assert_eq!(agy_models[1].max_output_tokens, 64_000);
 
@@ -2247,6 +2495,65 @@ mod tests {
         let configured = acp_models("antigravity", "Default", Some("gemini-4-neon-high"), vec![]);
         assert_eq!(configured[0].context_limit, 1_000_000);
         assert_eq!(configured[0].max_output_tokens, 65_536);
+    }
+
+    #[test]
+    fn parse_agy_models_output_collapses_effort_variants() {
+        let output = "\
+Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+";
+        let models = parse_agy_models_output(output);
+        assert_eq!(models.len(), 3);
+
+        assert_eq!(models[0].model_id, "gemini-4-neon");
+        assert_eq!(models[0].display_name, "Gemini 4 Neon");
+        assert_eq!(
+            models[0].effort_levels,
+            vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Xhigh,
+            ]
+        );
+
+        assert_eq!(models[1].model_id, "claude-opus-5-5");
+        assert_eq!(models[1].display_name, "Claude Opus 5.5");
+        assert_eq!(
+            models[1].effort_levels,
+            vec![EffortLevel::Medium, EffortLevel::High]
+        );
+
+        assert_eq!(models[2].model_id, "gemini-pro-orchestrator-neon");
+        assert_eq!(models[2].display_name, "Orchestrator (Neon)");
+        assert!(models[2].effort_levels.is_empty());
+    }
+
+    #[test]
+    fn acp_models_does_not_duplicate_or_shadow_collapsed_antigravity_default() {
+        let dynamic = parse_agy_models_output(
+            "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n",
+        );
+        let models = acp_models(
+            "antigravity",
+            "Default",
+            Some("gemini-4-neon-high"),
+            dynamic,
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "gemini-4-neon");
+        assert_eq!(models[0].display_name, "Gemini 4 Neon");
+        assert_eq!(
+            models[0].effort_levels,
+            vec![EffortLevel::Low, EffortLevel::High]
+        );
     }
 
     #[test]

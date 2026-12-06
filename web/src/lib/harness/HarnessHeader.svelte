@@ -384,6 +384,47 @@
       {/if}
     </button>
 
+    {#if unifiedHeader && app.control}
+      <button
+        type="button"
+        class="hdr-btn"
+        title="Start new session from this session: a fresh session that starts with this session's handoff"
+        aria-label="Fork session"
+        onclick={() => sessionOps.fork(session)}
+        disabled={handingOff}
+        aria-busy={handingOff}
+      >
+        <GitFork size={12} aria-hidden="true" />
+        <span class="btn-lbl">{handingOff ? handoffPendingLabel(session, app.health?.machine.id) : 'Fork'}</span>
+      </button>
+      {#if live && session.origin === 'blirp'}
+        <button
+          type="button"
+          class="hdr-btn danger"
+          disabled={busy}
+          aria-busy={busy}
+          title="Stop session"
+          onclick={handleStop}
+        >
+          <Square size={10} fill="currentColor" aria-hidden="true" />
+          <span>{busy ? 'Stopping…' : 'Stop'}</span>
+        </button>
+      {:else if resumable}
+        <button
+          type="button"
+          class="hdr-btn primary"
+          disabled={busy}
+          aria-busy={busy}
+          title="Resume session"
+          onclick={handleResume}
+        >
+          <Play size={10} fill="currentColor" aria-hidden="true" />
+          <span>{busy ? 'Resuming…' : 'Resume'}</span>
+        </button>
+      {/if}
+      <span class="hdr-div" aria-hidden="true"></span>
+    {/if}
+
     <div class="seg-rail" role="toolbar" aria-label="Inspector drawers">
       <button
         type="button"
@@ -492,47 +533,6 @@
       >
         <PanelRightClose size={14} aria-hidden="true" />
       </button>
-    {/if}
-
-    {#if unifiedHeader && app.control}
-      <span class="hdr-div" aria-hidden="true"></span>
-      <button
-        type="button"
-        class="hdr-btn"
-        title="Start new session from this session: a fresh session that starts with this session's handoff"
-        aria-label="Fork session"
-        onclick={() => sessionOps.fork(session)}
-        disabled={handingOff}
-        aria-busy={handingOff}
-      >
-        <GitFork size={12} aria-hidden="true" />
-        <span class="btn-lbl">{handingOff ? handoffPendingLabel(session, app.health?.machine.id) : 'Fork'}</span>
-      </button>
-      {#if live && session.origin === 'blirp'}
-        <button
-          type="button"
-          class="hdr-btn danger"
-          disabled={busy}
-          aria-busy={busy}
-          title="Stop session"
-          onclick={handleStop}
-        >
-          <Square size={10} fill="currentColor" aria-hidden="true" />
-          <span>{busy ? 'Stopping…' : 'Stop'}</span>
-        </button>
-      {:else if resumable}
-        <button
-          type="button"
-          class="hdr-btn primary"
-          disabled={busy}
-          aria-busy={busy}
-          title="Resume session"
-          onclick={handleResume}
-        >
-          <Play size={10} fill="currentColor" aria-hidden="true" />
-          <span>{busy ? 'Resuming…' : 'Resume'}</span>
-        </button>
-      {/if}
     {/if}
 
     <div class="menu-anchor" bind:this={menuAnchorEl}>

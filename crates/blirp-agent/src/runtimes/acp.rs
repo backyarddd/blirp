@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, BoardItem, BoardStatus, CustomCommandItem, HarnessEvent, OutputStream,
-    PendingApproval, StopReason, ToolCategory,
+    ApprovalDecision, BoardItem, BoardStatus, CustomCommandItem, EffortLevel, HarnessEvent,
+    OutputStream, PendingApproval, StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1045,6 +1045,114 @@ fn extract_acp_session_context_limit(res: &JsonValue) -> Option<i64> {
         .filter(|&v| v > 0)
 }
 
+fn extract_acp_available_model_ids(res: &JsonValue) -> Vec<String> {
+    res.pointer("/models/availableModels")
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("modelId")
+                        .or_else(|| item.get("id"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn strip_acp_effort_suffix(model_id: &str) -> (&str, bool) {
+    let trimmed = model_id.trim();
+    for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+        let len = suffix.len();
+        if trimmed.len() > len && trimmed.is_char_boundary(trimmed.len() - len) {
+            let (prefix, tail) = trimmed.split_at(trimmed.len() - len);
+            if tail.eq_ignore_ascii_case(suffix) {
+                return (prefix, true);
+            }
+        }
+    }
+    (trimmed, false)
+}
+
+/// Resolve the wire `modelId` sent to ACP `session/set_model`, translating
+/// Antigravity canonical base model IDs + `EffortLevel` into the concrete
+/// effort-suffixed variant advertised by `agy acp`.
+pub fn resolve_acp_model_id(
+    provider_id: &str,
+    model_id: &str,
+    effort: EffortLevel,
+    available_ids: &[String],
+) -> String {
+    if provider_id != "antigravity" {
+        return model_id.to_string();
+    }
+    let trimmed = model_id.trim();
+    let (base, had_suffix) = strip_acp_effort_suffix(trimmed);
+    let effort_slug = match effort {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Xhigh => "xhigh",
+    };
+    let candidate = format!("{base}-{effort_slug}");
+
+    if !available_ids.is_empty() {
+        if let Some(found) = available_ids
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(&candidate))
+        {
+            return found.clone();
+        }
+        if !had_suffix
+            && let Some(found) = available_ids
+                .iter()
+                .find(|id| id.eq_ignore_ascii_case(trimmed))
+        {
+            return found.clone();
+        }
+        let fallbacks: [&str; 3] = match effort {
+            EffortLevel::Xhigh => ["high", "medium", "low"],
+            EffortLevel::High => ["medium", "xhigh", "low"],
+            EffortLevel::Medium => ["high", "low", "xhigh"],
+            EffortLevel::Low => ["medium", "high", "xhigh"],
+        };
+        for fb in fallbacks {
+            let fb_candidate = format!("{base}-{fb}");
+            if let Some(found) = available_ids
+                .iter()
+                .find(|id| id.eq_ignore_ascii_case(&fb_candidate))
+            {
+                return found.clone();
+            }
+        }
+        if let Some(found) = available_ids
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(trimmed))
+        {
+            return found.clone();
+        }
+        return trimmed.to_string();
+    }
+
+    if had_suffix {
+        return candidate;
+    }
+    let lower_model = trimmed.to_ascii_lowercase();
+    let lower_base = base.to_ascii_lowercase();
+    if !lower_model.contains("orchestrator")
+        && (lower_base.starts_with("gemini-")
+            || lower_base.starts_with("claude-")
+            || lower_base.starts_with("gpt-"))
+    {
+        return candidate;
+    }
+    trimmed.to_string()
+}
+
 async fn send_acp_session_cancel(
     stdin: &mut tokio::process::ChildStdin,
     session_id: &str,
@@ -1606,6 +1714,7 @@ pub async fn run_turn(
     // 2. session/load (if resuming & supported) or session/new
     let cwd_str = req.cwd.to_string_lossy().into_owned();
     let mut session_id: Option<String> = None;
+    let mut available_model_ids: Vec<String> = Vec::new();
 
     if supports_load_session
         && let Some(ext_id) = req
@@ -1637,6 +1746,7 @@ pub async fn run_turn(
                 if let Some(limit) = extract_acp_session_context_limit(&res) {
                     state.last_context_limit = limit;
                 }
+                available_model_ids = extract_acp_available_model_ids(&res);
                 session_id = res
                     .get("sessionId")
                     .and_then(JsonValue::as_str)
@@ -1685,6 +1795,7 @@ pub async fn run_turn(
             if let Some(limit) = extract_acp_session_context_limit(&new_res) {
                 state.last_context_limit = limit;
             }
+            available_model_ids = extract_acp_available_model_ids(&new_res);
             new_res
                 .get("sessionId")
                 .and_then(JsonValue::as_str)
@@ -1717,6 +1828,8 @@ pub async fn run_turn(
         .as_deref()
         .filter(|m| !m.trim().is_empty() && *m != "default")
     {
+        let wire_model_id =
+            resolve_acp_model_id(provider_id, model_id, req.effort, &available_model_ids);
         let set_model_id = next_id;
         next_id += 1;
         let set_model_req = json!({
@@ -1725,7 +1838,7 @@ pub async fn run_turn(
             "method": "session/set_model",
             "params": {
                 "sessionId": session_id,
-                "modelId": model_id,
+                "modelId": wire_model_id,
             }
         });
         write_json_line(&mut stdin, &set_model_req).await?;
@@ -1748,11 +1861,16 @@ pub async fn run_turn(
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 if rpc_error_code(&err) == Some(-32601) {
-                    tracing::debug!(provider_id, "ACP agent does not support session/set_model");
+                    tracing::debug!(
+                        provider_id,
+                        wire_model_id = %wire_model_id,
+                        "ACP agent does not support session/set_model"
+                    );
                 } else {
                     tracing::debug!(
                         provider_id,
                         model_id,
+                        wire_model_id = %wire_model_id,
                         error = %rpc_error_message(&err),
                         "ACP session/set_model returned non-fatal error; continuing"
                     );
@@ -2902,5 +3020,148 @@ mod tests {
             .expect("normal prompt blocks");
         assert_eq!(normal_blocks.len(), 1);
         assert_eq!(normal_blocks[0]["text"], "Be concise.\n\nExplain main.rs");
+    }
+
+    #[test]
+    fn extract_acp_available_model_ids_reads_model_id_and_id_fields() {
+        let res = json!({
+            "sessionId": "sess_1",
+            "models": {
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
+                    { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                    { "modelId": "   " },
+                    { "name": "missing-id" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_acp_available_model_ids(&res),
+            vec![
+                "gemini-4-neon-low".to_string(),
+                "gemini-4-neon-high".to_string(),
+            ]
+        );
+        assert!(extract_acp_available_model_ids(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn resolve_acp_model_id_maps_antigravity_effort_and_fallbacks() {
+        let available: Vec<String> = vec![
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "gemini-pro-orchestrator-neon",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Canonical base + effort resolves to exact advertised wire ID.
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "gemini-4-neon",
+                EffortLevel::Xhigh,
+                &available
+            ),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "gemini-4-neon", EffortLevel::Low, &available),
+            "gemini-4-neon-low"
+        );
+
+        // Legacy suffixed ID + changed effort switches cleanly to the newly requested effort.
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "gemini-4-neon-low",
+                EffortLevel::High,
+                &available
+            ),
+            "gemini-4-neon-high"
+        );
+
+        // Xhigh falls back to high when only low/medium/high are advertised.
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "claude-opus-5-5",
+                EffortLevel::Xhigh,
+                &available
+            ),
+            "claude-opus-5-5-high"
+        );
+
+        // Orchestrator model without effort variants passes through verbatim.
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "gemini-pro-orchestrator-neon",
+                EffortLevel::High,
+                &available
+            ),
+            "gemini-pro-orchestrator-neon"
+        );
+
+        // Non-antigravity providers always pass through unchanged.
+        assert_eq!(
+            resolve_acp_model_id(
+                "opencode",
+                "google/gemini-4-neon",
+                EffortLevel::High,
+                &available
+            ),
+            "google/gemini-4-neon"
+        );
+
+        // Empty available_ids fallback behavior.
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "gemini-4-neon", EffortLevel::High, &[]),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "claude-opus-5-5", EffortLevel::Medium, &[]),
+            "claude-opus-5-5-medium"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "gpt-5-codex", EffortLevel::High, &[]),
+            "gpt-5-codex-high"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "  gpt-5-codex  ", EffortLevel::Low, &[]),
+            "gpt-5-codex-low"
+        );
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "  gemini-4-neon-low  ",
+                EffortLevel::Xhigh,
+                &[]
+            ),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "gemini-4-neon-low", EffortLevel::Xhigh, &[]),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            resolve_acp_model_id(
+                "antigravity",
+                "gemini-pro-orchestrator-neon",
+                EffortLevel::High,
+                &[]
+            ),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            resolve_acp_model_id("antigravity", "custom-model", EffortLevel::High, &[]),
+            "custom-model"
+        );
     }
 }

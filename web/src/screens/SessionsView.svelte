@@ -16,7 +16,7 @@
   import SessionPane from '../lib/components/SessionPane.svelte';
   import StatusChip from '../lib/components/StatusChip.svelte';
   import { forgetOpenSession, rememberOpenSession } from '../lib/machines';
-  import { isMac } from '../lib/prefs';
+  import { isMac, readNumberPref, writePref } from '../lib/prefs';
   import { shortcutLabel } from '../lib/shortcuts';
 
   let { sessionId }: { sessionId: string | null } = $props();
@@ -150,11 +150,154 @@
     void sessionId;
     childrenCount = 0;
   });
+
+  const DEFAULT_SIDEBAR_W = 300;
+  const MIN_SIDEBAR_W = 200;
+  const MAX_SIDEBAR_W = 520;
+  const DEFAULT_MEMORY_W = 340;
+  const MIN_MEMORY_W = 260;
+  const MAX_MEMORY_W = 600;
+
+  let sidebarWidth = $state(
+    readNumberPref('blirp.sidebar.width', MIN_SIDEBAR_W, MAX_SIDEBAR_W, DEFAULT_SIDEBAR_W),
+  );
+  let memoryWidth = $state(
+    readNumberPref('blirp.memory.width', MIN_MEMORY_W, MAX_MEMORY_W, DEFAULT_MEMORY_W),
+  );
+  let resizingPanel: 'sidebar' | 'memory' | null = $state(null);
+  let stopActiveResize: (() => void) | null = null;
+  $effect(() => () => stopActiveResize?.());
+
+  function startSidebarResize(e: PointerEvent): void {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stopActiveResize?.();
+    const handleEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const pointerId = e.pointerId;
+    if (handleEl) {
+      try {
+        handleEl.setPointerCapture(pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable (e.g. synthetic events).
+      }
+    }
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    resizingPanel = 'sidebar';
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: PointerEvent): void => {
+      const memW = session && app.memoryPanel ? memoryWidth : 0;
+      const maxW = Math.min(MAX_SIDEBAR_W, Math.max(MIN_SIDEBAR_W, window.innerWidth - memW - 360));
+      sidebarWidth = Math.round(Math.min(maxW, Math.max(MIN_SIDEBAR_W, startW + (ev.clientX - startX))));
+    };
+    const finish = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      if (handleEl) {
+        try {
+          if (handleEl.hasPointerCapture(pointerId)) {
+            handleEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore if pointer capture was already released.
+        }
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      resizingPanel = null;
+      stopActiveResize = null;
+      writePref('blirp.sidebar.width', String(sidebarWidth));
+    };
+    stopActiveResize = finish;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
+  }
+
+  function startMemoryResize(e: PointerEvent): void {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    stopActiveResize?.();
+    const handleEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const pointerId = e.pointerId;
+    if (handleEl) {
+      try {
+        handleEl.setPointerCapture(pointerId);
+      } catch {
+        // Ignore if pointer capture is unavailable (e.g. synthetic events).
+      }
+    }
+    const startX = e.clientX;
+    const startW = memoryWidth;
+    resizingPanel = 'memory';
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: PointerEvent): void => {
+      const maxW = Math.min(MAX_MEMORY_W, Math.max(MIN_MEMORY_W, window.innerWidth - sidebarWidth - 320));
+      const delta = startX - ev.clientX;
+      memoryWidth = Math.round(Math.min(maxW, Math.max(MIN_MEMORY_W, startW + delta)));
+    };
+    const finish = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('blur', finish);
+      if (handleEl) {
+        try {
+          if (handleEl.hasPointerCapture(pointerId)) {
+            handleEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Ignore if pointer capture was already released.
+        }
+      }
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      resizingPanel = null;
+      stopActiveResize = null;
+      writePref('blirp.memory.width', String(memoryWidth));
+    };
+    stopActiveResize = finish;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    window.addEventListener('blur', finish);
+  }
+
+  function resetSidebarWidth(): void {
+    sidebarWidth = DEFAULT_SIDEBAR_W;
+    writePref('blirp.sidebar.width', String(DEFAULT_SIDEBAR_W));
+  }
+
+  function resetMemoryWidth(): void {
+    memoryWidth = DEFAULT_MEMORY_W;
+    writePref('blirp.memory.width', String(DEFAULT_MEMORY_W));
+  }
 </script>
 
-<div class="layout" class:with-memory={session && app.memoryPanel}>
+<div
+  class="layout"
+  class:with-memory={session && app.memoryPanel}
+  style:--sidebar-w="{sidebarWidth}px"
+  style:--memory-w="{memoryWidth}px"
+>
   <aside class="sidebar" class:open={app.sidebarOpen} aria-label="Sessions">
     <SessionSidebar selectedId={sessionId} selectedChildren={childrenCount} />
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="col-resize-handle sidebar-resize"
+      class:active={resizingPanel === 'sidebar'}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sessions sidebar"
+      title="Drag to resize sidebar (double-click to reset)"
+      onpointerdown={startSidebarResize}
+      ondblclick={resetSidebarWidth}
+    ></div>
   </aside>
   {#if app.sidebarOpen}
     <button type="button" class="scrim" aria-label="Close sessions list" onclick={() => (app.sidebarOpen = false)}></button>
@@ -302,6 +445,17 @@
   {#if session && app.memoryPanel}
     <button type="button" class="scrim memory-scrim" aria-label="Close memory panel" onclick={() => app.setMemoryPanel(false)}></button>
     <aside class="memory" aria-label="Memory">
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="col-resize-handle memory-resize"
+        class:active={resizingPanel === 'memory'}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize memory panel"
+        title="Drag to resize memory panel (double-click to reset)"
+        onpointerdown={startMemoryResize}
+        ondblclick={resetMemoryWidth}
+      ></div>
       {#key session.id}<MemoryPanel {session} />{/key}
     </aside>
   {/if}
@@ -311,14 +465,15 @@
   .layout {
     position: relative;
     display: grid;
-    grid-template-columns: 300px minmax(0, 1fr);
+    grid-template-columns: min(var(--sidebar-w, 300px), 42vw) minmax(0, 1fr);
     height: 100%;
     overflow: hidden;
   }
   .layout.with-memory {
-    grid-template-columns: 300px minmax(0, 1fr) 340px;
+    grid-template-columns: min(var(--sidebar-w, 300px), 35vw) minmax(0, 1fr) min(var(--memory-w, 340px), 42vw);
   }
   .sidebar {
+    position: relative;
     min-height: 0;
     border-right: 1px solid var(--border);
     background: var(--bg);
@@ -418,9 +573,40 @@
     flex: 1;
   }
   .memory {
+    position: relative;
     min-height: 0;
     border-left: 1px solid var(--border);
     background: var(--panel);
+  }
+  .col-resize-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 15;
+    background: transparent;
+    touch-action: none;
+  }
+  .col-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    background: transparent;
+    transition: background-color 0.12s ease;
+  }
+  .col-resize-handle:hover::after,
+  .col-resize-handle.active::after {
+    background: var(--focus);
+  }
+  .sidebar-resize {
+    right: -4px;
+  }
+  .memory-resize {
+    left: -4px;
   }
   .empty {
     display: grid;
@@ -456,7 +642,7 @@
       display: block;
     }
     .layout.with-memory {
-      grid-template-columns: 260px minmax(0, 1fr);
+      grid-template-columns: min(var(--sidebar-w, 260px), 40vw) minmax(0, 1fr);
     }
     .memory {
       position: absolute;
@@ -467,8 +653,11 @@
       z-index: 30;
       box-shadow: var(--shadow-lg);
     }
+    .memory-resize {
+      display: none;
+    }
     .layout {
-      grid-template-columns: 260px minmax(0, 1fr);
+      grid-template-columns: min(var(--sidebar-w, 260px), 40vw) minmax(0, 1fr);
     }
   }
 
@@ -479,6 +668,9 @@
     }
     .drawer-btn {
       display: inline-grid;
+    }
+    .sidebar-resize {
+      display: none;
     }
     .sidebar {
       position: absolute;

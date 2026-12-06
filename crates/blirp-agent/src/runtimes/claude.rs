@@ -91,6 +91,8 @@ pub struct ClaudeStreamState {
     pub pending_subagents: HashMap<String, PendingClaudeSubagent>,
     pub subagents: HashMap<String, ClaudeSubagentState>,
     pub task_id_to_call_id: HashMap<String, String>,
+    pub non_subagent_tools: HashSet<String>,
+    pub ignored_task_ids: HashSet<String>,
 }
 
 fn initial_context_limit(model_id: Option<&str>) -> i64 {
@@ -353,6 +355,28 @@ fn is_claude_subagent_tool_name(name: &str) -> bool {
     matches!(name.trim().to_ascii_lowercase().as_str(), "agent" | "task")
 }
 
+fn is_non_subagent_task_type(task_type: &str) -> bool {
+    let norm = task_type.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "local_bash"
+            | "remote_bash"
+            | "bash"
+            | "shell"
+            | "local_shell"
+            | "powershell"
+            | "local_powershell"
+            | "cmd"
+            | "command"
+            | "monitor"
+            | "workflow"
+            | "local_workflow"
+            | "dream"
+    ) || norm.contains("bash")
+        || norm.contains("shell")
+        || norm.contains("powershell")
+}
+
 fn record_pending_claude_subagent(
     state: &mut ClaudeStreamState,
     call_id: &str,
@@ -361,6 +385,7 @@ fn record_pending_claude_subagent(
     subagent_actions: &mut Vec<ExternalSubagentAction>,
 ) {
     if !is_claude_subagent_tool_name(name) {
+        state.non_subagent_tools.insert(call_id.to_string());
         return;
     }
     let prompt = input
@@ -925,7 +950,9 @@ pub fn parse_claude_line(
     if let Some(call_id) = parent_tool_use_id
         && matches!(msg_type, "assistant" | "user" | "stream_event")
     {
-        parse_claude_subagent_frame(call_id, msg_type, &val, state, &mut subagent_actions);
+        if !state.non_subagent_tools.contains(call_id) {
+            parse_claude_subagent_frame(call_id, msg_type, &val, state, &mut subagent_actions);
+        }
         return Ok(ClaudeParsedLine {
             events,
             subagent_actions,
@@ -989,145 +1016,185 @@ pub fn parse_claude_line(
                     .get("task_id")
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.is_empty());
-                let explicit_call_id = parent_tool_use_id.or_else(|| {
-                    val.get("tool_use_id")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.is_empty())
-                });
-                let resolved_call_id = explicit_call_id
-                    .map(str::to_string)
-                    .or_else(|| task_id.and_then(|tid| state.task_id_to_call_id.get(tid).cloned()))
-                    .or_else(|| task_id.map(str::to_string));
+                if !task_id.is_some_and(|tid| state.ignored_task_ids.contains(tid)) {
+                    let task_type_raw = val.get("task_type").and_then(JsonValue::as_str);
+                    let explicit_call_id = parent_tool_use_id.or_else(|| {
+                        val.get("tool_use_id")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                    let resolved_call_id = explicit_call_id
+                        .map(str::to_string)
+                        .or_else(|| {
+                            task_id.and_then(|tid| state.task_id_to_call_id.get(tid).cloned())
+                        })
+                        .or_else(|| task_id.map(str::to_string));
 
-                if let Some(call_id) = resolved_call_id {
-                    if let (Some(tid), Some(cid)) = (task_id, explicit_call_id)
-                        && tid != cid
-                    {
-                        state
-                            .task_id_to_call_id
-                            .insert(tid.to_string(), cid.to_string());
-                    }
-                    let desc_hint = val
-                        .get("description")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.trim().is_empty());
-                    let type_hint = val
-                        .get("task_type")
-                        .or_else(|| val.get("subagent_type"))
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.trim().is_empty());
-                    let prompt_hint = val
-                        .get("prompt")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.trim().is_empty());
-
-                    let parse_tokens = || -> Option<i64> {
-                        val.pointer("/usage/total_tokens")
-                            .or_else(|| val.get("total_tokens"))
-                            .or_else(|| val.get("tokens_used"))
-                            .and_then(JsonValue::as_i64)
-                    };
-                    let parse_tool_uses = || -> Option<u32> {
-                        val.pointer("/usage/tool_uses")
-                            .or_else(|| val.get("tool_uses"))
-                            .and_then(JsonValue::as_u64)
-                            .and_then(|n| u32::try_from(n).ok())
-                    };
-
-                    match subtype {
-                        Some("task_started") => {
-                            ensure_claude_subagent_started(
-                                &call_id,
-                                desc_hint,
-                                type_hint,
-                                prompt_hint,
-                                state,
-                                &mut subagent_actions,
-                            );
-                        }
-                        Some("task_progress") => {
-                            ensure_claude_subagent_started(
-                                &call_id,
-                                desc_hint,
-                                type_hint,
-                                prompt_hint,
-                                state,
-                                &mut subagent_actions,
-                            );
-                            let sub_fallback = state.subagents.get(&call_id).map(|s| {
-                                (
-                                    s.tokens_in
-                                        .saturating_add(s.tokens_out)
-                                        .saturating_add(s.cache_read)
-                                        .saturating_add(s.cache_write),
-                                    s.tool_uses,
-                                )
-                            });
-                            let tokens_used = parse_tokens()
-                                .or_else(|| sub_fallback.and_then(|(t, _)| (t > 0).then_some(t)));
-                            let tool_uses =
-                                parse_tool_uses().or_else(|| sub_fallback.map(|(_, u)| u));
-                            subagent_actions.push(ExternalSubagentAction::Progress {
-                                call_id,
-                                tokens_used,
-                                tool_uses,
-                            });
-                        }
-                        Some("task_notification") => {
-                            ensure_claude_subagent_started(
-                                &call_id,
-                                desc_hint,
-                                type_hint,
-                                prompt_hint,
-                                state,
-                                &mut subagent_actions,
-                            );
-                            let status = match val
-                                .get("status")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("completed")
-                                .to_ascii_lowercase()
-                                .as_str()
+                    if let Some(call_id) = resolved_call_id {
+                        if state.non_subagent_tools.contains(&call_id)
+                            || task_type_raw.is_some_and(is_non_subagent_task_type)
+                        {
+                            if let Some(tid) = task_id {
+                                state.ignored_task_ids.insert(tid.to_string());
+                            }
+                        } else {
+                            if let (Some(tid), Some(cid)) = (task_id, explicit_call_id)
+                                && tid != cid
                             {
-                                "failed" | "error" => SessionStatus::Failed,
-                                "stopped" | "cancelled" | "canceled" => SessionStatus::Detached,
-                                _ => SessionStatus::Completed,
+                                state
+                                    .task_id_to_call_id
+                                    .insert(tid.to_string(), cid.to_string());
+                            }
+                            let desc_hint = val
+                                .get("description")
+                                .and_then(JsonValue::as_str)
+                                .filter(|s| !s.trim().is_empty());
+                            let type_hint = val
+                                .get("subagent_type")
+                                .and_then(JsonValue::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    val.get("task_type")
+                                        .and_then(JsonValue::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                });
+                            let prompt_hint = val
+                                .get("prompt")
+                                .and_then(JsonValue::as_str)
+                                .filter(|s| !s.trim().is_empty());
+
+                            let parse_tokens = || -> Option<i64> {
+                                val.pointer("/usage/total_tokens")
+                                    .or_else(|| val.get("total_tokens"))
+                                    .or_else(|| val.get("tokens_used"))
+                                    .and_then(JsonValue::as_i64)
                             };
-                            let summary = ["summary", "result", "message"].iter().find_map(|k| {
-                                val.get(*k)
-                                    .and_then(JsonValue::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| truncate_summary(s, 16_000))
-                            });
-                            let (summary, fallback_tokens, fallback_tools) =
-                                if let Some(sub) = state.subagents.get_mut(&call_id) {
-                                    sub.finished = true;
-                                    flush_subagent_thinking(&call_id, sub, &mut subagent_actions);
-                                    let sum = summary.or_else(|| {
-                                        (!sub.final_text.trim().is_empty())
-                                            .then(|| truncate_summary(&sub.final_text, 16_000))
-                                    });
-                                    let tok = sub
-                                        .tokens_in
-                                        .saturating_add(sub.tokens_out)
-                                        .saturating_add(sub.cache_read)
-                                        .saturating_add(sub.cache_write);
-                                    (sum, (tok > 0).then_some(tok), Some(sub.tool_uses))
-                                } else {
-                                    (summary, None, None)
-                                };
-                            let tokens_used = parse_tokens().or(fallback_tokens);
-                            let tool_uses = parse_tool_uses().or(fallback_tools);
-                            subagent_actions.push(ExternalSubagentAction::Finish {
-                                call_id,
-                                status,
-                                summary,
-                                tokens_used,
-                                tool_uses,
-                            });
+                            let parse_tool_uses = || -> Option<u32> {
+                                val.pointer("/usage/tool_uses")
+                                    .or_else(|| val.get("tool_uses"))
+                                    .and_then(JsonValue::as_u64)
+                                    .and_then(|n| u32::try_from(n).ok())
+                            };
+
+                            match subtype {
+                                Some("task_started") => {
+                                    if state.pending_subagents.contains_key(&call_id)
+                                        || type_hint.is_some()
+                                    {
+                                        ensure_claude_subagent_started(
+                                            &call_id,
+                                            desc_hint,
+                                            type_hint,
+                                            prompt_hint,
+                                            state,
+                                            &mut subagent_actions,
+                                        );
+                                    } else if let Some(tid) = task_id {
+                                        state.ignored_task_ids.insert(tid.to_string());
+                                    }
+                                }
+                                Some("task_progress") => {
+                                    if state.subagents.contains_key(&call_id)
+                                        || state.pending_subagents.contains_key(&call_id)
+                                    {
+                                        ensure_claude_subagent_started(
+                                            &call_id,
+                                            desc_hint,
+                                            type_hint,
+                                            prompt_hint,
+                                            state,
+                                            &mut subagent_actions,
+                                        );
+                                        let sub_fallback = state.subagents.get(&call_id).map(|s| {
+                                            (
+                                                s.tokens_in
+                                                    .saturating_add(s.tokens_out)
+                                                    .saturating_add(s.cache_read)
+                                                    .saturating_add(s.cache_write),
+                                                s.tool_uses,
+                                            )
+                                        });
+                                        let tokens_used = parse_tokens().or_else(|| {
+                                            sub_fallback.and_then(|(t, _)| (t > 0).then_some(t))
+                                        });
+                                        let tool_uses = parse_tool_uses()
+                                            .or_else(|| sub_fallback.map(|(_, u)| u));
+                                        subagent_actions.push(ExternalSubagentAction::Progress {
+                                            call_id,
+                                            tokens_used,
+                                            tool_uses,
+                                        });
+                                    }
+                                }
+                                Some("task_notification") => {
+                                    if state.subagents.contains_key(&call_id)
+                                        || state.pending_subagents.contains_key(&call_id)
+                                    {
+                                        ensure_claude_subagent_started(
+                                            &call_id,
+                                            desc_hint,
+                                            type_hint,
+                                            prompt_hint,
+                                            state,
+                                            &mut subagent_actions,
+                                        );
+                                        let status = match val
+                                            .get("status")
+                                            .and_then(JsonValue::as_str)
+                                            .unwrap_or("completed")
+                                            .to_ascii_lowercase()
+                                            .as_str()
+                                        {
+                                            "failed" | "error" => SessionStatus::Failed,
+                                            "stopped" | "cancelled" | "canceled" => {
+                                                SessionStatus::Detached
+                                            }
+                                            _ => SessionStatus::Completed,
+                                        };
+                                        let summary =
+                                            ["summary", "result", "message"].iter().find_map(|k| {
+                                                val.get(*k)
+                                                    .and_then(JsonValue::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| truncate_summary(s, 16_000))
+                                            });
+                                        let (summary, fallback_tokens, fallback_tools) =
+                                            if let Some(sub) = state.subagents.get_mut(&call_id) {
+                                                sub.finished = true;
+                                                flush_subagent_thinking(
+                                                    &call_id,
+                                                    sub,
+                                                    &mut subagent_actions,
+                                                );
+                                                let sum = summary.or_else(|| {
+                                                    (!sub.final_text.trim().is_empty()).then(|| {
+                                                        truncate_summary(&sub.final_text, 16_000)
+                                                    })
+                                                });
+                                                let tok = sub
+                                                    .tokens_in
+                                                    .saturating_add(sub.tokens_out)
+                                                    .saturating_add(sub.cache_read)
+                                                    .saturating_add(sub.cache_write);
+                                                (sum, (tok > 0).then_some(tok), Some(sub.tool_uses))
+                                            } else {
+                                                (summary, None, None)
+                                            };
+                                        let tokens_used = parse_tokens().or(fallback_tokens);
+                                        let tool_uses = parse_tool_uses().or(fallback_tools);
+                                        subagent_actions.push(ExternalSubagentAction::Finish {
+                                            call_id,
+                                            status,
+                                            summary,
+                                            tokens_used,
+                                            tool_uses,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => {}
                     }
                 }
             }
@@ -3056,6 +3123,139 @@ mod tests {
                 tool_uses: Some(4),
             }] if call_id == "toolu_sub2" && sum == "Subagent failed"
         ));
+    }
+
+    #[test]
+    fn non_subagent_shell_task_frames_never_emit_subagent_actions() {
+        let mut state = ClaudeStreamState::default();
+
+        let tool_use = parse_claude_line(
+            "t_ps",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_ps1","name":"PowerShell","input":{"command":"cargo build"}}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(tool_use.subagent_actions.is_empty());
+
+        let started = parse_claude_line(
+            "t_ps",
+            r#"{"type":"system","subtype":"task_started","task_id":"t_ps1","tool_use_id":"toolu_ps1","description":"Run build"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(started.subagent_actions.is_empty());
+
+        let progress = parse_claude_line(
+            "t_ps",
+            r#"{"type":"system","subtype":"task_progress","task_id":"t_ps1","usage":{"total_tokens":100,"tool_uses":1}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(progress.subagent_actions.is_empty());
+
+        let notif = parse_claude_line(
+            "t_ps",
+            r#"{"type":"system","subtype":"task_notification","task_id":"t_ps1","status":"completed","summary":"Build done"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(notif.subagent_actions.is_empty());
+
+        let nested_asst = parse_claude_line(
+            "t_ps",
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_ps1","message":{"content":[{"type":"text","text":"should not leak into parent"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(nested_asst.events.is_empty());
+        assert!(nested_asst.subagent_actions.is_empty());
+        assert!(state.final_text.is_empty());
+
+        let nested_delta = parse_claude_line(
+            "t_ps",
+            r#"{"type":"stream_event","parent_tool_use_id":"toolu_ps1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"stream leak"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(nested_delta.events.is_empty());
+        assert!(nested_delta.subagent_actions.is_empty());
+        assert!(state.final_text.is_empty());
+
+        let nested_user = parse_claude_line(
+            "t_ps",
+            r#"{"type":"user","parent_tool_use_id":"toolu_ps1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_inner","is_error":false,"content":"nested result"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(nested_user.events.is_empty());
+        assert!(nested_user.subagent_actions.is_empty());
+        assert!(state.final_text.is_empty());
+    }
+
+    #[test]
+    fn cross_turn_orphan_task_notification_with_local_agent_emits_no_subagent_actions() {
+        let mut state = ClaudeStreamState::default();
+
+        let orphan = parse_claude_line(
+            "t_cross",
+            r#"{"type":"system","subtype":"task_notification","task_id":"task_prev_turn","tool_use_id":"toolu_prev_turn","task_type":"local_agent","status":"completed","summary":"Previous turn agent finished"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(orphan.events.is_empty());
+        assert!(orphan.subagent_actions.is_empty());
+        assert!(state.subagents.is_empty());
+    }
+
+    #[test]
+    fn task_started_prefers_subagent_type_over_local_agent_task_type() {
+        let mut state = ClaudeStreamState::default();
+
+        let started = parse_claude_line(
+            "t_pref",
+            r#"{"type":"system","subtype":"task_started","task_id":"task_pref_1","tool_use_id":"toolu_pref_1","description":"Search codebase","task_type":"local_agent","subagent_type":"Explore"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(started.events.is_empty());
+        assert!(matches!(
+            started.subagent_actions.as_slice(),
+            [ExternalSubagentAction::Start {
+                call_id,
+                description,
+                agent_type,
+                ..
+            }] if call_id == "toolu_pref_1" && description == "Search codebase" && agent_type == "research"
+        ));
+    }
+
+    #[test]
+    fn local_bash_task_type_and_orphan_task_notification_are_ignored() {
+        let mut state = ClaudeStreamState::default();
+
+        let started = parse_claude_line(
+            "t_bash",
+            r#"{"type":"system","subtype":"task_started","task_id":"t_bash1","description":"Run tests","task_type":"local_bash"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(started.subagent_actions.is_empty());
+
+        let notif = parse_claude_line(
+            "t_bash",
+            r#"{"type":"system","subtype":"task_notification","task_id":"t_bash1","status":"completed","summary":"ok"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(notif.subagent_actions.is_empty());
+
+        let orphan = parse_claude_line(
+            "t_bash",
+            r#"{"type":"system","subtype":"task_notification","task_id":"t_orphan_99","status":"completed","summary":"background shell finished"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(orphan.subagent_actions.is_empty());
     }
 
     #[test]

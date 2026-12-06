@@ -10,6 +10,18 @@ export function readPref<T extends string>(key: string, allowed: readonly T[], f
   }
 }
 
+export function readNumberPref(key: string, min: number, max: number, fallback: number): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null || raw.trim() === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.round(Math.min(max, Math.max(min, n)));
+  } catch {
+    return fallback;
+  }
+}
+
 export function writePref(key: string, value: string): void {
   try {
     localStorage.setItem(key, value);

@@ -47,6 +47,7 @@
   import type { DrawerTab } from './HarnessHeader.svelte';
   import {
     engineBadgeLabel,
+    findModelSpec,
     formatCost,
     formatDurationMs,
     formatMinSec,
@@ -69,9 +70,14 @@
     tab: DrawerTab;
     diffTick: number;
     compact?: boolean;
+    showHeader?: boolean;
     inSplit?: boolean;
     focusMemoryTick?: number;
     fileTarget?: OpenFileTarget | null;
+    customWidth?: number | null;
+    resizing?: boolean;
+    onstartresize?: (e: PointerEvent, currentWidth: number) => void;
+    onresetwidth?: () => void;
     onselecttab: (tab: DrawerTab) => void;
     onclose: () => void;
     onopenmcp?: () => void;
@@ -86,9 +92,14 @@
     tab,
     diffTick,
     compact = false,
+    showHeader = compact,
     inSplit = false,
     focusMemoryTick = 0,
     fileTarget = null,
+    customWidth = null,
+    resizing = false,
+    onstartresize,
+    onresetwidth,
     onselecttab,
     onclose,
     onopenmcp,
@@ -123,6 +134,7 @@
   let revertingId: string | null = $state(null);
   let selectedFile: string | null = $state(null);
   let memEmbedEl: HTMLDivElement | undefined = $state();
+  let drawerEl: HTMLElement | undefined = $state();
 
   $effect(() => {
     if (focusMemoryTick > 0 && tab === 'details') {
@@ -501,17 +513,9 @@
       });
   });
 
-  const activeModelSpec: ModelSpec | undefined = $derived.by(() => {
-    const pid = stream.providerId || session.provider_id;
-    const mid = stream.modelId || session.model_id;
-    if (!overview || !mid) return undefined;
-    for (const p of overview.providers) {
-      if (pid && p.id !== pid) continue;
-      const found = p.models.find((m) => m.model_id === mid);
-      if (found) return found;
-    }
-    return undefined;
-  });
+  const activeModelSpec: ModelSpec | undefined = $derived(
+    findModelSpec(overview, stream.providerId || session.provider_id, stream.modelId || session.model_id),
+  );
 
   const hasLiveSubagent = $derived(stream.runningSubagentsCount > 0);
 
@@ -547,37 +551,56 @@
 </script>
 
 <aside
+  bind:this={drawerEl}
   class="drawer"
   class:wide={(tab === 'review' && diffMode === 'split') || tab === 'file'}
   class:compact
   class:overlay={compact || inSplit}
+  class:resizing
+  style:--drawer-w={!compact && !inSplit && customWidth ? `${customWidth}px` : undefined}
   aria-label="Harness inspector"
 >
-  <header class="drawer-head">
-    <div class="drawer-tabs" role="tablist">
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'review'} class:on={tab === 'review'} onclick={() => onselecttab('review')}>
-        Review{#if mergedFiles.length > 0}<span class="cnt mono num">{mergedFiles.length}</span>{/if}
+  {#if !compact && !inSplit && onstartresize}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="drawer-resize-handle"
+      class:active={resizing}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize inspector drawer"
+      title="Drag to resize panel (double-click to reset)"
+      onpointerdown={(e) => onstartresize(e, drawerEl?.getBoundingClientRect().width ?? 440)}
+      ondblclick={() => onresetwidth?.()}
+    ></div>
+  {/if}
+
+  {#if showHeader}
+    <header class="drawer-head">
+      <div class="drawer-tabs" role="tablist">
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'review'} class:on={tab === 'review'} onclick={() => onselecttab('review')}>
+          Review{#if mergedFiles.length > 0}<span class="cnt mono num">{mergedFiles.length}</span>{/if}
+        </button>
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'agents'} class:on={tab === 'agents'} onclick={() => onselecttab('agents')}>
+          Agents{#if hasLiveSubagent}<span class="dtab-live-dot" aria-hidden="true"></span>{/if}{#if stream.subagents.length > 0}<span class="cnt mono num">{stream.subagents.length}</span>{/if}
+        </button>
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'file'} class:on={tab === 'file'} onclick={() => onselecttab('file')}>
+          Files
+        </button>
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'board'} class:on={tab === 'board'} onclick={() => onselecttab('board')}>
+          Board{#if stream.board.length > 0}<span class="cnt mono num">{doneBoardCount}/{stream.board.length}</span>{/if}
+        </button>
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'audit'} class:on={tab === 'audit'} onclick={() => onselecttab('audit')}>
+          Audit
+        </button>
+        <button type="button" role="tab" class="dtab" aria-selected={tab === 'details'} class:on={tab === 'details'} onclick={() => onselecttab('details')}>
+          Details
+        </button>
+      </div>
+      <button type="button" class="icon-btn sm" aria-label="Close inspector" onclick={onclose}>
+        <X size={14} />
       </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'agents'} class:on={tab === 'agents'} onclick={() => onselecttab('agents')}>
-        Agents{#if hasLiveSubagent}<span class="dtab-live-dot" aria-hidden="true"></span>{/if}{#if stream.subagents.length > 0}<span class="cnt mono num">{stream.subagents.length}</span>{/if}
-      </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'file'} class:on={tab === 'file'} onclick={() => onselecttab('file')}>
-        Files
-      </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'board'} class:on={tab === 'board'} onclick={() => onselecttab('board')}>
-        Board{#if stream.board.length > 0}<span class="cnt mono num">{doneBoardCount}/{stream.board.length}</span>{/if}
-      </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'audit'} class:on={tab === 'audit'} onclick={() => onselecttab('audit')}>
-        Audit
-      </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'details'} class:on={tab === 'details'} onclick={() => onselecttab('details')}>
-        Details
-      </button>
-    </div>
-    <button type="button" class="icon-btn sm" aria-label="Close inspector" onclick={onclose}>
-      <X size={14} />
-    </button>
-  </header>
+    </header>
+  {/if}
 
   <div class="drawer-body" class:file-mode={tab === 'file'}>
     {#if tab === 'file' || fileTarget !== null}
@@ -1243,9 +1266,11 @@
             <dt>Provider</dt>
             <dd class="mono">{stream.providerId || session.provider_id || '—'}</dd>
             <dt>Model</dt>
-            <dd class="mono ellipsis">{stream.modelId || session.model_id || '—'}</dd>
-            <dt>Effort</dt>
-            <dd class="mono">{stream.effort}</dd>
+            <dd class="mono ellipsis">{activeModelSpec?.display_name ?? (stream.modelId || session.model_id || '—')}</dd>
+            {#if !activeModelSpec || activeModelSpec.effort_levels.length > 1}
+              <dt>Effort</dt>
+              <dd class="mono">{stream.effort}</dd>
+            {/if}
             <dt>Permissions</dt>
             <dd class="mono">{permissionLabel(stream.permissionMode)}</dd>
             <dt>Cost</dt>
@@ -1385,8 +1410,10 @@
 
 <style>
   .drawer {
-    width: min(440px, 48vw);
+    position: relative;
+    width: var(--drawer-w, min(440px, 48vw));
     min-width: 290px;
+    max-width: calc(100% - 320px);
     border-left: 1px solid var(--border);
     background: var(--panel);
     display: flex;
@@ -1395,8 +1422,36 @@
     flex: none;
     transition: width 0.14s ease;
   }
+  .drawer.resizing {
+    transition: none;
+  }
   .drawer.wide {
-    width: min(680px, 60vw);
+    width: var(--drawer-w, min(680px, 60vw));
+  }
+  .drawer-resize-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -4px;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 25;
+    background: transparent;
+    touch-action: none;
+  }
+  .drawer-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    background: transparent;
+    transition: background-color 0.12s ease;
+  }
+  .drawer-resize-handle:hover::after,
+  .drawer-resize-handle.active::after {
+    background: var(--focus);
   }
   .drawer.compact,
   .drawer.wide.compact,
@@ -2113,14 +2168,19 @@
   }
 
   @media (max-width: 900px) {
-    .drawer {
+    .drawer,
+    .drawer.wide {
       position: absolute;
       right: 0;
       top: 0;
       bottom: 0;
+      z-index: 25;
       width: min(380px, 92vw);
-      z-index: 20;
+      max-width: 92vw;
       box-shadow: var(--shadow-lg);
+    }
+    .drawer-resize-handle {
+      display: none;
     }
   }
 </style>

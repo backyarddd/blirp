@@ -9,10 +9,12 @@ import type {
   HarnessEvent,
   HarnessServerMessage,
   JsonValue,
+  ModelSpec,
   OutputStream,
   PendingApproval,
   PermissionMode,
   PromptQueueMode,
+  ProvidersOverview,
   SequencedHarnessEvent,
   Session,
   SessionDiffFile,
@@ -36,6 +38,36 @@ export function nextEffort(cur: EffortLevel, allowed?: readonly EffortLevel[]): 
   const list = allowed && allowed.length > 0 ? allowed : EFFORT_ORDER;
   const idx = list.indexOf(cur);
   return list[(idx + 1) % list.length] ?? 'medium';
+}
+
+const EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh)$/i;
+
+export function stripModelEffortSuffix(modelId: string): string {
+  const stripped = modelId.trim().replace(EFFORT_SUFFIX_RE, '');
+  return stripped || modelId.trim();
+}
+
+export function findModelSpec(
+  overview: ProvidersOverview | null,
+  providerId: string | null | undefined,
+  modelId: string | null | undefined,
+): ModelSpec | undefined {
+  const mid = modelId?.trim();
+  if (!overview || !mid) return undefined;
+  const pid = providerId?.trim() || '';
+  const stripped = stripModelEffortSuffix(mid);
+  const candidates = pid ? overview.providers.filter((p) => p.id === pid) : overview.providers;
+  for (const p of candidates) {
+    const exact = p.models.find((m) => m.model_id === mid);
+    if (exact) return exact;
+  }
+  if (stripped !== mid) {
+    for (const p of candidates) {
+      const base = p.models.find((m) => m.model_id === stripped);
+      if (base) return base;
+    }
+  }
+  return undefined;
 }
 
 export function nextPermissionMode(cur: PermissionMode): PermissionMode {
