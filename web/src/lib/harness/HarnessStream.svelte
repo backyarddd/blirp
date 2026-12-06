@@ -1,35 +1,30 @@
 <script lang="ts">
   import ArrowDown from '@lucide/svelte/icons/arrow-down';
-  import ArrowLeft from '@lucide/svelte/icons/arrow-left';
-  import Bot from '@lucide/svelte/icons/bot';
   import Check from '@lucide/svelte/icons/check';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import FileCode from '@lucide/svelte/icons/file-code';
   import Folder from '@lucide/svelte/icons/folder';
   import GitBranch from '@lucide/svelte/icons/git-branch';
-  import MessageSquare from '@lucide/svelte/icons/message-square';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
-  import Send from '@lucide/svelte/icons/send';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Split from '@lucide/svelte/icons/split';
   import TerminalIcon from '@lucide/svelte/icons/terminal';
-  import X from '@lucide/svelte/icons/x';
   import { tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
-  import type { ApprovalDecision, JsonValue, PendingApproval, Session, SessionStatus } from '../api/types.gen';
+  import type { ApprovalDecision, JsonValue, PendingApproval, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
   import Markdown from '../components/Markdown.svelte';
   import { dialogs } from '../dialogs.svelte';
   import { formatJsonHighlighted, highlightCode, highlightLine, langFromPath } from '../highlight';
-  import { sessionOps } from '../manage';
   import { href } from '../router';
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
   import { formatTime } from '../time';
   import { ansiClasses, ansiInlineStyle, parseAnsi } from './ansi';
+  import type { OpenFileTarget } from './FileEditorTab.svelte';
   import {
     baseName,
     extractMediaPaths,
@@ -39,6 +34,8 @@
   } from './media';
   import MediaCard from './MediaCard.svelte';
   import type { LightboxItem } from './MediaLightbox.svelte';
+  import QuestionPopup from './QuestionPopup.svelte';
+  import { extractAssistantQuestions, type InteractiveQuestion } from './questions';
   import SubagentCard from './SubagentCard.svelte';
   import {
     extractShellCommand,
@@ -57,10 +54,9 @@
     verbose: boolean;
     compact?: boolean;
     focused?: boolean;
-    showAgentsBar: boolean;
-    oncloseagentsbar: () => void;
     onreverted?: (restoredPrompt?: string) => void;
     onopenmedia?: (item: LightboxItem) => void;
+    onopenfile?: (target: OpenFileTarget) => void;
     onquickprompt?: (prompt: string) => void;
     oninspectsubagent?: (subId: string) => void;
   }
@@ -71,10 +67,9 @@
     verbose,
     compact = false,
     focused = true,
-    showAgentsBar,
-    oncloseagentsbar,
     onreverted,
     onopenmedia,
+    onopenfile,
     onquickprompt,
     oninspectsubagent,
   }: Props = $props();
@@ -86,8 +81,23 @@
     'Find recent TODOs or edge cases',
   ];
 
+  function parseOptionalLine(raw: string | undefined): number | null {
+    if (!raw) return null;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
   function onAssistantClick(e: MouseEvent): void {
     const target = e.target as HTMLElement | null;
+    const fileLink = target?.closest<HTMLAnchorElement>('a.md-file-link[data-file-path]');
+    if (fileLink && fileLink.dataset.filePath) {
+      e.preventDefault();
+      const path = fileLink.dataset.filePath;
+      const line = parseOptionalLine(fileLink.dataset.fileLine);
+      const endLine = parseOptionalLine(fileLink.dataset.fileEndLine);
+      onopenfile?.({ path, line, endLine });
+      return;
+    }
     if (target && target.tagName === 'IMG') {
       const img = target as HTMLImageElement;
       if (img.src) {
@@ -117,7 +127,7 @@
   const expandedCompactions = new SvelteSet<string>();
 
   let denyNotes: Record<string, string> = $state({});
-  let answerNotes: Record<string, string> = $state({});
+  let dismissedQuestionItemId: string | null = $state(null);
   let revertingId: string | null = $state(null);
   let rewindMenuId: string | null = $state(null);
   let rewinding = $state(false);
@@ -256,6 +266,7 @@
   $effect(() => {
     void stream.visibleItems;
     void stream.pendingApprovals.length;
+    void showDetectedQuestions;
     if (pinnedToBottom && scrollEl) {
       requestAnimationFrame(() => {
         if (scrollEl && pinnedToBottom) {
@@ -347,17 +358,6 @@
 
   export async function focusToolCall(callId: string): Promise<void> {
     await focusToolSubagent(callId);
-  }
-
-  function resolveSubagentStatus(
-    streamStatus: SessionStatus,
-    knownStatus?: SessionStatus,
-  ): SessionStatus {
-    // Prefer terminal status on stream entry if `app.sessionById` hasn't caught up yet;
-    // prefer terminal known status if session updated outside stream.
-    if (!isLive(streamStatus)) return streamStatus;
-    if (knownStatus && !isLive(knownStatus)) return knownStatus;
-    return knownStatus ?? streamStatus;
   }
 
   function detectToolOutputLang(output: string, inputPreview: JsonValue): string | null {
@@ -505,16 +505,69 @@
     }
   }
 
-  function submitAnswer(approval: PendingApproval): void {
-    const answer = (answerNotes[approval.request_id] ?? '').trim();
-    if (!answer) return;
-    stream.respondApproval(approval.request_id, 'allow_once', answer);
-    if (approval.request_id in answerNotes) {
-      const next = { ...answerNotes };
-      delete next[approval.request_id];
-      answerNotes = next;
+  function questionsForApproval(ap: PendingApproval): InteractiveQuestion[] {
+    if (ap.questions && ap.questions.length > 0) {
+      return ap.questions.map((q) => ({
+        question: q.question,
+        header: q.header ?? null,
+        options: q.options.map((o) => ({
+          label: o.label,
+          description: o.description ?? null,
+        })),
+        multi_select: q.multi_select,
+      }));
     }
+    const summary = ap.summary ?? '';
+    const optMatch = /\r?\nOptions:\s*(.+)$/i.exec(summary);
+    const options =
+      optMatch && optMatch[1]
+        ? optMatch[1]
+            .split('|')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((label) => ({ label, description: null }))
+        : [];
+    const cleanSummary = optMatch ? summary.slice(0, optMatch.index).trim() : summary.trim();
+    const question = (ap.command_or_path?.trim() || cleanSummary || summary).trim();
+    return [{ question, header: null, options, multi_select: false }];
   }
+
+  const approvalQuestionsById = $derived.by(() => {
+    const map = new Map<string, InteractiveQuestion[]>();
+    for (const ap of stream.pendingApprovals) {
+      if (ap.tool === 'ask_user') {
+        map.set(ap.request_id, questionsForApproval(ap));
+      }
+    }
+    return map;
+  });
+
+  const lastVisibleItem = $derived(
+    stream.visibleItems.length > 0
+      ? stream.visibleItems[stream.visibleItems.length - 1]
+      : undefined,
+  );
+  const lastAssistantForQuestions = $derived(
+    isLive(stream.status) &&
+      !stream.isWorking &&
+      app.control &&
+      !stream.readonly &&
+      lastVisibleItem?.kind === 'assistant'
+      ? lastVisibleItem
+      : null,
+  );
+  const detectedQuestions = $derived(
+    lastAssistantForQuestions ? extractAssistantQuestions(lastAssistantForQuestions.text) : [],
+  );
+  const hasAskUserApproval = $derived(
+    stream.pendingApprovals.some((a) => a.tool === 'ask_user'),
+  );
+  const showDetectedQuestions = $derived(
+    lastAssistantForQuestions !== null &&
+      detectedQuestions.length > 0 &&
+      dismissedQuestionItemId !== lastAssistantForQuestions.id &&
+      !hasAskUserApproval,
+  );
 
   function decide(approval: PendingApproval, decision: ApprovalDecision): void {
     const note = denyNotes[approval.request_id]?.trim() || null;
@@ -553,10 +606,6 @@
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const parentSession = $derived(
-    session.parent_session_id ? app.sessionById.get(session.parent_session_id) : undefined,
-  );
-
   function onWindowKeydown(e: KeyboardEvent): void {
     if (e.key === 'Escape' && rewindMenuId !== null) {
       rewindMenuId = null;
@@ -575,69 +624,6 @@
 <svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
 
 <div class="stream-wrap" class:compact>
-  {#if showAgentsBar}
-    <div class="agents-bar" role="region" aria-label="Agent stack">
-      <div class="agents-left">
-        <Bot size={13} aria-hidden="true" />
-        <span class="mono small">Agents</span>
-        {#if session.parent_session_id}
-          <button
-            type="button"
-            class="agent-chip"
-            onclick={() => navigate(href.sessions(session.parent_session_id!))}
-          >
-            <ArrowLeft size={11} aria-hidden="true" />
-            <span>{parentSession?.title ?? 'Parent session'}</span>
-          </button>
-        {/if}
-        {#if stream.subagents.length === 0}
-          <span class="faint small">No child subagents spawned yet.</span>
-        {:else}
-          {#each stream.subagents as sub (sub.id)}
-            {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
-            {@const status = resolveSubagentStatus(sub.status, known?.status)}
-            {@const lastAct = sub.activity?.[sub.activity.length - 1]}
-            {@const actLabel = lastAct
-              ? (lastAct.toolName ??
-                (lastAct.kind === 'thinking'
-                  ? 'thinking'
-                  : lastAct.text.trim().slice(0, 28) || 'working'))
-              : null}
-            {@const modelHint = sub.model ?? known?.model_id ?? null}
-            {@const baseTitle = oninspectsubagent
-              ? `Inspect subagent: ${known?.title ?? sub.role}`
-              : sub.kind === 'tool'
-                ? `Jump to subagent call: ${sub.role}`
-                : `Open subagent session: ${known?.title ?? sub.role}`}
-            <button
-              type="button"
-              class="agent-chip"
-              title={modelHint ? `${baseTitle} (${modelHint})` : baseTitle}
-              onclick={() => {
-                if (oninspectsubagent) {
-                  oninspectsubagent(sub.id);
-                } else if (sub.kind === 'tool' && sub.toolCallId) {
-                  void focusToolSubagent(sub.toolCallId);
-                } else {
-                  navigate(href.sessions(sub.id));
-                }
-              }}
-            >
-              <span class="sub-dot st-{status}"></span>
-              <span class="ellipsis">{known?.title ?? sub.role}</span>
-              {#if status === 'working' && actLabel}
-                <span class="sub-act faint mono ellipsis">· {actLabel}</span>
-              {/if}
-            </button>
-          {/each}
-        {/if}
-      </div>
-      <button type="button" class="icon-btn sm" aria-label="Hide agents bar" onclick={oncloseagentsbar}>
-        <X size={13} />
-      </button>
-    </div>
-  {/if}
-
   <div class="stream" bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
     <div class="stream-inner" bind:this={innerEl}>
       {#if entries.length === 0}
@@ -1128,48 +1114,22 @@
     </button>
   {/if}
 
-  {#if stream.pendingApprovals.length > 0}
-    <div class="approvals-dock" role="region" aria-label="Pending tool approvals">
+  {#if stream.pendingApprovals.length > 0 || showDetectedQuestions}
+    <div
+      class="approvals-dock"
+      role="region"
+      aria-label={stream.pendingApprovals.length > 0 ? 'Pending tool approvals' : 'Quick reply questions'}
+    >
       <div class="approvals-inner">
         {#each stream.pendingApprovals as ap (ap.request_id)}
         {#if ap.tool === 'ask_user'}
-          <div class="approval-card question-card">
-            <div class="ap-head">
-              <MessageSquare size={14} class="q-icon" aria-hidden="true" />
-              <strong>Question from agent</strong>
-              {#if ap.summary && ap.command_or_path && ap.summary !== ap.command_or_path}
-                <span class="faint small">{ap.summary}</span>
-              {/if}
-            </div>
-            <p class="q-body">{ap.command_or_path || ap.summary}</p>
-            <div class="ap-actions">
-              <input
-                class="input sm q-input"
-                type="text"
-                placeholder="Type your answer…"
-                aria-label="Answer agent question"
-                disabled={!app.control || stream.readonly}
-                value={answerNotes[ap.request_id] ?? ''}
-                oninput={(e) => {
-                  answerNotes = { ...answerNotes, [ap.request_id]: e.currentTarget.value };
-                }}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    submitAnswer(ap);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                class="btn sm primary"
-                disabled={!app.control || stream.readonly || !(answerNotes[ap.request_id] ?? '').trim()}
-                onclick={() => submitAnswer(ap)}
-              >
-                <Send size={12} aria-hidden="true" />Send answer
-              </button>
-            </div>
-          </div>
+          <QuestionPopup
+            questions={approvalQuestionsById.get(ap.request_id) ?? []}
+            resetKey={ap.request_id}
+            title="Question from agent"
+            disabled={!app.control || stream.readonly}
+            onsubmit={(formatted) => stream.respondApproval(ap.request_id, 'allow_once', formatted)}
+          />
         {:else}
           <div class="approval-card risk-{ap.risk}">
             <div class="ap-head">
@@ -1235,6 +1195,22 @@
           </div>
         {/if}
       {/each}
+      {#if showDetectedQuestions && lastAssistantForQuestions}
+        {@const itemId = lastAssistantForQuestions.id}
+        <QuestionPopup
+          questions={detectedQuestions}
+          resetKey={itemId}
+          title="Quick reply"
+          subtitle="Select options to answer the agent"
+          dismissible
+          disabled={!app.control || stream.readonly}
+          ondismiss={() => (dismissedQuestionItemId = itemId)}
+          onsubmit={(formatted) => {
+            dismissedQuestionItemId = itemId;
+            stream.sendPrompt(formatted, [], 'queue');
+          }}
+        />
+      {/if}
       </div>
     </div>
   {/if}
@@ -1248,63 +1224,6 @@
     display: flex;
     flex-direction: column;
     background: var(--bg);
-  }
-  .agents-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel-2);
-    flex: none;
-  }
-  .agents-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .agent-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    max-width: 300px;
-    height: 22px;
-    padding: 0 8px;
-    border: 1px solid var(--border-strong);
-    border-radius: 999px;
-    background: var(--panel);
-    color: var(--text);
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-  .sub-act {
-    font-size: 10.5px;
-    max-width: 110px;
-    flex-shrink: 1;
-  }
-  .agent-chip:hover {
-    border-color: var(--focus);
-  }
-  .sub-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--idle);
-    flex: none;
-  }
-  .sub-dot.st-working,
-  .sub-dot.st-starting {
-    background: var(--working);
-  }
-  .sub-dot.st-completed,
-  .sub-dot.st-idle {
-    background: var(--completed);
-  }
-  .sub-dot.st-failed {
-    background: var(--failed);
   }
 
   .stream {
@@ -1918,32 +1837,6 @@
     white-space: pre-wrap;
   }
 
-  .subagent-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding: 8px 12px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    background: var(--panel);
-    box-shadow: var(--shadow);
-  }
-  .sub-status.st-working,
-  .sub-status.st-starting {
-    background: var(--working-bg);
-    color: var(--working);
-  }
-  .sub-status.st-completed,
-  .sub-status.st-idle {
-    background: var(--completed-bg);
-    color: var(--completed);
-  }
-  .sub-status.st-failed {
-    background: var(--failed-bg);
-    color: var(--failed);
-  }
-
   .error-strip {
     display: flex;
     align-items: center;
@@ -2069,25 +1962,6 @@
     flex-wrap: wrap;
   }
   .deny-note {
-    flex: 1;
-    min-width: 180px;
-  }
-  .question-card {
-    border-color: color-mix(in srgb, var(--focus) 50%, var(--border));
-    background: color-mix(in srgb, var(--focus) 5%, var(--panel));
-  }
-  .ap-head :global(.q-icon) {
-    color: var(--focus);
-  }
-  .q-body {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.45;
-    color: var(--text);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .q-input {
     flex: 1;
     min-width: 180px;
   }

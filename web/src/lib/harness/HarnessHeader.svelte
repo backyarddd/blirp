@@ -1,7 +1,9 @@
 <script lang="ts">
+  import Bot from '@lucide/svelte/icons/bot';
   import Check from '@lucide/svelte/icons/check';
   import Command from '@lucide/svelte/icons/command';
   import Ellipsis from '@lucide/svelte/icons/ellipsis';
+  import FileCode from '@lucide/svelte/icons/file-code';
   import FileDiff from '@lucide/svelte/icons/file-diff';
   import Gauge from '@lucide/svelte/icons/gauge';
   import GitBranch from '@lucide/svelte/icons/git-branch';
@@ -28,7 +30,7 @@
     usageStore,
   } from './usage.svelte';
 
-  export type DrawerTab = 'review' | 'audit' | 'board' | 'details';
+  export type DrawerTab = 'review' | 'agents' | 'board' | 'audit' | 'details' | 'file';
 
   interface Props {
     session: Session;
@@ -36,6 +38,7 @@
     verbose: boolean;
     activeDrawer: DrawerTab | null;
     canSwitchModel?: boolean;
+    hasOpenFile?: boolean;
     ontoggleverbose: () => void;
     ontoggledrawer: (tab: DrawerTab) => void;
     onopenmodelpicker?: () => void;
@@ -52,6 +55,7 @@
     verbose,
     activeDrawer,
     canSwitchModel = true,
+    hasOpenFile = false,
     ontoggleverbose,
     ontoggledrawer,
     onopenmodelpicker,
@@ -135,8 +139,9 @@
       : null,
   );
   const titleText = $derived(sessionTitle(session));
-  const boardBadge = $derived(
-    stream.board.filter((b) => b.status !== 'done').length + stream.subagents.length,
+  const boardBadge = $derived(stream.board.filter((b) => b.status !== 'done').length);
+  const hasLiveSubagent = $derived(
+    stream.subagents.some((s) => s.status === 'working' || s.status === 'starting'),
   );
 
   function runMenu(fn?: () => void): void {
@@ -215,6 +220,23 @@
       <button
         type="button"
         class="seg-btn"
+        class:on={activeDrawer === 'agents'}
+        aria-pressed={activeDrawer === 'agents'}
+        onclick={() => ontoggledrawer('agents')}
+      >
+        <Bot size={12} aria-hidden="true" />
+        <span>Agents</span>
+        {#if hasLiveSubagent}
+          <span class="agent-live-dot" aria-hidden="true"></span>
+        {/if}
+        {#if stream.subagents.length > 0}
+          <span class="cnt num">{stream.subagents.length}</span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="seg-btn"
         class:on={activeDrawer === 'board'}
         aria-pressed={activeDrawer === 'board'}
         onclick={() => ontoggledrawer('board')}
@@ -249,6 +271,21 @@
       >
         <SlidersHorizontal size={12} aria-hidden="true" />
         <span>Details</span>
+      </button>
+
+      <button
+        type="button"
+        class="seg-btn"
+        class:on={activeDrawer === 'file'}
+        aria-pressed={activeDrawer === 'file'}
+        title={hasOpenFile ? 'Open file editor' : 'Browse workspace files'}
+        onclick={() => ontoggledrawer('file')}
+      >
+        <FileCode size={12} aria-hidden="true" />
+        <span>Files</span>
+        {#if hasOpenFile}
+          <span class="file-open-dot" aria-hidden="true"></span>
+        {/if}
       </button>
     </div>
 
@@ -552,6 +589,21 @@
   .seg-btn.on .cnt {
     background: var(--primary);
     color: var(--on-primary);
+  }
+  .agent-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--working);
+    animation: pulse 1.4s ease-in-out infinite;
+    flex: none;
+  }
+  .file-open-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--focus);
+    flex: none;
   }
 
   .hdr-icon-btn {

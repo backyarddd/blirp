@@ -13,6 +13,7 @@
   import { dropAction, pasteAction } from '../terminal/paste';
   import Terminal from '../terminal/Terminal.svelte';
   import type { ComposerPopup } from './commands';
+  import type { OpenFileTarget } from './FileEditorTab.svelte';
   import HarnessComposer from './HarnessComposer.svelte';
   import HarnessDrawer from './HarnessDrawer.svelte';
   import HarnessHeader, { type DrawerTab } from './HarnessHeader.svelte';
@@ -81,21 +82,15 @@
   let verbose = $state(true);
   let activeDrawer: DrawerTab | null = $state(null);
   let activePopup: ComposerPopup | null = $state(null);
-  let showAgentsBar = $state(untrack(() => Boolean(session.parent_session_id)));
+  let openFileTarget: OpenFileTarget | null = $state(null);
   let focusMemoryTick = $state(0);
   let inspectedSubagentId: string | null = $state(null);
-  let lastAutoOpenedSubCount = 0;
 
+  let prevSessionId = untrack(() => session.id);
   $effect(() => {
-    const count = stream.subagents.length;
-    const hasActive = stream.subagents.some(
-      (s) => s.status === 'working' || s.status === 'starting',
-    );
-    if (count > lastAutoOpenedSubCount && hasActive) {
-      showAgentsBar = true;
-      lastAutoOpenedSubCount = count;
-    } else if (count < lastAutoOpenedSubCount) {
-      lastAutoOpenedSubCount = count;
+    if (session.id !== prevSessionId) {
+      prevSessionId = session.id;
+      openFileTarget = null;
     }
   });
   let diffTick = $state(0);
@@ -195,6 +190,11 @@
     activeDrawer = activeDrawer === tab ? null : tab;
   }
 
+  function openFileInDrawer(target: OpenFileTarget): void {
+    openFileTarget = target;
+    activeDrawer = 'file';
+  }
+
   function onPaneKeydown(e: KeyboardEvent): void {
     if (e.key === 'Tab' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
       if (!isLive(stream.status) || stream.readonly || !app.control) return;
@@ -215,7 +215,7 @@
     }
     if (e.key === 'ArrowLeft' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
-      showAgentsBar = !showAgentsBar;
+      toggleDrawer('agents');
     }
   }
 
@@ -297,6 +297,7 @@
       {verbose}
       {activeDrawer}
       {canSwitchModel}
+      hasOpenFile={openFileTarget !== null}
       ontoggleverbose={() => (verbose = !verbose)}
       ontoggledrawer={toggleDrawer}
       onopenmodelpicker={() => {
@@ -334,8 +335,7 @@
         {verbose}
         {compact}
         {focused}
-        {showAgentsBar}
-        oncloseagentsbar={() => (showAgentsBar = false)}
+        onopenfile={openFileInDrawer}
         oninspectsubagent={(id) => (inspectedSubagentId = id)}
         onopenmedia={(it) => (lightboxItem = it)}
         onquickprompt={(text) => composerRef?.fillPrompt(text)}
@@ -390,7 +390,7 @@
           app.toast(verbose ? 'Stream: Verbose' : 'Stream: Compact', 'info');
         }}
         ontoggleterminal={() => void toggleAuxTerminal()}
-        ontoggleagents={() => (showAgentsBar = !showAgentsBar)}
+        ontoggleagents={() => toggleDrawer('agents')}
         onopenmedia={(it) => (lightboxItem = it)}
         onreverted={(restoredPrompt) => {
           diffTick++;
@@ -414,10 +414,12 @@
         {compact}
         {inSplit}
         {focusMemoryTick}
+        fileTarget={openFileTarget}
         onselecttab={(t) => (activeDrawer = t)}
         onclose={() => (activeDrawer = null)}
         onopenmcp={() => (activePopup = { kind: 'mcp' })}
         oninspectsubagent={(id) => (inspectedSubagentId = id)}
+        onnavigatefile={(next) => (openFileTarget = next)}
       />
     {/if}
   </div>

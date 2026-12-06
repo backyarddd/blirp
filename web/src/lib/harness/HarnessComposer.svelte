@@ -1,7 +1,6 @@
 <script lang="ts">
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import AtSign from '@lucide/svelte/icons/at-sign';
-  import Bot from '@lucide/svelte/icons/bot';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import CornerDownRight from '@lucide/svelte/icons/corner-down-right';
   import Film from '@lucide/svelte/icons/film';
@@ -62,6 +61,7 @@
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
+    formatCost,
     formatTokens,
     nextEffort,
     nextPermissionMode,
@@ -89,7 +89,7 @@
     onopenmemory: () => void;
     ontoggleverbose: () => void;
     ontoggleterminal: () => void;
-    ontoggleagents: () => void;
+    ontoggleagents?: () => void;
     onopenmedia?: (item: LightboxItem) => void;
     onreverted?: (restoredPrompt?: string) => void;
     onrefreshoverview?: () => void;
@@ -235,9 +235,6 @@
 
   const live = $derived(isLive(stream.status));
   const disabled = $derived(!app.control || stream.readonly || !live);
-  const hasWorkingSubagent = $derived(
-    stream.subagents.some((s) => s.status === 'working' || s.status === 'starting'),
-  );
 
   $effect(() => usageStore.subscribe());
 
@@ -522,9 +519,18 @@
     return Math.round((stream.cacheRead / total) * 100);
   });
 
-  const ctxTooltip = $derived(
-    `${ctxLimit > 0 ? `Context: ${formatTokens(stream.contextUsed)} / ${formatTokens(ctxLimit)} (${ctxPct}%) · ` : ''}Input: ${formatTokens(stream.tokensIn)} · Output: ${formatTokens(stream.tokensOut)} · Cache read: ${formatTokens(stream.cacheRead)} (${cacheHitPct}% hit) · Cache write: ${formatTokens(stream.cacheWrite)}`,
-  );
+  function compactPermissionLabel(mode: PermissionMode): string {
+    switch (mode) {
+      case 'bypass':
+        return 'bypass';
+      case 'auto_edit':
+        return 'auto edit';
+      case 'plan':
+        return 'plan';
+      case 'ask':
+        return 'ask';
+    }
+  }
 
   function runSlashCommand(raw: string): boolean {
     const { cmd, arg } = parseSlashInput(raw);
@@ -701,7 +707,7 @@
         onopenmemory();
         return true;
       case '/agents':
-        ontoggleagents();
+        ontoggleagents?.();
         return true;
       case '/terminal':
         ontoggleterminal();
@@ -1032,6 +1038,95 @@
   }
 </script>
 
+{#snippet ctxMeter()}
+  <div class="ctx-anchor">
+    <button
+      type="button"
+      class="ctx-pill tone-{ctxTone}"
+      aria-label="Context window usage {ctxPct}%"
+      onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+    >
+      <span class="ctx-track" aria-hidden="true">
+        <span class="ctx-fill" style:width="{ctxPct}%"></span>
+      </span>
+      <span class="ctx-num num">{ctxPct}%</span>
+    </button>
+    <div class="ctx-popover" role="region" aria-label="Context window details">
+      <div class="ctx-popover-card">
+        <div class="ctx-pop-head">
+          <span class="ctx-pop-title">Context window</span>
+          <span class="ctx-pop-badge tone-{ctxTone} num">{ctxPct}%</span>
+        </div>
+
+        <div class="ctx-pop-bar tone-{ctxTone}" aria-hidden="true">
+          <span class="ctx-pop-bar-fill" style:width="{ctxPct}%"></span>
+        </div>
+
+        <div class="ctx-pop-summary">
+          <span class="mono num">
+            {formatTokens(stream.contextUsed)} / {ctxLimit > 0 ? formatTokens(ctxLimit) : '—'} tokens
+          </span>
+          {#if ctxLimit > 0}
+            <span class="faint num">{formatTokens(Math.max(0, ctxLimit - stream.contextUsed))} left</span>
+          {/if}
+        </div>
+
+        <div class="ctx-pop-grid">
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Input</span>
+            <span class="ctx-pop-val mono num">{formatTokens(stream.tokensIn)}</span>
+          </div>
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Output</span>
+            <span class="ctx-pop-val mono num">{formatTokens(stream.tokensOut)}</span>
+          </div>
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Cache read</span>
+            <span class="ctx-pop-val mono num">
+              {formatTokens(stream.cacheRead)}
+              <span class="ctx-pop-sub">({cacheHitPct}% hit)</span>
+            </span>
+          </div>
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Cache write</span>
+            <span class="ctx-pop-val mono num">{formatTokens(stream.cacheWrite)}</span>
+          </div>
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Session cost</span>
+            <span class="ctx-pop-val mono num">{formatCost(stream.costUsd)}</span>
+          </div>
+          <div class="ctx-pop-metric">
+            <span class="ctx-pop-label">Model</span>
+            <span class="ctx-pop-val ellipsis" title={modelDisplayName}>{modelDisplayName}</span>
+          </div>
+        </div>
+
+        {#if live && app.control && !stream.readonly}
+          <div class="ctx-pop-foot">
+            <button
+              type="button"
+              class="btn sm ghost ctx-pop-btn"
+              onclick={() => {
+                stream.compact(null);
+                app.toast('Compacting conversation context…', 'info');
+              }}
+            >
+              Compact context
+            </button>
+            <button
+              type="button"
+              class="btn sm ghost ctx-pop-btn"
+              onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+            >
+              Usage &amp; limits
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/snippet}
+
 <div
   class="composer-shell"
   class:compact
@@ -1214,25 +1309,8 @@
         <div class="ended-bar">
           <span class="muted small">Session has ended ({stream.status}).</span>
           <div class="ended-actions">
-            <button
-              type="button"
-              class="ctrl-pill"
-              title="Toggle subagents (Alt+Left)"
-              onclick={ontoggleagents}
-            >
-              <Bot size={12} aria-hidden="true" />
-              <span>Agents</span>
-              {#if stream.subagents.length > 0}
-                <span class="sub-cnt num">{stream.subagents.length}</span>
-              {/if}
-            </button>
             {#if ctxLimit > 0 || stream.contextUsed > 0}
-              <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
-                <span class="ctx-track" aria-label="Context usage {ctxPct}%">
-                  <span class="ctx-fill" style:width="{ctxPct}%"></span>
-                </span>
-                <span class="ctx-num num">{ctxPct}%</span>
-              </div>
+              {@render ctxMeter()}
             {/if}
             {#if compact && activeQuotaLabel}
               <button
@@ -1417,49 +1495,16 @@
               class="ctrl-pill perm-pill"
               class:bypass={stream.permissionMode === 'bypass'}
               {disabled}
-              title="Cycle permission mode (Shift+Tab)"
+              title="{permissionLabel(stream.permissionMode)} (Shift+Tab)"
               onclick={cyclePermission}
             >
               <Shield size={12} aria-hidden="true" />
-              <span class="ellipsis">{permissionLabel(stream.permissionMode)}</span>
-            </button>
-
-            <button
-              type="button"
-              class="ctrl-pill"
-              title="Toggle subagents (Alt+Left)"
-              onclick={ontoggleagents}
-            >
-              <Bot size={12} aria-hidden="true" />
-              <span>Agents</span>
-              {#if hasWorkingSubagent}
-                <span class="sub-live-dot" aria-hidden="true"></span>
-              {/if}
-              {#if stream.subagents.length > 0}
-                <span class="sub-cnt num">{stream.subagents.length}</span>
-              {/if}
+              <span class="ellipsis">{compactPermissionLabel(stream.permissionMode)}</span>
             </button>
           </div>
 
           <div class="bar-right">
-            <div class="ctx-pill tone-{ctxTone}" title={ctxTooltip}>
-              <span class="ctx-track" aria-label="Context usage {ctxPct}%">
-                <span class="ctx-fill" style:width="{ctxPct}%"></span>
-              </span>
-              <span class="ctx-num num">{ctxPct}%</span>
-              {#if ctxPct >= 75 && live && app.control && !stream.readonly}
-                <button
-                  type="button"
-                  class="compact-chip"
-                  onclick={() => {
-                    stream.compact(null);
-                    app.toast('Compacting context…', 'info');
-                  }}
-                >
-                  Compact
-                </button>
-              {/if}
-            </div>
+            {@render ctxMeter()}
 
             {#if compact && activeQuotaLabel}
               <button
@@ -1702,6 +1747,7 @@
     gap: 3px;
   }
   .ended-bar {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1722,6 +1768,8 @@
 
   .prompt-frame {
     position: relative;
+    container-type: inline-size;
+    container-name: composer;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
     padding: 10px 12px 8px;
@@ -1926,26 +1974,37 @@
   }
 
   .composer-bar {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 6px;
+    flex-wrap: nowrap;
+    min-width: 0;
     padding-top: 6px;
     border-top: 1px solid var(--hairline-soft);
   }
-  .bar-left,
+  .bar-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow: hidden;
+  }
   .bar-right {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
+    gap: 5px;
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
   }
   .ctrl-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    flex: none;
     height: 26px;
     padding: 0 8px;
     border: 1px solid transparent;
@@ -1973,6 +2032,9 @@
     cursor: default;
   }
   .model-pill {
+    flex: 0 1 auto;
+    min-width: 72px;
+    max-width: 210px;
     background: var(--panel-2);
     border-color: var(--border);
     color: var(--text);
@@ -1992,41 +2054,35 @@
     background: var(--accent-soft);
     color: var(--accent);
   }
-  .sub-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--working);
-    flex: none;
-    animation: pulse 1.3s ease-in-out infinite;
-  }
-  .sub-cnt {
+
+  .ctx-anchor {
+    position: static;
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    min-width: 15px;
-    height: 15px;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: var(--primary);
-    color: var(--on-primary);
-    font-size: 10px;
-    font-weight: 600;
+    flex: none;
   }
-
   .ctx-pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 8px;
+    gap: 7px;
+    height: 28px;
+    padding: 0 10px;
     border-radius: var(--radius-sm);
     background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
+    cursor: pointer;
+    transition:
+      border-color 0.12s ease,
+      background-color 0.12s ease;
+  }
+  .ctx-pill:hover,
+  .ctx-pill:focus-visible {
+    border-color: var(--border-strong);
+    background: var(--panel-3);
   }
   .ctx-track {
-    width: 48px;
-    height: 4px;
+    width: 64px;
+    height: 6px;
     border-radius: 999px;
     background: var(--panel-3);
     overflow: hidden;
@@ -2046,7 +2102,8 @@
     background: var(--failed);
   }
   .ctx-num {
-    font-size: 11.5px;
+    font-size: 12px;
+    font-weight: 500;
     color: var(--text-2);
     white-space: nowrap;
   }
@@ -2056,20 +2113,146 @@
   .ctx-pill.tone-crit .ctx-num {
     color: var(--failed);
   }
-  .compact-chip {
-    height: 18px;
-    padding: 0 7px;
+
+  .ctx-popover {
+    position: absolute;
+    right: 0;
+    left: auto;
+    bottom: calc(100% - 6px);
+    padding-bottom: 14px;
+    width: 268px;
+    max-width: 100%;
+    z-index: 45;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(4px);
+    transition:
+      opacity 0.14s ease,
+      transform 0.14s ease,
+      visibility 0.14s ease;
+  }
+  .ended-bar .ctx-popover {
+    bottom: calc(100% - 10px);
+    padding-bottom: 18px;
+  }
+  .ctx-anchor:hover .ctx-popover,
+  .ctx-anchor:focus-within .ctx-popover {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0);
+  }
+  .ctx-popover-card {
+    background: var(--panel);
     border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    padding: 11px 12px;
+    display: grid;
+    gap: 9px;
+  }
+  .ctx-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .ctx-pop-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .ctx-pop-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 1px 6px;
     border-radius: 999px;
     background: var(--panel-2);
-    color: var(--text);
-    font-size: 10.5px;
-    font-weight: 500;
-    cursor: pointer;
+    color: var(--text-2);
+    border: 1px solid var(--hairline-soft);
   }
-  .compact-chip:hover {
-    border-color: var(--focus);
-    color: var(--focus);
+  .ctx-pop-badge.tone-warn {
+    background: var(--waiting-bg);
+    color: var(--waiting);
+    border-color: color-mix(in srgb, var(--waiting) 35%, transparent);
+  }
+  .ctx-pop-badge.tone-crit {
+    background: var(--failed-bg);
+    color: var(--failed);
+    border-color: color-mix(in srgb, var(--failed) 40%, transparent);
+  }
+  .ctx-pop-bar {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--panel-3);
+    overflow: hidden;
+  }
+  .ctx-pop-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-2);
+    transition: width 0.2s ease;
+  }
+  .ctx-pop-bar.tone-warn .ctx-pop-bar-fill {
+    background: var(--waiting);
+  }
+  .ctx-pop-bar.tone-crit .ctx-pop-bar-fill {
+    background: var(--failed);
+  }
+  .ctx-pop-summary {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .ctx-pop-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hairline-soft);
+  }
+  .ctx-pop-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .ctx-pop-label {
+    font-size: 10.5px;
+    color: var(--text-3);
+  }
+  .ctx-pop-val {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text);
+    min-width: 0;
+  }
+  .ctx-pop-sub {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--text-3);
+    margin-left: 2px;
+  }
+  .ctx-pop-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hairline-soft);
+  }
+  .ctx-pop-btn {
+    flex: 1 1 0;
+    justify-content: center;
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+    border-color: var(--border);
   }
 
   .quota-mini-pill {
@@ -2145,6 +2328,11 @@
   .composer-shell.compact .composer-bar {
     padding-top: 4px;
     gap: 5px;
+    flex-wrap: wrap;
+  }
+  .composer-shell.compact .bar-left {
+    overflow: visible;
+    flex-wrap: wrap;
   }
   .composer-shell.compact .ctrl-pill {
     height: 22px;
@@ -2157,12 +2345,13 @@
     max-height: min(200px, 44vh);
   }
   .composer-shell.compact .ctx-pill {
-    height: 22px;
-    padding: 0 6px;
-    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    gap: 5px;
   }
   .composer-shell.compact .ctx-track {
-    width: 32px;
+    width: 42px;
+    height: 5px;
   }
   .composer-shell.compact .send-btn,
   .composer-shell.compact .steer-btn,
@@ -2172,9 +2361,31 @@
     font-size: 11.5px;
   }
 
+  @container composer (max-width: 540px) {
+    .composer-bar {
+      flex-wrap: wrap;
+    }
+    .bar-left {
+      overflow: visible;
+      flex-wrap: wrap;
+    }
+    .bar-right {
+      margin-left: auto;
+    }
+  }
+
   @media (max-width: 640px) {
     .composer-shell {
       padding: 0 10px 10px;
+    }
+  }
+  @media (max-width: 520px) {
+    .composer-bar {
+      flex-wrap: wrap;
+    }
+    .bar-left {
+      overflow: visible;
+      flex-wrap: wrap;
     }
   }
 </style>

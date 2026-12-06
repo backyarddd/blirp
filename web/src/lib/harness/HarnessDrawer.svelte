@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Bot from '@lucide/svelte/icons/bot';
   import Check from '@lucide/svelte/icons/check';
   import CheckCircle2 from '@lucide/svelte/icons/check-circle-2';
@@ -8,6 +9,7 @@
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import Columns2 from '@lucide/svelte/icons/columns-2';
   import ExternalLink from '@lucide/svelte/icons/external-link';
+  import FileCode from '@lucide/svelte/icons/file-code';
   import GitCommitHorizontal from '@lucide/svelte/icons/git-commit-horizontal';
   import GitPullRequest from '@lucide/svelte/icons/git-pull-request';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -18,6 +20,7 @@
   import Rows2 from '@lucide/svelte/icons/rows-2';
   import Send from '@lucide/svelte/icons/send';
   import Sparkles from '@lucide/svelte/icons/sparkles';
+  import Square from '@lucide/svelte/icons/square';
   import X from '@lucide/svelte/icons/x';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
@@ -44,6 +47,7 @@
   import { navigate } from '../router.svelte';
   import { isLive } from '../status';
   import { formatTime } from '../time';
+  import FileEditorTab, { type OpenFileTarget } from './FileEditorTab.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
   import {
     engineBadgeLabel,
@@ -70,10 +74,12 @@
     compact?: boolean;
     inSplit?: boolean;
     focusMemoryTick?: number;
+    fileTarget?: OpenFileTarget | null;
     onselecttab: (tab: DrawerTab) => void;
     onclose: () => void;
     onopenmcp?: () => void;
     oninspectsubagent?: (subId: string) => void;
+    onnavigatefile?: (next: OpenFileTarget) => void;
   }
 
   let {
@@ -85,10 +91,12 @@
     compact = false,
     inSplit = false,
     focusMemoryTick = 0,
+    fileTarget = null,
     onselecttab,
     onclose,
     onopenmcp,
     oninspectsubagent,
+    onnavigatefile,
   }: Props = $props();
 
   interface ReviewComment {
@@ -173,6 +181,17 @@
 
   let auditFilter: 'all' | 'tool' | 'approval' | 'error' = $state('all');
   let auditQuery = $state('');
+  let subagentDrafts: Record<string, string> = $state({});
+
+  function sendSubagentDraft(subId: string): void {
+    const text = (subagentDrafts[subId] ?? '').trim();
+    if (!text) return;
+    if (stream.sendSubagentMessage(subId, text)) {
+      const next = { ...subagentDrafts };
+      delete next[subId];
+      subagentDrafts = next;
+    }
+  }
 
   async function loadDiff(): Promise<void> {
     diffLoading = true;
@@ -233,6 +252,7 @@
     prError = null;
     reviewResult = null;
     reviewError = null;
+    subagentDrafts = {};
   });
 
   function buildSplitRows(lines: readonly DiffLine[]): SplitDiffRow[] {
@@ -519,6 +539,16 @@
     return undefined;
   });
 
+  const parentSession = $derived(
+    session.parent_session_id ? app.sessionById.get(session.parent_session_id) : undefined,
+  );
+  const hasLiveSubagent = $derived(
+    stream.subagents.some((s) => {
+      const known = s.kind === 'session' ? app.sessionById.get(s.id) : undefined;
+      const st = resolveSubagentStatus(s.status, known?.status);
+      return st === 'working' || st === 'starting';
+    }),
+  );
   const doneBoardCount = $derived(stream.board.filter((b) => b.status === 'done').length);
   const effectiveCtxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
   const ctxPct = $derived(
@@ -530,17 +560,29 @@
   });
 </script>
 
-<aside class="drawer" class:wide={tab === 'review' && diffMode === 'split'} class:compact class:overlay={compact || inSplit} aria-label="Harness inspector">
+<aside
+  class="drawer"
+  class:wide={(tab === 'review' && diffMode === 'split') || tab === 'file'}
+  class:compact
+  class:overlay={compact || inSplit}
+  aria-label="Harness inspector"
+>
   <header class="drawer-head">
     <div class="drawer-tabs" role="tablist">
       <button type="button" role="tab" class="dtab" aria-selected={tab === 'review'} class:on={tab === 'review'} onclick={() => onselecttab('review')}>
         Review{#if mergedFiles.length > 0}<span class="cnt mono num">{mergedFiles.length}</span>{/if}
       </button>
-      <button type="button" role="tab" class="dtab" aria-selected={tab === 'audit'} class:on={tab === 'audit'} onclick={() => onselecttab('audit')}>
-        Audit
+      <button type="button" role="tab" class="dtab" aria-selected={tab === 'agents'} class:on={tab === 'agents'} onclick={() => onselecttab('agents')}>
+        Agents{#if hasLiveSubagent}<span class="dtab-live-dot" aria-hidden="true"></span>{/if}{#if stream.subagents.length > 0}<span class="cnt mono num">{stream.subagents.length}</span>{/if}
+      </button>
+      <button type="button" role="tab" class="dtab" aria-selected={tab === 'file'} class:on={tab === 'file'} onclick={() => onselecttab('file')}>
+        Files
       </button>
       <button type="button" role="tab" class="dtab" aria-selected={tab === 'board'} class:on={tab === 'board'} onclick={() => onselecttab('board')}>
         Board{#if stream.board.length > 0}<span class="cnt mono num">{doneBoardCount}/{stream.board.length}</span>{/if}
+      </button>
+      <button type="button" role="tab" class="dtab" aria-selected={tab === 'audit'} class:on={tab === 'audit'} onclick={() => onselecttab('audit')}>
+        Audit
       </button>
       <button type="button" role="tab" class="dtab" aria-selected={tab === 'details'} class:on={tab === 'details'} onclick={() => onselecttab('details')}>
         Details
@@ -551,7 +593,17 @@
     </button>
   </header>
 
-  <div class="drawer-body">
+  <div class="drawer-body" class:file-mode={tab === 'file'}>
+    {#if tab === 'file' || fileTarget !== null}
+      <div class="file-tab-wrap" class:hidden-tab={tab !== 'file'}>
+        <FileEditorTab
+          {session}
+          target={fileTarget ?? null}
+          readonly={stream.readonly}
+          onnavigate={onnavigatefile}
+        />
+      </div>
+    {/if}
     {#if tab === 'review'}
       <div class="pad">
         <div class="row wrap review-bar">
@@ -851,6 +903,17 @@
                     <span class="add">+{f.lines_added}</span>
                     <span class="del">-{f.lines_removed}</span>
                   </span>
+                  <button
+                    type="button"
+                    class="btn sm ghost rev-btn"
+                    title="View or edit file"
+                    onclick={() => {
+                      onnavigatefile?.({ path: f.path });
+                      onselecttab('file');
+                    }}
+                  >
+                    <FileCode size={11} aria-hidden="true" />Edit
+                  </button>
                   {#if app.control && !stream.readonly}
                     <button
                       type="button"
@@ -1062,6 +1125,134 @@
           </div>
         {/if}
       </div>
+    {:else if tab === 'agents'}
+      <div class="pad agents-wrap">
+        {#if session.parent_session_id}
+          <button
+            type="button"
+            class="btn sm parent-btn"
+            onclick={() => navigate(href.sessions(session.parent_session_id!))}
+          >
+            <ArrowLeft size={12} aria-hidden="true" />
+            <span>Parent session</span>
+            {#if parentSession?.title}
+              <span class="faint ellipsis">· {parentSession.title}</span>
+            {/if}
+          </button>
+        {/if}
+
+        {#if stream.subagents.length === 0}
+          <p class="muted small empty-msg">No subagents spawned by this session yet.</p>
+        {:else}
+          <ul class="sub-list">
+            {#each stream.subagents as sub (sub.id)}
+              {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
+              {@const status = resolveSubagentStatus(sub.status, known?.status)}
+              {@const live = isLive(status)}
+              {@const modelLabel = sub.model ?? known?.model_id ?? null}
+              {@const durationLabel = sub.durationMs != null ? formatDurationMs(sub.durationMs) : null}
+              {@const lastAct = sub.activity?.[sub.activity.length - 1]}
+              {@const actText = lastAct
+                ? lastAct.toolName
+                  ? lastAct.text.trim()
+                    ? `${lastAct.toolName}: ${lastAct.text.trim()}`
+                    : lastAct.toolName
+                  : lastAct.text.trim() || lastAct.kind
+                : null}
+              {@const canControlSub = sub.kind === 'session' && live && app.control && !stream.readonly}
+              <li class="agent-card">
+                <div class="agent-card-head">
+                  <Bot size={13} class="faint" aria-hidden="true" />
+                  <span class="agent-title ellipsis" title={known?.title ?? sub.role}>
+                    {known?.title ?? sub.role}
+                  </span>
+                  <span class="badge mono small sub-status st-{status}">{status}</span>
+                </div>
+
+                {#if modelLabel || durationLabel}
+                  <div class="agent-meta mono small">
+                    {#if modelLabel}
+                      <span class="badge mono small ellipsis" title={modelLabel}>{modelLabel}</span>
+                    {/if}
+                    {#if durationLabel}
+                      <span class="faint num">{durationLabel}</span>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if actText}
+                  <div class="agent-act mono small faint ellipsis" title={actText}>
+                    {actText}
+                  </div>
+                {/if}
+
+                <div class="agent-actions">
+                  {#if oninspectsubagent}
+                    <button type="button" class="btn sm ghost" onclick={() => oninspectsubagent(sub.id)}>
+                      Inspect
+                    </button>
+                  {/if}
+                  {#if canControlSub}
+                    <button
+                      type="button"
+                      class="btn sm danger"
+                      onclick={() => stream.cancelSubagent(sub.id)}
+                    >
+                      <Square size={10} aria-hidden="true" />Stop
+                    </button>
+                  {/if}
+                  {#if sub.kind === 'session'}
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      title="Open in split"
+                      onclick={() => {
+                        const t = app.sessionById.get(sub.id);
+                        if (t) sessionOps.split(t);
+                        else navigate(href.sessions(sub.id));
+                      }}
+                    >
+                      <Columns2 size={11} aria-hidden="true" />Split
+                    </button>
+                    <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>
+                      Open
+                    </button>
+                  {/if}
+                </div>
+
+                {#if canControlSub}
+                  <div class="agent-msg-row">
+                    <input
+                      class="input sm agent-msg-input"
+                      type="text"
+                      placeholder="Send message to subagent…"
+                      aria-label={`Message ${known?.title ?? sub.role}`}
+                      value={subagentDrafts[sub.id] ?? ''}
+                      oninput={(e) => {
+                        subagentDrafts = { ...subagentDrafts, [sub.id]: e.currentTarget.value };
+                      }}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          sendSubagentDraft(sub.id);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      class="btn sm primary"
+                      disabled={!(subagentDrafts[sub.id] ?? '').trim()}
+                      onclick={() => sendSubagentDraft(sub.id)}
+                    >
+                      <Send size={11} aria-hidden="true" />Send
+                    </button>
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
     {:else if tab === 'audit'}
       <div class="pad audit-wrap">
         <div class="row wrap">
@@ -1143,49 +1334,8 @@
             </ul>
           {/if}
         </section>
-
-        <section>
-          <h3 class="section-title">Subagents ({stream.subagents.length})</h3>
-          {#if stream.subagents.length === 0}
-            <p class="muted small">No subagents spawned by this session.</p>
-          {:else}
-            <ul class="sub-list">
-              {#each stream.subagents as sub (sub.id)}
-                {@const known = sub.kind === 'session' ? app.sessionById.get(sub.id) : undefined}
-                {@const status = resolveSubagentStatus(sub.status, known?.status)}
-                {@const subMeta = [sub.model, sub.durationMs ? formatDurationMs(sub.durationMs) : null].filter(Boolean).join(' · ') || sub.kind}
-                <li class="sub-item">
-                  <Bot size={13} class="faint" aria-hidden="true" />
-                  <div class="sub-info">
-                    <span class="small ellipsis">{known?.title ?? sub.role}</span>
-                    <span class="faint mono small ellipsis">{subMeta}</span>
-                  </div>
-                  <span class="badge mono small sub-status st-{status}">{status}</span>
-                  {#if oninspectsubagent}
-                    <button type="button" class="btn sm ghost" onclick={() => oninspectsubagent(sub.id)}>Inspect</button>
-                  {/if}
-                  {#if sub.kind === 'session'}
-                    <button
-                      type="button"
-                      class="btn sm ghost"
-                      title="Open in split"
-                      onclick={() => {
-                        const t = app.sessionById.get(sub.id);
-                        if (t) sessionOps.split(t);
-                        else navigate(href.sessions(sub.id));
-                      }}
-                    >
-                      <Columns2 size={11} aria-hidden="true" />Split
-                    </button>
-                    <button type="button" class="btn sm" onclick={() => navigate(href.sessions(sub.id))}>Open</button>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </section>
       </div>
-    {:else}
+    {:else if tab === 'details'}
       <div class="details-wrap">
         <section class="pad meta-sec">
           <h3 class="section-title">Session Telemetry</h3>
@@ -1410,10 +1560,32 @@
     background: var(--panel-3);
     color: var(--text-2);
   }
+  .dtab-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--working);
+    animation: pulse 1.4s ease-in-out infinite;
+    flex: none;
+  }
   .drawer-body {
     flex: 1;
     min-height: 0;
     overflow: auto;
+  }
+  .drawer-body.file-mode {
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .file-tab-wrap {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .file-tab-wrap.hidden-tab {
+    display: none;
   }
   .pad {
     padding: 12px;
@@ -1815,19 +1987,65 @@
     flex: 1;
     min-width: 0;
   }
-  .sub-item {
+  /* Agents */
+  .agents-wrap {
+    gap: 10px;
+  }
+  .parent-btn {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .agent-card {
+    display: grid;
+    gap: 7px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-2);
+    min-width: 0;
+  }
+  .agent-card-head {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-xs);
-    background: var(--panel-2);
+    gap: 6px;
+    min-width: 0;
   }
-  .sub-info {
+  .agent-title {
     flex: 1;
     min-width: 0;
-    display: grid;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .agent-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .agent-act {
+    padding: 3px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--panel);
+    border: 1px solid var(--hairline-soft);
+    font-size: 11px;
+  }
+  .agent-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .agent-msg-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .agent-msg-input {
+    flex: 1;
+    min-width: 0;
   }
   .sub-status {
     flex: none;
