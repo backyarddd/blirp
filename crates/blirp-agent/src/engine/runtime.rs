@@ -41,6 +41,7 @@ pub struct RuntimeTurnParams {
     pub steer: Option<crate::runtimes::RuntimeSteerQueue>,
     pub external_subagent: Option<crate::runtimes::ExternalSubagentCallback>,
     pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
+    pub extra_mcp_servers: Vec<blirp_core::config::McpServerConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +348,7 @@ impl RuntimeEngine {
             external_shell: params.external_shell,
             resume_handoff,
             board_reader: Some(board_reader),
+            extra_mcp_servers: params.extra_mcp_servers,
         };
 
         let (

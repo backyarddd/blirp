@@ -44,6 +44,7 @@
     formatSubagentToolLine,
     formatTokens,
     formatWholeSeconds,
+    isBlirpMcpSpawnTool,
     type HarnessStreamStore,
     type StreamItem,
     type SubagentEntry,
@@ -184,8 +185,11 @@
       (it) =>
         !(
           it.kind === 'tool' &&
-          (it.category === 'agent' || SPAWN_TOOL_NAMES.has(it.name)) &&
-          hiddenSpawnCallIds.has(it.callId)
+          (((it.category === 'agent' || SPAWN_TOOL_NAMES.has(it.name)) &&
+            hiddenSpawnCallIds.has(it.callId)) ||
+            (it.ok !== false &&
+              stream.subagents.length > 0 &&
+              isBlirpMcpSpawnTool(it.name, it.category)))
         ),
     );
     if (verbose) return raw.map((item) => ({ kind: 'item', item }));

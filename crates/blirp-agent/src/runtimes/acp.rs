@@ -44,6 +44,8 @@ pub struct AcpStreamState {
     pub last_context_limit: i64,
     pub subagent_calls: HashSet<String>,
     pub active_subagents: HashSet<String>,
+    pub has_blirp_mcp: bool,
+    pub blirp_mcp_calls: HashSet<String>,
     pub child_sid_to_call_id: HashMap<String, String>,
     pub active_bg_tasks: HashMap<String, String>,
     pub pending_subagent_actions: Vec<ExternalSubagentAction>,
@@ -228,7 +230,22 @@ fn flush_acp_thinking(turn_id: &str, state: &mut AcpStreamState, events: &mut Ve
     }
 }
 
+fn is_acp_blirp_mcp_spawn(name: &str, has_blirp_mcp: bool) -> bool {
+    if super::is_blirp_mcp_spawn_tool(name) {
+        return true;
+    }
+    if !has_blirp_mcp {
+        return false;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    stripped == "spawn_agent"
+}
+
 fn is_acp_subagent_tool(kind: Option<&str>, name: &str, input_preview: &JsonValue) -> bool {
+    if super::is_blirp_mcp_spawn_tool(name) {
+        return false;
+    }
     let norm_kind = kind.map(|k| k.trim().to_ascii_lowercase());
     if matches!(
         norm_kind.as_deref(),
@@ -303,13 +320,23 @@ pub fn parse_acp_session_update(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let kind_opt = update.get("kind").and_then(JsonValue::as_str);
+            let is_blirp_spawn = is_acp_blirp_mcp_spawn(raw_name, state.has_blirp_mcp);
+            if is_blirp_spawn {
+                state.blirp_mcp_calls.insert(call_id.clone());
+            }
             let (mut name, mut category, input_preview) =
                 normalize_tool_call(raw_name, kind_opt, raw_input);
-            if is_acp_subagent_tool(kind_opt, raw_name, &input_preview) {
+            if is_blirp_spawn && category == ToolCategory::Agent {
+                category = ToolCategory::Mcp;
+                name = raw_name.trim().to_string();
+            }
+            if !state.blirp_mcp_calls.contains(&call_id)
+                && is_acp_subagent_tool(kind_opt, raw_name, &input_preview)
+            {
                 category = ToolCategory::Agent;
                 name = "Agent".to_string();
             }
-            if category == ToolCategory::Agent {
+            if category == ToolCategory::Agent && !state.blirp_mcp_calls.contains(&call_id) {
                 state.subagent_calls.insert(call_id.clone());
             }
 
@@ -332,7 +359,10 @@ pub fn parse_acp_session_update(
                         state.tool_commands.insert(call_id.clone(), (cmd, desc));
                     }
                 }
-                if category == ToolCategory::Agent && state.active_subagents.insert(call_id.clone())
+                if category == ToolCategory::Agent
+                    && !state.blirp_mcp_calls.contains(&call_id)
+                    && !super::is_blirp_mcp_spawn_tool(&name)
+                    && state.active_subagents.insert(call_id.clone())
                 {
                     queue_acp_subagent_start(&call_id, &input_preview, state);
                 }
@@ -418,13 +448,23 @@ pub fn parse_acp_session_update(
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let kind_opt = update.get("kind").and_then(JsonValue::as_str);
+                let is_blirp_spawn = is_acp_blirp_mcp_spawn(raw_name, state.has_blirp_mcp);
+                if is_blirp_spawn {
+                    state.blirp_mcp_calls.insert(call_id.clone());
+                }
                 let (mut name, mut category, input_preview) =
                     normalize_tool_call(raw_name, kind_opt, raw_input);
-                if is_acp_subagent_tool(kind_opt, raw_name, &input_preview) {
+                if is_blirp_spawn && category == ToolCategory::Agent {
+                    category = ToolCategory::Mcp;
+                    name = raw_name.trim().to_string();
+                }
+                if !state.blirp_mcp_calls.contains(&call_id)
+                    && is_acp_subagent_tool(kind_opt, raw_name, &input_preview)
+                {
                     category = ToolCategory::Agent;
                     name = "Agent".to_string();
                 }
-                if category == ToolCategory::Agent {
+                if category == ToolCategory::Agent && !state.blirp_mcp_calls.contains(&call_id) {
                     state.subagent_calls.insert(call_id.clone());
                 }
                 state.tool_starts.insert(call_id.clone(), Instant::now());
@@ -445,7 +485,10 @@ pub fn parse_acp_session_update(
                         state.tool_commands.insert(call_id.clone(), (cmd, desc));
                     }
                 }
-                if category == ToolCategory::Agent && state.active_subagents.insert(call_id.clone())
+                if category == ToolCategory::Agent
+                    && !state.blirp_mcp_calls.contains(&call_id)
+                    && !super::is_blirp_mcp_spawn_tool(&name)
+                    && state.active_subagents.insert(call_id.clone())
                 {
                     queue_acp_subagent_start(&call_id, &input_preview, state);
                 }
@@ -456,7 +499,9 @@ pub fn parse_acp_session_update(
                     category,
                     input_preview,
                 });
-            } else if !state.subagent_calls.contains(&call_id) {
+            } else if !state.subagent_calls.contains(&call_id)
+                && !state.blirp_mcp_calls.contains(&call_id)
+            {
                 let kind_opt = update.get("kind").and_then(JsonValue::as_str);
                 let name_hint = update
                     .get("title")
@@ -468,7 +513,9 @@ pub fn parse_acp_session_update(
                     .get("rawInput")
                     .or_else(|| update.get("input"))
                     .unwrap_or(&JsonValue::Null);
-                if is_acp_subagent_tool(kind_opt, name_hint, input_hint) {
+                if is_acp_blirp_mcp_spawn(name_hint, state.has_blirp_mcp) {
+                    state.blirp_mcp_calls.insert(call_id.clone());
+                } else if is_acp_subagent_tool(kind_opt, name_hint, input_hint) {
                     state.subagent_calls.insert(call_id.clone());
                     state
                         .tool_categories
@@ -2091,12 +2138,19 @@ pub async fn run_turn(
             .unwrap_or(0),
         external_subagent: req.external_subagent.clone(),
         external_shell: req.external_shell.clone(),
+        has_blirp_mcp: req
+            .extra_mcp_servers
+            .iter()
+            .any(|s| s.enabled && s.name.to_ascii_lowercase().contains("blirp")),
         ..AcpStreamState::default()
     };
     let mut next_id: u64 = 1;
 
     // 1. initialize
-    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
+    let mcp_servers = super::merge_mcp_servers(
+        crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config),
+        &req.extra_mcp_servers,
+    );
     let init_id = next_id;
     next_id += 1;
     let init_req = build_acp_initialize_request(init_id);
@@ -3704,5 +3758,150 @@ mod tests {
             ExternalSubagentAction::Finish { call_id, status: SessionStatus::Completed, .. }
                 if call_id == "tc_agent"
         )));
+    }
+
+    #[test]
+    fn acp_blirp_mcp_spawn_agent_does_not_emit_duplicate_external_subagent() {
+        let mut state = AcpStreamState::default();
+        for (idx, title) in [
+            "mcp__blirp__spawn_agent",
+            "mcp__blirp_harness__spawn_agent",
+            "Run blirp:spawn_agent",
+            "blirp/spawn_agent",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("tc_blirp_mcp_{idx}");
+            let _ = parse_acp_session_update(
+                "t1",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": call_id,
+                        "title": title,
+                        "kind": "execute",
+                        "rawInput": {
+                            "description": "Cross-model review",
+                            "prompt": "Review code",
+                            "agent_type": "reviewer",
+                            "subagent_type": "reviewer",
+                            "provider_id": "codex",
+                            "model": "gpt-5.4"
+                        }
+                    }
+                }),
+                &mut state,
+            );
+            assert!(
+                !state.active_subagents.contains(&call_id),
+                "blirp MCP spawn tool `{title}` must not register in active_subagents"
+            );
+            assert!(
+                !state.subagent_calls.contains(&call_id),
+                "blirp MCP spawn tool `{title}` must not register in subagent_calls"
+            );
+            let _ = parse_acp_session_update(
+                "t1",
+                &json!({
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                        "title": title,
+                        "status": "completed",
+                        "rawInput": { "subagent_type": "reviewer" },
+                        "content": [{ "type": "content", "content": { "type": "text", "text": "Done" } }]
+                    }
+                }),
+                &mut state,
+            );
+        }
+        assert!(
+            state.pending_subagent_actions.is_empty(),
+            "blirp MCP spawn_agent must never queue duplicate ExternalSubagentAction entries"
+        );
+    }
+
+    #[test]
+    fn acp_blirp_mcp_followup_update_without_title_and_bare_spawn_agent_do_not_duplicate() {
+        // 1. Follow-up tool_call_update omitting title with subagent_type input must not emit ExternalSubagentAction.
+        let mut state = AcpStreamState::default();
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_followup",
+                    "title": "mcp__blirp__spawn_agent",
+                    "kind": "execute",
+                    "rawInput": { "description": "Audit", "prompt": "Audit code" }
+                }
+            }),
+            &mut state,
+        );
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_followup",
+                    "status": "in_progress",
+                    "rawInput": { "subagent_type": "research" }
+                }
+            }),
+            &mut state,
+        );
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_followup",
+                    "status": "completed",
+                    "rawInput": { "subagent_type": "research" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Done" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.blirp_mcp_calls.contains("tc_followup"));
+        assert!(state.active_subagents.is_empty());
+        assert!(state.subagent_calls.is_empty());
+        assert!(state.pending_subagent_actions.is_empty());
+
+        // 2. Bare `spawn_agent` when `has_blirp_mcp == true` must not emit ExternalSubagentAction.
+        let mut bare_state = AcpStreamState {
+            has_blirp_mcp: true,
+            ..AcpStreamState::default()
+        };
+        let _ = parse_acp_session_update(
+            "t2",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_bare",
+                    "title": "spawn_agent",
+                    "kind": "execute",
+                    "rawInput": { "description": "Delegate", "prompt": "Check tests", "subagent_type": "coder" }
+                }
+            }),
+            &mut bare_state,
+        );
+        let _ = parse_acp_session_update(
+            "t2",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_bare",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Ok" } }]
+                }
+            }),
+            &mut bare_state,
+        );
+        assert!(bare_state.blirp_mcp_calls.contains("tc_bare"));
+        assert!(bare_state.active_subagents.is_empty());
+        assert!(bare_state.subagent_calls.is_empty());
+        assert!(bare_state.pending_subagent_actions.is_empty());
     }
 }

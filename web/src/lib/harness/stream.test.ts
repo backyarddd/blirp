@@ -101,7 +101,9 @@ const {
   formatSubagentToolLine,
   formatTokens,
   formatWholeSeconds,
+  isBlirpMcpSpawnTool,
   isSubagentTool,
+  shortModelLabel,
 } = await import('./stream.svelte');
 
 const { clearScrollPositions, consumeScrollPos, saveScrollPos } = await import('./nav.svelte');
@@ -335,6 +337,33 @@ describe('subagent tool detection, formatters & nav scroll store', () => {
     expect(consumeScrollPos('sess-a')).toBeNull();
     expect(consumeScrollPos('sess-b')).toBe(0);
     expect(consumeScrollPos('missing')).toBeNull();
+  });
+
+  it('formats shortModelLabel across bare IDs, provider prefixes, date suffixes, and empty values', () => {
+    expect(shortModelLabel('gpt-5')).toBe('gpt-5');
+    expect(shortModelLabel('claude-sonnet-4-20250514')).toBe('claude-sonnet-4');
+    expect(shortModelLabel('anthropic/claude-opus-4-20250514')).toBe('claude-opus-4');
+    expect(shortModelLabel('openrouter/google/gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(shortModelLabel('  openai/gpt-5-mini  ')).toBe('gpt-5-mini');
+    expect(shortModelLabel('')).toBe('');
+    expect(shortModelLabel('   ')).toBe('');
+    expect(shortModelLabel(undefined)).toBe('');
+    expect(shortModelLabel(null)).toBe('');
+  });
+
+  it('identifies blirp MCP spawn_agent tools without matching unrelated tools', () => {
+    expect(isBlirpMcpSpawnTool('mcp__blirp__spawn_agent', 'mcp')).toBe(true);
+    expect(isBlirpMcpSpawnTool('mcp_blirp_spawn_agent', 'mcp')).toBe(true);
+    expect(isBlirpMcpSpawnTool('Run mcp_blirp_spawn_agent', 'mcp')).toBe(true);
+    expect(isBlirpMcpSpawnTool('mcp__blirp_harness__spawn_agent', 'other')).toBe(true);
+    expect(isBlirpMcpSpawnTool('blirp:spawn_agent')).toBe(true);
+
+    expect(isBlirpMcpSpawnTool('spawn_agent', 'mcp')).toBe(false);
+    expect(isBlirpMcpSpawnTool('mcp__other__spawn_agent', 'mcp')).toBe(false);
+    expect(isBlirpMcpSpawnTool('mcp__github__list_prs', 'mcp')).toBe(false);
+    expect(isBlirpMcpSpawnTool('spawn_agent', 'agent')).toBe(false);
+    expect(isBlirpMcpSpawnTool('invoke_subagent', 'mcp')).toBe(false);
+    expect(isBlirpMcpSpawnTool('bash', 'shell')).toBe(false);
   });
 });
 
@@ -2032,6 +2061,109 @@ describe('HarnessStreamStore', () => {
       }),
     });
     expect(store.subagents[1]?.summary).toBe(fullReport);
+
+    store.dispose();
+  });
+
+  it('hydrates and updates MCP subagent_spawned without a matching tool_call_started', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'tool_call_started',
+        turn_id: 't1',
+        call_id: 'mcp-transport-call-1',
+        name: 'mcp__blirp__spawn_agent',
+        category: 'mcp',
+        input_preview: { description: 'Cross-model review', model: 'anthropic/claude-opus-4-20250514' },
+      }),
+    });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-mcp-1',
+        role: 'Reviewer',
+        description: 'Cross-model review',
+        agent_type: 'reviewer',
+        model_id: 'anthropic/claude-opus-4-20250514',
+        status: 'working',
+        call_id: 'unmatched-mcp-call-id',
+        started_at: 1050,
+      }),
+    });
+
+    expect(store.subagents).toEqual([
+      {
+        id: 'child-mcp-1',
+        description: 'Cross-model review',
+        agentType: 'reviewer',
+        model: 'anthropic/claude-opus-4-20250514',
+        status: 'working',
+        startedAt: 1050,
+        endedAt: null,
+        toolCallId: 'unmatched-mcp-call-id',
+        tokensUsed: 0,
+        toolUses: 0,
+      },
+    ]);
+    const subItemsInitial = store.items.filter((it) => it.kind === 'subagent');
+    expect(subItemsInitial).toEqual([
+      {
+        kind: 'subagent',
+        id: 'sub-child-mcp-1',
+        ts: 1050,
+        childSessionId: 'child-mcp-1',
+        role: 'Reviewer',
+        status: 'working',
+      },
+    ]);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 5200, {
+        type: 'subagent_spawned',
+        child_session_id: 'child-mcp-1',
+        role: 'Reviewer',
+        description: 'Cross-model review',
+        agent_type: 'reviewer',
+        model_id: 'anthropic/claude-opus-4-20250514',
+        status: 'completed',
+        call_id: 'unmatched-mcp-call-id',
+        started_at: 1050,
+        ended_at: 5150,
+        tokens_used: 14_200,
+        tool_uses: 6,
+        summary: 'All checks passed with zero issues.',
+      }),
+    });
+
+    expect(store.subagents).toHaveLength(1);
+    expect(store.subagents[0]).toEqual({
+      id: 'child-mcp-1',
+      description: 'Cross-model review',
+      agentType: 'reviewer',
+      model: 'anthropic/claude-opus-4-20250514',
+      status: 'completed',
+      startedAt: 1050,
+      endedAt: 5150,
+      toolCallId: 'unmatched-mcp-call-id',
+      tokensUsed: 14_200,
+      toolUses: 6,
+      summary: 'All checks passed with zero issues.',
+    });
+    const subItemsFinal = store.items.filter((it) => it.kind === 'subagent');
+    expect(subItemsFinal).toHaveLength(1);
+    expect(subItemsFinal[0]).toEqual({
+      kind: 'subagent',
+      id: 'sub-child-mcp-1',
+      ts: 1050,
+      childSessionId: 'child-mcp-1',
+      role: 'Reviewer',
+      status: 'completed',
+    });
 
     store.dispose();
   });

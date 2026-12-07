@@ -5,6 +5,7 @@
 //! zero PTY/xterm allocation and clean process-tree teardown on cancel or drop.
 
 pub mod acp;
+pub mod blirp_mcp;
 pub mod claude;
 pub mod codex;
 pub mod steer;
@@ -164,6 +165,9 @@ pub struct RuntimeTurnRequest {
     pub resume_handoff: Option<String>,
     /// Live reader for blirp's session task board, used to keep mid-turn steers anchored.
     pub board_reader: Option<BoardReader>,
+    /// Per-turn internal MCP servers (such as blirp's ephemeral `spawn_agent` bridge)
+    /// merged on top of the effective user/project MCP servers.
+    pub extra_mcp_servers: Vec<blirp_core::config::McpServerConfig>,
 }
 
 impl std::fmt::Debug for RuntimeTurnRequest {
@@ -187,8 +191,49 @@ impl std::fmt::Debug for RuntimeTurnRequest {
             .field("external_shell", &self.external_shell.is_some())
             .field("resume_handoff", &self.resume_handoff.is_some())
             .field("board_reader", &self.board_reader.is_some())
+            .field("extra_mcp_servers", &self.extra_mcp_servers.len())
             .finish()
     }
+}
+
+/// Merge per-turn internal MCP servers into the user/project effective MCP
+/// server list without clobbering any user-configured server of the same name.
+pub fn merge_mcp_servers(
+    mut base: Vec<blirp_core::config::McpServerConfig>,
+    extra: &[blirp_core::config::McpServerConfig],
+) -> Vec<blirp_core::config::McpServerConfig> {
+    for srv in extra {
+        if !srv.enabled {
+            continue;
+        }
+        let mut entry = srv.clone();
+        if base
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&entry.name))
+        {
+            let mut candidate = format!("{}_harness", srv.name);
+            let mut suffix = 2u32;
+            while base
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&candidate))
+            {
+                candidate = format!("{}_harness_{suffix}", srv.name);
+                suffix += 1;
+            }
+            entry.name = candidate;
+        }
+        base.push(entry);
+    }
+    base
+}
+
+/// Returns `true` when `name` refers to blirp's own MCP `spawn_agent` tool
+/// under any runtime's naming convention (e.g. `mcp__blirp__spawn_agent`,
+/// `mcp__blirp_harness__spawn_agent`, `blirp:spawn_agent`, `Run blirp_spawn_agent`).
+pub fn is_blirp_mcp_spawn_tool(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    stripped.contains("blirp") && stripped.contains("spawn_agent")
 }
 
 #[derive(Debug, Clone)]
@@ -3077,5 +3122,74 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn merge_mcp_servers_appends_and_avoids_name_collision() {
+        use blirp_core::config::{McpServerConfig, McpTransport};
+        use std::collections::BTreeMap;
+
+        let make_http = |name: &str, url: &str, enabled: bool| McpServerConfig {
+            name: name.to_string(),
+            enabled,
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: Vec::new(),
+            url: Some(url.to_string()),
+            env: BTreeMap::new(),
+        };
+
+        // Appends enabled extra server when no collision.
+        let base = vec![make_http("docs", "http://127.0.0.1:1/docs", true)];
+        let extra = vec![
+            make_http("blirp", "http://127.0.0.1:2/mcp/sec", true),
+            make_http("disabled_srv", "http://127.0.0.1:3/mcp/off", false),
+        ];
+        let merged = merge_mcp_servers(base, &extra);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "docs");
+        assert_eq!(merged[1].name, "blirp");
+
+        // Preserves user's "Blirp" server and renames internal extra to "blirp_harness".
+        let base_collision = vec![make_http("Blirp", "http://127.0.0.1:9/user", true)];
+        let extra_collision = vec![make_http("blirp", "http://127.0.0.1:2/mcp/sec", true)];
+        let merged = merge_mcp_servers(base_collision, &extra_collision);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "Blirp");
+        assert_eq!(merged[0].url.as_deref(), Some("http://127.0.0.1:9/user"));
+        assert_eq!(merged[1].name, "blirp_harness");
+        assert_eq!(merged[1].url.as_deref(), Some("http://127.0.0.1:2/mcp/sec"));
+    }
+
+    #[test]
+    fn is_blirp_mcp_spawn_tool_matches_all_runtime_naming_forms() {
+        for matched in [
+            "mcp__blirp__spawn_agent",
+            "mcp__blirp_harness__spawn_agent",
+            "blirp:spawn_agent",
+            "blirp/spawn_agent",
+            "blirp_spawn_agent",
+            "Run mcp__blirp__spawn_agent",
+            "Run blirp:spawn_agent",
+            "  MCP__BLIRP__SPAWN_AGENT  ",
+        ] {
+            assert!(
+                is_blirp_mcp_spawn_tool(matched),
+                "expected `{matched}` to match is_blirp_mcp_spawn_tool"
+            );
+        }
+        for unmatched in [
+            "spawn_agent",
+            "invoke_subagent",
+            "Agent",
+            "mcp__other__spawn_agent",
+            "mcp__blirp__other_tool",
+            "Run invoke_subagent",
+        ] {
+            assert!(
+                !is_blirp_mcp_spawn_tool(unmatched),
+                "expected `{unmatched}` NOT to match is_blirp_mcp_spawn_tool"
+            );
+        }
     }
 }

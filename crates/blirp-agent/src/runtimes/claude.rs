@@ -2169,7 +2169,10 @@ pub async fn run_turn(
         .and_then(|p| p.command.as_deref())
         .unwrap_or("claude");
     let extra_args: &[String] = provider_cfg.map_or(&[], |p| p.args.as_slice());
-    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
+    let mcp_servers = super::merge_mcp_servers(
+        crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config),
+        &req.extra_mcp_servers,
+    );
     let effective_hooks = crate::hooks::collect_effective_hooks(&req.cwd, &req.blirp_home, config);
     let sys_prompt = req
         .system_prompt
@@ -2658,6 +2661,7 @@ mod tests {
             external_shell: None,
             resume_handoff: None,
             board_reader: None,
+            extra_mcp_servers: Vec::new(),
         };
         let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
         let args = build_claude_args(&req, &[], Some(&mcp_path));
@@ -2705,6 +2709,7 @@ mod tests {
             external_shell: None,
             resume_handoff: None,
             board_reader: None,
+            extra_mcp_servers: Vec::new(),
         };
         let sys_file = std::path::PathBuf::from("/tmp/claude-system-prompt.md");
         let args = build_claude_args_with_settings(&req, &[], None, None, Some(&sys_file));

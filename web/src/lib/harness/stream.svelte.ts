@@ -49,6 +49,13 @@ export function stripModelEffortSuffix(modelId: string): string {
   return stripped || modelId.trim();
 }
 
+export function shortModelLabel(raw: string | undefined | null): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return '';
+  const noPrefix = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  return noPrefix.replace(/-\d{8}$/, '');
+}
+
 export function findModelSpec(
   overview: ProvidersOverview | null,
   providerId: string | null | undefined,
@@ -437,6 +444,11 @@ export function isSubagentTool(
   _inputPreview?: JsonValue,
 ): boolean {
   return SUBAGENT_TOOL_NAME_RE.test(name.trim());
+}
+
+export function isBlirpMcpSpawnTool(name: string, _category?: ToolCategory): boolean {
+  const normalized = name.trim().toLowerCase().replace(/^run\s+/, '');
+  return normalized.includes('blirp') && normalized.includes('spawn_agent');
 }
 
 function truncateSubagentRole(s: string): string {

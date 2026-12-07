@@ -563,13 +563,24 @@ pub fn parse_codex_notification(
                 }
                 "mcpToolCall" | "mcp_tool_call" | "toolCall" | "tool_call" | "webSearch"
                 | "web_search" => {
-                    let name = item
+                    let mut name = item
                         .get("tool")
                         .or_else(|| item.get("name"))
                         .and_then(JsonValue::as_str)
                         .unwrap_or(item_type)
                         .to_string();
-                    let category = if item_type.contains("mcp") {
+                    let is_mcp = item_type.contains("mcp");
+                    if is_mcp
+                        && !name.starts_with("mcp__")
+                        && let Some(server) = item
+                            .get("server")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        name = format!("mcp__{server}__{name}");
+                    }
+                    let category = if is_mcp {
                         ToolCategory::Mcp
                     } else if item_type.to_ascii_lowercase().contains("search") {
                         ToolCategory::Search
@@ -770,9 +781,29 @@ pub fn parse_codex_notification(
                         .unwrap_or("completed");
                     let exit_code = item.get("exitCode").and_then(JsonValue::as_i64);
                     let has_error = item.get("error").is_some_and(|e| !e.is_null());
+                    let mcp_is_error = item
+                        .get("result")
+                        .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
                     let ok = !has_error
+                        && !mcp_is_error
                         && !matches!(status_str, "failed" | "declined" | "cancelled" | "error")
                         && exit_code.is_none_or(|code| code == 0);
+
+                    let mcp_content_text = item
+                        .get("result")
+                        .and_then(|r| r.get("content"))
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|entry| entry.get("text").and_then(JsonValue::as_str))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.is_empty());
 
                     let collab_output =
                         if matches!(item_type, "collabAgentToolCall" | "collab_agent_tool_call") {
@@ -796,6 +827,16 @@ pub fn parse_codex_notification(
                             },
                             chunk: out_text.to_string(),
                         });
+                    } else if item_type.contains("mcp")
+                        && !ok
+                        && let Some(ref err_text) = mcp_content_text
+                    {
+                        events.push(HarnessEvent::ToolOutputDelta {
+                            turn_id: turn_id.to_string(),
+                            call_id: call_id.clone(),
+                            stream: OutputStream::Stderr,
+                            chunk: err_text.clone(),
+                        });
                     }
 
                     let summary = item
@@ -805,6 +846,11 @@ pub fn parse_codex_notification(
                         .and_then(JsonValue::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| truncate_summary(s, 240))
+                        .or_else(|| {
+                            mcp_content_text
+                                .as_deref()
+                                .map(|s| truncate_summary(s, 240))
+                        })
                         .or_else(|| {
                             item.get("error")
                                 .and_then(|e| e.get("message").or(Some(e)))
@@ -1478,7 +1524,10 @@ pub async fn run_turn(
     let binary = provider_cfg
         .and_then(|p| p.command.as_deref())
         .unwrap_or("codex");
-    let mcp_servers = crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config);
+    let mcp_servers = super::merge_mcp_servers(
+        crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config),
+        &req.extra_mcp_servers,
+    );
     let mcp_toml = build_codex_mcp_override(&mcp_servers);
     let mut args = vec![
         "app-server".to_string(),
@@ -3278,5 +3327,61 @@ mod tests {
         );
         assert_eq!(main_fail.completed_turn_id.as_deref(), Some("turn_43"));
         assert!(matches!(main_fail.turn_completed, Some(Err(_))));
+    }
+
+    #[test]
+    fn parse_codex_mcp_tool_call_qualifies_server_and_extracts_is_error_content() {
+        let mut state = CodexStreamState::default();
+        let started = parse_codex_notification(
+            "t_mcp",
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "mcp_1",
+                    "type": "mcpToolCall",
+                    "server": "blirp",
+                    "tool": "spawn_agent",
+                    "arguments": { "description": "Bad call" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(matches!(
+            started.events.as_slice(),
+            [HarnessEvent::ToolCallStarted { name, category: ToolCategory::Mcp, .. }]
+                if name == "mcp__blirp__spawn_agent"
+        ));
+
+        let completed = parse_codex_notification(
+            "t_mcp",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "mcp_1",
+                    "type": "mcpToolCall",
+                    "server": "blirp",
+                    "tool": "spawn_agent",
+                    "status": "completed",
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "bad args" }]
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(completed.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolOutputDelta {
+                stream: OutputStream::Stderr,
+                chunk,
+                ..
+            } if chunk == "bad args"
+        )));
+        assert!(completed.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolCallFinished { ok: false, summary, .. }
+                if summary.contains("bad args")
+        )));
     }
 }

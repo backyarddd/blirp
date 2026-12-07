@@ -32,14 +32,14 @@ use blirp_core::model::{
     ApprovalDecision, AttentionItem, BackgroundShell, BackgroundShellStatus,
     CrossModelReviewRequest, CrossModelReviewResponse, CustomCommandItem, DiffLineKind,
     EffortLevel, EngineKind, Event, EventKind, HarnessClientMessage, HarnessEvent,
-    HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProviderQuota,
-    ProvidersOverview, RevertCheckpointResponse, RewindRequest, RewindResponse,
-    SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile, SessionMcpOverview,
-    SessionOrigin, SessionStatus, StopReason, SwitchMode,
+    HarnessServerMessage, ModelPricing, ModelSpec, OutputStream, PermissionMode, PromptQueueMode,
+    ProviderInfo, ProviderKind, ProviderQuota, ProvidersOverview, RevertCheckpointResponse,
+    RewindRequest, RewindResponse, SequencedHarnessEvent, ServerEvent, Session, SessionDiff,
+    SessionDiffFile, SessionMcpOverview, SessionOrigin, SessionStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::redact;
-use blirp_core::secrets::resolve_provider_secret;
+use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use blirp_core::store::{SessionFilter, Store, StoreError, StoredTurn};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -2942,6 +2942,7 @@ impl HarnessManager {
                             handoff_prefix: None,
                             steering_queue: Arc::new(Mutex::new(Vec::new())),
                             subagent_spawner: None,
+                            spawn_agent_hint: None,
                             external_shell: None,
                             register_bg_shell_cancel: None,
                             allowed_tools: None,
@@ -2977,6 +2978,7 @@ impl HarnessManager {
                             steer: None,
                             external_subagent: None,
                             external_shell: None,
+                            extra_mcp_servers: Vec::new(),
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -3470,6 +3472,9 @@ impl HarnessManager {
                             turn_cancel.child_token(),
                             0,
                         );
+                        let providers_hint = format_connected_providers_hint(
+                            &mgr.connected_providers_catalog(&cfg).await,
+                        );
                         let _ = engine
                             .run_turn(
                                 &cfg,
@@ -3488,6 +3493,8 @@ impl HarnessManager {
                                     handoff_prefix,
                                     steering_queue: live.steering_queue.clone(),
                                     subagent_spawner: Some(spawner),
+                                    spawn_agent_hint: (!providers_hint.is_empty())
+                                        .then_some(providers_hint),
                                     external_shell: Some(live.make_external_shell_callback()),
                                     register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
                                     allowed_tools: None,
@@ -3505,6 +3512,37 @@ impl HarnessManager {
                             Some(h) if !h.trim().is_empty() => format!("{h}\n\n{}", queued.text),
                             _ => queued.text,
                         };
+                        let mcp_cancel = turn_cancel.child_token();
+                        let spawner = mgr.make_subagent_spawner(
+                            live.clone(),
+                            &provider_id,
+                            &model_id,
+                            mcp_cancel.clone(),
+                            0,
+                        );
+                        let providers_hint = format_connected_providers_hint(
+                            &mgr.connected_providers_catalog(&cfg).await,
+                        );
+                        let blirp_mcp = match crate::runtimes::blirp_mcp::BlirpMcpServer::start(
+                            spawner,
+                            providers_hint.clone(),
+                            mcp_cancel,
+                        )
+                        .await
+                        {
+                            Ok(server) => Some(server),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to start blirp MCP server for runtime turn"
+                                );
+                                None
+                            }
+                        };
+                        let extra_mcp_servers = blirp_mcp
+                            .as_ref()
+                            .map(|server| vec![server.mcp_config()])
+                            .unwrap_or_default();
                         let runtime_system = build_runtime_system_prompt(
                             &mgr.store,
                             &cfg,
@@ -3513,6 +3551,9 @@ impl HarnessManager {
                             &live.cwd,
                             mgr.paths.home(),
                             inject_memory,
+                            blirp_mcp.as_ref().and(
+                                (!providers_hint.is_empty()).then_some(providers_hint.as_str()),
+                            ),
                         );
                         let extra_env = mgr.claude_proxy_extra_env(&provider_id, Vec::new()).await;
                         let runtime_provider = provider_id.clone();
@@ -3538,12 +3579,14 @@ impl HarnessManager {
                                     steer: Some(live.runtime_steer.clone()),
                                     external_subagent: Some(external_subagent),
                                     external_shell: Some(live.make_external_shell_callback()),
+                                    extra_mcp_servers,
                                 },
                                 live.gate.clone(),
                                 tx,
                                 turn_cancel,
                             )
                             .await;
+                        drop(blirp_mcp);
                         let _ = ext_subagent_task.await;
                         mgr.record_runtime_commands(
                             &runtime_provider,
@@ -3645,34 +3688,26 @@ impl HarnessManager {
                         },
                     )
                 };
-                let provider = req_provider.unwrap_or_else(|| default_provider.clone());
-                let model = req_model.unwrap_or_else(|| {
-                    if provider == default_provider {
-                        default_model.clone()
-                    } else if let Some(m) = cfg
-                        .providers
-                        .get(&provider)
-                        .and_then(|p| p.default_model.clone())
-                    {
-                        m
-                    } else if let Some(m) =
-                        builtin_models_for_provider(&provider).into_iter().next()
-                    {
-                        m.model_id
-                    } else {
-                        match provider.as_str() {
-                            "codex" => "gpt-5.4".to_string(),
-                            "claude_code" => "claude-sonnet-4-6".to_string(),
-                            "gemini_cli" => "gemini-2.5-pro".to_string(),
-                            _ => "default".to_string(),
+                let connected = mgr.connected_providers_catalog(&cfg).await;
+                let (provider, model) = resolve_subagent_provider_and_model(
+                    req_provider.as_deref(),
+                    req_model.as_deref(),
+                    &default_provider,
+                    &default_model,
+                    &cfg,
+                    &connected,
+                );
+                let child_engine = connected
+                    .iter()
+                    .find(|p| p.id == provider)
+                    .map(|p| p.engine_kind)
+                    .unwrap_or_else(|| {
+                        if is_native_provider(&provider, &cfg) {
+                            EngineKind::Native
+                        } else {
+                            EngineKind::Runtime
                         }
-                    }
-                });
-                let child_engine = if is_native_provider(&provider, &cfg) {
-                    EngineKind::Native
-                } else {
-                    EngineKind::Runtime
-                };
+                    });
                 let child_mode = if agent_type == "research"
                     || (agent_type == "reviewer" && child_engine == EngineKind::Runtime)
                 {
@@ -3862,15 +3897,21 @@ impl HarnessManager {
                 }
 
                 let can_spawn_children = depth + 1 < MAX_SUBAGENT_DEPTH;
+                let nested_mcp_cancel = child_cancel.child_token();
                 let nested_spawner = can_spawn_children.then(|| {
                     mgr.make_subagent_spawner(
                         child_live.clone(),
                         &provider,
                         &model,
-                        child_cancel.clone(),
+                        nested_mcp_cancel.clone(),
                         depth + 1,
                     )
                 });
+                let child_providers_hint = if can_spawn_children {
+                    format_connected_providers_hint(&connected)
+                } else {
+                    String::new()
+                };
                 let allowed_tools =
                     crate::tools::allowed_tools_for_agent_type(&agent_type, can_spawn_children);
                 let system_prompt_override = Some(crate::harness_rules::subagent_system_prompt(
@@ -3892,6 +3933,7 @@ impl HarnessManager {
                     let call_id = call_id.clone();
                     let cfg = cfg.clone();
                     let eff_hooks = eff_hooks.clone();
+                    let child_providers_hint = child_providers_hint.clone();
                     let mut managed_child_guard = managed_child_guard;
                     let _subagent_guard = _subagent_guard;
 
@@ -4086,6 +4128,9 @@ impl HarnessManager {
                                             inject_memory: false,
                                             handoff_prefix: None,
                                             steering_queue: child_live.steering_queue.clone(),
+                                            spawn_agent_hint: (nested_spawner.is_some()
+                                                && !child_providers_hint.is_empty())
+                                            .then_some(child_providers_hint),
                                             subagent_spawner: nested_spawner,
                                             external_shell: Some(
                                                 child_live.make_external_shell_callback(),
@@ -4115,6 +4160,32 @@ impl HarnessManager {
                                 } else {
                                     (None, None)
                                 };
+                                let blirp_mcp = if can_spawn_children
+                                    && let Some(spawner) = nested_spawner
+                                {
+                                    match crate::runtimes::blirp_mcp::BlirpMcpServer::start(
+                                        spawner,
+                                        child_providers_hint.clone(),
+                                        nested_mcp_cancel,
+                                    )
+                                    .await
+                                    {
+                                        Ok(server) => Some(server),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "failed to start blirp MCP server for nested runtime child"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let extra_mcp_servers = blirp_mcp
+                                    .as_ref()
+                                    .map(|server| vec![server.mcp_config()])
+                                    .unwrap_or_default();
                                 let res = engine
                                     .run_turn(
                                         &cfg,
@@ -4137,12 +4208,14 @@ impl HarnessManager {
                                             external_shell: Some(
                                                 child_live.make_external_shell_callback(),
                                             ),
+                                            extra_mcp_servers,
                                         },
                                         parent.gate.clone(),
                                         tx,
                                         child_cancel.clone(),
                                     )
                                     .await;
+                                drop(blirp_mcp);
                                 if let Some(task) = ext_subagent_task {
                                     let _ = task.await;
                                 }
@@ -4652,8 +4725,457 @@ impl HarnessManager {
             });
         }
     }
+
+    async fn connected_providers_catalog(&self, cfg: &Config) -> Vec<ProviderInfo> {
+        let mut providers: Vec<ProviderInfo> = Vec::new();
+        let builtin_native: [(&str, &str, bool); 5] = [
+            ("anthropic", "Anthropic", false),
+            ("openai", "OpenAI", false),
+            ("deepseek", "DeepSeek", false),
+            ("openrouter", "OpenRouter", true),
+            ("gemini", "Google Gemini", false),
+        ];
+
+        let make_model_spec = |provider_id: &str, model_id: &str| ModelSpec {
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            display_name: model_id.to_string(),
+            engine_kind: EngineKind::Native,
+            context_limit: crate::catalog::infer_context_limit(provider_id, model_id),
+            max_output_tokens: crate::catalog::infer_max_output_tokens(provider_id, model_id),
+            pricing: ModelPricing {
+                input_per_million: 0.0,
+                output_per_million: 0.0,
+                cache_read_per_million: 0.0,
+                cache_write_per_million: 0.0,
+            },
+            supports_tools: true,
+            supports_vision: false,
+            supports_cache: false,
+            effort_levels: vec![EffortLevel::Medium],
+        };
+
+        for (id, display_name, supports_oauth) in builtin_native {
+            let pcfg = cfg.providers.get(id);
+            let enabled = pcfg.is_none_or(|p| p.enabled);
+            if !enabled {
+                continue;
+            }
+            let (secret, auth_source, auth_hint) = resolve_provider_secret(&self.paths, id);
+            if secret.is_none() {
+                continue;
+            }
+            let secret_base = read_provider_secret(&self.paths, id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.base_url);
+            let base_url = pcfg.and_then(|p| p.base_url.clone()).or(secret_base);
+            let mut models = builtin_models_for_provider(id);
+            if let Some(dm) = pcfg
+                .and_then(|p| p.default_model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !models.iter().any(|m| m.model_id == dm)
+            {
+                models.insert(0, make_model_spec(id, dm));
+            }
+            providers.push(ProviderInfo {
+                id: id.into(),
+                display_name: display_name.into(),
+                kind: ProviderKind::NativeApi,
+                engine_kind: EngineKind::Native,
+                enabled: true,
+                configured: true,
+                auth_source,
+                auth_hint,
+                base_url,
+                supports_oauth,
+                version: None,
+                detail: None,
+                models,
+                capabilities: capabilities_for_provider(EngineKind::Native, id),
+            });
+        }
+
+        // Local Ollama probe (mirrors `catalog.rs:1488-1514`).
+        let ollama_cfg = cfg.providers.get("ollama");
+        if ollama_cfg.is_none_or(|p| p.enabled) {
+            let ollama_base = ollama_cfg
+                .and_then(|p| p.base_url.clone())
+                .or_else(|| {
+                    read_provider_secret(&self.paths, "ollama")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.base_url)
+                })
+                .unwrap_or_else(|| crate::catalog::DEFAULT_OLLAMA_BASE_URL.to_string());
+            if let Ok(mut ollama_models) =
+                crate::catalog::probe_ollama_models(&self.http, &ollama_base).await
+                && !ollama_models.is_empty()
+            {
+                if let Some(dm) = ollama_cfg
+                    .and_then(|p| p.default_model.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !ollama_models.iter().any(|m| m.model_id == dm)
+                {
+                    ollama_models.insert(0, make_model_spec("ollama", dm));
+                }
+                providers.push(ProviderInfo {
+                    id: "ollama".into(),
+                    display_name: "Ollama (Local)".into(),
+                    kind: ProviderKind::NativeApi,
+                    engine_kind: EngineKind::Native,
+                    enabled: true,
+                    configured: true,
+                    auth_source: blirp_core::model::ProviderAuthSource::None,
+                    auth_hint: None,
+                    base_url: Some(ollama_base),
+                    supports_oauth: false,
+                    version: None,
+                    detail: None,
+                    models: ollama_models,
+                    capabilities: capabilities_for_provider(EngineKind::Native, "ollama"),
+                });
+            }
+        }
+
+        // Custom OpenAI-compatible native providers in `[providers.<id>]`.
+        for (id, pcfg) in &cfg.providers {
+            if matches!(
+                id.as_str(),
+                "anthropic"
+                    | "openai"
+                    | "deepseek"
+                    | "openrouter"
+                    | "gemini"
+                    | "ollama"
+                    | "codex"
+                    | "claude_code"
+                    | "antigravity"
+                    | "opencode"
+                    | "copilot"
+                    | "gemini_cli"
+            ) || !pcfg.enabled
+                || pcfg.command.is_some()
+            {
+                continue;
+            }
+            let (secret, auth_source, auth_hint) = resolve_provider_secret(&self.paths, id);
+            let secret_base = read_provider_secret(&self.paths, id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.base_url);
+            let base_url = pcfg.base_url.clone().or(secret_base);
+            if base_url.is_none() && secret.is_none() {
+                continue;
+            }
+            let mut models = Vec::new();
+            if let Some(dm) = pcfg
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                models.push(make_model_spec(id, dm));
+            }
+            providers.push(ProviderInfo {
+                id: id.clone(),
+                display_name: id.clone(),
+                kind: ProviderKind::NativeApi,
+                engine_kind: EngineKind::Native,
+                enabled: true,
+                configured: true,
+                auth_source,
+                auth_hint,
+                base_url,
+                supports_oauth: false,
+                version: None,
+                detail: None,
+                models,
+                capabilities: capabilities_for_provider(EngineKind::Native, id),
+            });
+        }
+
+        // All runtime providers (built-in subscription/ACP CLIs + custom ACP providers).
+        let paths_owned = self.paths.clone();
+        let cfg_owned = cfg.clone();
+        let runtime_providers = tokio::task::spawn_blocking(move || {
+            crate::runtimes::detect_runtime_providers(&paths_owned, &cfg_owned)
+        })
+        .await
+        .unwrap_or_default();
+        providers.extend(
+            runtime_providers
+                .into_iter()
+                .filter(|p| p.enabled && p.configured),
+        );
+
+        providers
+    }
 }
 
+fn format_connected_providers_hint(providers: &[ProviderInfo]) -> String {
+    let mut parts = Vec::new();
+    for p in providers {
+        if !p.enabled || !p.configured {
+            continue;
+        }
+        let sample_models: Vec<&str> = p
+            .models
+            .iter()
+            .map(|m| m.model_id.trim())
+            .filter(|m| !m.is_empty())
+            .take(4)
+            .collect();
+        if sample_models.is_empty() {
+            parts.push(p.id.clone());
+        } else {
+            parts.push(format!("{} ({})", p.id, sample_models.join(", ")));
+        }
+    }
+    parts.join("; ")
+}
+
+fn provider_find_model_exact<'a>(provider: &'a ProviderInfo, target: &str) -> Option<&'a str> {
+    provider
+        .models
+        .iter()
+        .find(|m| m.model_id == target)
+        .map(|m| m.model_id.as_str())
+}
+
+fn provider_find_model_fuzzy<'a>(provider: &'a ProviderInfo, target: &str) -> Option<&'a str> {
+    let target_lower = target.trim().to_ascii_lowercase();
+    if target_lower.is_empty() {
+        return None;
+    }
+    let target_bare = target_lower.rsplit('/').next().unwrap_or(&target_lower);
+    provider
+        .models
+        .iter()
+        .find(|m| {
+            let cand = m.model_id.trim().to_ascii_lowercase();
+            if cand == target_lower {
+                return true;
+            }
+            let cand_bare = cand.rsplit('/').next().unwrap_or(&cand);
+            !target_bare.is_empty() && cand_bare == target_bare
+        })
+        .map(|m| m.model_id.as_str())
+}
+
+fn find_connected_by_family(
+    connected: &[&ProviderInfo],
+    preferred_ids: &[&str],
+    model_prefix: &str,
+) -> Option<String> {
+    for &pref in preferred_ids {
+        if let Some(p) = connected.iter().find(|p| p.id.eq_ignore_ascii_case(pref)) {
+            return Some(p.id.clone());
+        }
+    }
+    connected
+        .iter()
+        .find(|p| {
+            p.models.iter().any(|m| {
+                let lower = m.model_id.trim().to_ascii_lowercase();
+                let bare = lower.rsplit('/').next().unwrap_or(&lower);
+                lower.starts_with(model_prefix) || bare.starts_with(model_prefix)
+            })
+        })
+        .map(|p| p.id.clone())
+}
+
+fn resolve_subagent_provider_and_model(
+    req_provider: Option<&str>,
+    req_model: Option<&str>,
+    default_provider: &str,
+    default_model: &str,
+    cfg: &Config,
+    connected: &[ProviderInfo],
+) -> (String, String) {
+    let active: Vec<&ProviderInfo> = connected
+        .iter()
+        .filter(|p| p.enabled && p.configured)
+        .collect();
+    let req_provider = req_provider.map(str::trim).filter(|s| !s.is_empty());
+    let req_model = req_model.map(str::trim).filter(|s| !s.is_empty());
+
+    let (provider, matched_model): (String, Option<String>) = match req_provider {
+        Some(raw) => {
+            let norm = raw.to_ascii_lowercase();
+            if let Some(exact) = active
+                .iter()
+                .find(|p| p.id == norm || p.id.eq_ignore_ascii_case(raw))
+            {
+                let resolved_m = req_model.map(|m| {
+                    provider_find_model_exact(exact, m)
+                        .or_else(|| {
+                            let qualified = format!("{norm}/{m}");
+                            provider_find_model_exact(exact, &qualified)
+                        })
+                        .or_else(|| provider_find_model_fuzzy(exact, m))
+                        .unwrap_or(m)
+                        .to_string()
+                });
+                (exact.id.clone(), resolved_m)
+            } else if raw.eq_ignore_ascii_case(default_provider) {
+                (default_provider.to_string(), None)
+            } else if let Some(m) = req_model
+                && let Some((by_model_id, by_model_spec)) = active
+                    .iter()
+                    .find_map(|p| {
+                        provider_find_model_exact(p, m).map(|mm| (p.id.clone(), mm.to_string()))
+                    })
+                    .or_else(|| {
+                        let qualified = format!("{norm}/{m}");
+                        active.iter().find_map(|p| {
+                            provider_find_model_exact(p, &qualified)
+                                .map(|mm| (p.id.clone(), mm.to_string()))
+                        })
+                    })
+                    .or_else(|| {
+                        active.iter().find_map(|p| {
+                            provider_find_model_fuzzy(p, m).map(|mm| (p.id.clone(), mm.to_string()))
+                        })
+                    })
+            {
+                (by_model_id, Some(by_model_spec))
+            } else {
+                let family_match = match norm.as_str() {
+                    "claude" | "anthropic" => {
+                        find_connected_by_family(&active, &["claude_code", "anthropic"], "claude-")
+                    }
+                    "gpt" | "openai" => {
+                        find_connected_by_family(&active, &["codex", "openai"], "gpt-")
+                    }
+                    "gemini" | "google" => find_connected_by_family(
+                        &active,
+                        &["antigravity", "gemini_cli", "gemini"],
+                        "gemini-",
+                    ),
+                    "deepseek" => find_connected_by_family(&active, &["deepseek"], "deepseek"),
+                    _ => None,
+                };
+                if let Some(found) = family_match {
+                    (found, None)
+                } else if let Some(by_name) = active.iter().find(|p| {
+                    p.id.eq_ignore_ascii_case(raw) || p.display_name.eq_ignore_ascii_case(raw)
+                }) {
+                    (by_name.id.clone(), None)
+                } else {
+                    (raw.to_string(), None)
+                }
+            }
+        }
+        None => {
+            if let Some(m) = req_model {
+                let default_prov = active
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(default_provider));
+                if let Some(exact_m) = default_prov.and_then(|p| provider_find_model_exact(p, m)) {
+                    (default_provider.to_string(), Some(exact_m.to_string()))
+                } else if let Some((exact_p, exact_m)) = active.iter().find_map(|p| {
+                    provider_find_model_exact(p, m).map(|mm| (p.id.clone(), mm.to_string()))
+                }) {
+                    (exact_p, Some(exact_m))
+                } else if m == default_model {
+                    (default_provider.to_string(), Some(m.to_string()))
+                } else if let Some((p, sub_m)) = m.split_once('/')
+                    && !p.trim().is_empty()
+                    && !sub_m.trim().is_empty()
+                {
+                    let p_trim = p.trim();
+                    let sub_m_trim = sub_m.trim();
+                    let qualified_norm = format!("{}/{sub_m_trim}", p_trim.to_ascii_lowercase());
+                    if let Some((q_p, q_m)) = active.iter().find_map(|prov| {
+                        provider_find_model_exact(prov, &qualified_norm)
+                            .map(|mm| (prov.id.clone(), mm.to_string()))
+                    }) {
+                        (q_p, Some(q_m))
+                    } else {
+                        return resolve_subagent_provider_and_model(
+                            Some(p_trim),
+                            Some(sub_m_trim),
+                            default_provider,
+                            default_model,
+                            cfg,
+                            connected,
+                        );
+                    }
+                } else if let Some(fuzzy_m) =
+                    default_prov.and_then(|p| provider_find_model_fuzzy(p, m))
+                {
+                    (default_provider.to_string(), Some(fuzzy_m.to_string()))
+                } else if let Some((fuzzy_p, fuzzy_m)) = active.iter().find_map(|p| {
+                    provider_find_model_fuzzy(p, m).map(|mm| (p.id.clone(), mm.to_string()))
+                }) {
+                    (fuzzy_p, Some(fuzzy_m))
+                } else {
+                    let lower = m.to_ascii_lowercase();
+                    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+                    let inferred = if bare.starts_with("claude") {
+                        find_connected_by_family(&active, &["claude_code", "anthropic"], "claude-")
+                    } else if bare.starts_with("gpt")
+                        || bare.starts_with("o1")
+                        || bare.starts_with("o3")
+                        || bare.starts_with("o4")
+                    {
+                        find_connected_by_family(&active, &["codex", "openai"], "gpt-")
+                    } else if bare.starts_with("gemini") {
+                        find_connected_by_family(
+                            &active,
+                            &["antigravity", "gemini_cli", "gemini"],
+                            "gemini-",
+                        )
+                    } else if bare.starts_with("deepseek") {
+                        find_connected_by_family(&active, &["deepseek"], "deepseek")
+                    } else {
+                        None
+                    };
+                    (
+                        inferred.unwrap_or_else(|| default_provider.to_string()),
+                        None,
+                    )
+                }
+            } else {
+                (default_provider.to_string(), None)
+            }
+        }
+    };
+
+    let model = if let Some(mm) = matched_model {
+        mm
+    } else if let Some(m) = req_model {
+        m.to_string()
+    } else if provider == default_provider {
+        default_model.to_string()
+    } else if let Some(dm) = cfg
+        .providers
+        .get(&provider)
+        .and_then(|p| p.default_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dm.to_string()
+    } else if let Some(first_connected) = active
+        .iter()
+        .find(|p| p.id == provider)
+        .and_then(|p| p.models.first())
+        .map(|m| m.model_id.clone())
+    {
+        first_connected
+    } else if let Some(first_builtin) = builtin_models_for_provider(&provider).into_iter().next() {
+        first_builtin.model_id
+    } else {
+        "default".to_string()
+    };
+
+    (provider, model)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_runtime_system_prompt(
     store: &Store,
     config: &Config,
@@ -4662,6 +5184,7 @@ fn build_runtime_system_prompt(
     cwd: &Path,
     blirp_home: &Path,
     inject_memory: bool,
+    providers_hint: Option<&str>,
 ) -> Option<String> {
     let mut sections = Vec::new();
     if let Some(rules) =
@@ -4683,6 +5206,14 @@ fn build_runtime_system_prompt(
         Some(blirp_home),
         true,
     ));
+    if let Some(hint) = providers_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "## Cross-Model Subagents (blirp MCP)\n\
+             blirp exposes a `spawn_agent` tool via its `blirp` MCP server to spawn real child subagents on any connected provider or model, with live progress and transcripts shown in the user's Agents tab. \
+             Use `blirp`'s `spawn_agent` whenever delegating subtasks to another provider or model. \
+             Connected providers: {hint}"
+        ));
+    }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
@@ -7249,5 +7780,312 @@ mod tests {
         assert!(!*parent_closed.borrow());
         mgr.stop_session(&parent.id).unwrap();
         assert!(*parent_closed.borrow());
+    }
+
+    #[test]
+    fn resolve_subagent_provider_and_model_handles_all_connected_and_custom_providers() {
+        use blirp_core::config::ProviderConfig;
+        use blirp_core::model::ProviderAuthSource;
+
+        let make_provider =
+            |id: &str, kind: ProviderKind, engine_kind: EngineKind, models: &[&str]| ProviderInfo {
+                id: id.into(),
+                display_name: id.into(),
+                kind,
+                engine_kind,
+                enabled: true,
+                configured: true,
+                auth_source: ProviderAuthSource::None,
+                auth_hint: None,
+                base_url: None,
+                supports_oauth: false,
+                version: None,
+                detail: None,
+                models: models
+                    .iter()
+                    .map(|m| ModelSpec {
+                        provider_id: id.into(),
+                        model_id: (*m).into(),
+                        display_name: (*m).into(),
+                        engine_kind,
+                        context_limit: 128_000,
+                        max_output_tokens: 8_192,
+                        pricing: ModelPricing {
+                            input_per_million: 0.0,
+                            output_per_million: 0.0,
+                            cache_read_per_million: 0.0,
+                            cache_write_per_million: 0.0,
+                        },
+                        supports_tools: true,
+                        supports_vision: false,
+                        supports_cache: false,
+                        effort_levels: vec![EffortLevel::Medium],
+                    })
+                    .collect(),
+                capabilities: capabilities_for_provider(engine_kind, id),
+            };
+
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "custom_gateway".into(),
+            ProviderConfig {
+                enabled: true,
+                base_url: Some("https://gw.example/v1".into()),
+                default_model: Some("gw-fast-1".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        cfg.providers.insert(
+            "my_acp_bot".into(),
+            ProviderConfig {
+                enabled: true,
+                command: Some("my-acp-bot".into()),
+                default_model: Some("bot-v2".into()),
+                ..ProviderConfig::default()
+            },
+        );
+
+        let connected = vec![
+            make_provider(
+                "codex",
+                ProviderKind::RuntimeSubscription,
+                EngineKind::Runtime,
+                &["gpt-5.4", "gpt-5.3-codex"],
+            ),
+            make_provider(
+                "claude_code",
+                ProviderKind::RuntimeSubscription,
+                EngineKind::Runtime,
+                &["claude-sonnet-4-6", "claude-opus-4-6"],
+            ),
+            make_provider(
+                "antigravity",
+                ProviderKind::AcpRuntime,
+                EngineKind::Runtime,
+                &["gemini-3.1-pro-high", "gemini-3-flash"],
+            ),
+            make_provider(
+                "opencode",
+                ProviderKind::AcpRuntime,
+                EngineKind::Runtime,
+                &["opencode/big-pickle"],
+            ),
+            make_provider(
+                "custom_gateway",
+                ProviderKind::NativeApi,
+                EngineKind::Native,
+                &["gw-fast-1"],
+            ),
+            make_provider(
+                "my_acp_bot",
+                ProviderKind::AcpRuntime,
+                EngineKind::Runtime,
+                &["bot-v2"],
+            ),
+        ];
+
+        // 1. Exact connected providers (including custom ACP and custom OpenAI-compatible).
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("custom_gateway"),
+                None,
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("custom_gateway".into(), "gw-fast-1".into())
+        );
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("my_acp_bot"),
+                None,
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("my_acp_bot".into(), "bot-v2".into())
+        );
+
+        // 2. Model-only resolution (`opencode/big-pickle` and custom model).
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                None,
+                Some("opencode/big-pickle"),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("opencode".into(), "opencode/big-pickle".into())
+        );
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                None,
+                Some("gw-fast-1"),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("custom_gateway".into(), "gw-fast-1".into())
+        );
+
+        // 3. Unconfigured-provider family fallback (`gemini` -> `antigravity`, `claude` -> `claude_code`, `gpt` -> `codex`).
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("gemini"),
+                None,
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("antigravity".into(), "gemini-3.1-pro-high".into())
+        );
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("claude"),
+                None,
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("claude_code".into(), "claude-sonnet-4-6".into())
+        );
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("gpt"),
+                None,
+                "claude_code",
+                "claude-sonnet-4-6",
+                &cfg,
+                &connected,
+            ),
+            ("codex".into(), "gpt-5.4".into())
+        );
+
+        // 4. Prefer native `anthropic` directly when `anthropic` IS connected.
+        let mut connected_with_anthropic = connected.clone();
+        connected_with_anthropic.push(make_provider(
+            "anthropic",
+            ProviderKind::NativeApi,
+            EngineKind::Native,
+            &["claude-opus-4-6", "claude-sonnet-4-6"],
+        ));
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                Some("anthropic"),
+                Some("claude-opus-4-6"),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected_with_anthropic,
+            ),
+            ("anthropic".into(), "claude-opus-4-6".into())
+        );
+
+        // 5. Formatting connected providers hint includes custom & built-in providers cleanly.
+        let hint = format_connected_providers_hint(&connected);
+        assert!(hint.contains("codex (gpt-5.4, gpt-5.3-codex)"));
+        assert!(hint.contains("opencode (opencode/big-pickle)"));
+        assert!(hint.contains("custom_gateway (gw-fast-1)"));
+        assert!(hint.contains("my_acp_bot (bot-v2)"));
+
+        // 6. End-to-end `parse_spawn_agent_args` -> `resolve_subagent_provider_and_model`
+        //    preserving slash-containing model IDs and resolving provider/model shorthands.
+        let parsed_opencode = crate::tools::parse_spawn_agent_args(
+            &serde_json::json!({
+                "prompt": "Check opencode model",
+                "model": "opencode/big-pickle"
+            }),
+            "c1".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                parsed_opencode.provider_id.as_deref(),
+                parsed_opencode.model_id.as_deref(),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &connected,
+            ),
+            ("opencode".into(), "opencode/big-pickle".into())
+        );
+
+        let only_openrouter = vec![make_provider(
+            "openrouter",
+            ProviderKind::NativeApi,
+            EngineKind::Native,
+            &["anthropic/claude-opus-4.6"],
+        )];
+        let parsed_or_qualified = crate::tools::parse_spawn_agent_args(
+            &serde_json::json!({
+                "prompt": "Review via OpenRouter",
+                "model": "anthropic/claude-opus-4.6"
+            }),
+            "c2".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                parsed_or_qualified.provider_id.as_deref(),
+                parsed_or_qualified.model_id.as_deref(),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &only_openrouter,
+            ),
+            ("openrouter".into(), "anthropic/claude-opus-4.6".into())
+        );
+
+        let parsed_or_bare = crate::tools::parse_spawn_agent_args(
+            &serde_json::json!({
+                "prompt": "Review bare via OpenRouter",
+                "model": "claude-opus-4.6"
+            }),
+            "c3".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                parsed_or_bare.provider_id.as_deref(),
+                parsed_or_bare.model_id.as_deref(),
+                "codex",
+                "gpt-5.4",
+                &cfg,
+                &only_openrouter,
+            ),
+            ("openrouter".into(), "anthropic/claude-opus-4.6".into())
+        );
+
+        let codex_luna = vec![make_provider(
+            "codex",
+            ProviderKind::RuntimeSubscription,
+            EngineKind::Runtime,
+            &["gpt-6-luna"],
+        )];
+        let parsed_codex_slash = crate::tools::parse_spawn_agent_args(
+            &serde_json::json!({
+                "prompt": "Delegate to codex",
+                "model": "codex/gpt-6-luna"
+            }),
+            "c4".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_subagent_provider_and_model(
+                parsed_codex_slash.provider_id.as_deref(),
+                parsed_codex_slash.model_id.as_deref(),
+                "claude_code",
+                "claude-sonnet-4-6",
+                &cfg,
+                &codex_luna,
+            ),
+            ("codex".into(), "gpt-6-luna".into())
+        );
     }
 }

@@ -312,99 +312,15 @@ impl ToolRegistry {
             "web_fetch" => web::web_fetch(&ctx.http, args, ctx.cancel.clone()).await,
             "ask_user" => execute_ask_user(ctx, args).await,
             "spawn_agent" | "spawn_subagent" => {
-                let prompt = match args.get("prompt").and_then(JsonValue::as_str) {
-                    Some(p) if !p.trim().is_empty() => p.to_string(),
-                    _ => return ToolOutput::err("missing required string argument `prompt`"),
-                };
-                let description = args
-                    .get("description")
-                    .or_else(|| args.get("role"))
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        prompt
-                            .lines()
-                            .next()
-                            .unwrap_or("Subagent task")
-                            .trim()
-                            .chars()
-                            .take(60)
-                            .collect()
-                    });
-                let agent_type = args
-                    .get("agent_type")
-                    .or_else(|| args.get("role"))
-                    .and_then(JsonValue::as_str)
-                    .map(normalize_agent_type)
-                    .unwrap_or("general")
-                    .to_string();
-                let mut provider_id = args
-                    .get("provider_id")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let mut model_id = args
-                    .get("model")
-                    .or_else(|| args.get("model_id"))
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if provider_id.is_none()
-                    && let Some(ref raw_model) = model_id
-                    && let Some((p, m)) = raw_model.split_once('/')
-                {
-                    let p = p.trim();
-                    let m = m.trim();
-                    if !p.is_empty() && !m.is_empty() {
-                        provider_id = Some(p.to_string());
-                        model_id = Some(m.to_string());
-                    }
-                }
-                let isolated_worktree = args
-                    .get("isolated_worktree")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let run_in_background = args
-                    .get("run_in_background")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let permission_mode = match args
-                    .get("permission_mode")
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => match raw.parse::<PermissionMode>() {
-                        Ok(m) => Some(m),
-                        Err(_) => {
-                            return ToolOutput::err(format!(
-                                "invalid `permission_mode` `{raw}`; expected one of: plan, ask, auto_edit, bypass"
-                            ));
-                        }
-                    },
-                    None => None,
+                let req = match parse_spawn_agent_args(args, ctx.call_id.clone()) {
+                    Ok(req) => req,
+                    Err(err_msg) => return ToolOutput::err(err_msg),
                 };
                 let Some(spawner) = ctx.subagent_spawner.as_ref() else {
                     return ToolOutput::err("subagent spawning is disabled in this context");
                 };
-                let desc_for_summary = description.clone();
-                match (spawner)(SubagentRequest {
-                    description,
-                    agent_type,
-                    prompt,
-                    provider_id,
-                    model_id,
-                    isolated_worktree,
-                    run_in_background,
-                    permission_mode,
-                    call_id: ctx.call_id.clone(),
-                })
-                .await
-                {
+                let desc_for_summary = req.description.clone();
+                match (spawner)(req).await {
                     Ok(final_message) => {
                         ToolOutput::ok(final_message, format!("{desc_for_summary} finished"))
                     }
@@ -794,32 +710,137 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "spawn_agent".into(),
-            description: "Spawn a focused child agent session with a fresh isolated history to handle a research, review, or implementation subtask and return only its final answer. Multiple `spawn_agent` calls in the same turn run concurrently.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "description": { "type": "string", "description": "Short 3-6 word summary of the subagent's task (shown in the UI header, e.g. 'Explore quota and runtime')" },
-                    "prompt": { "type": "string", "description": "Complete, self-contained instructions for the child agent. It starts with a fresh history and does NOT see parent messages." },
-                    "agent_type": {
-                        "type": "string",
-                        "enum": ["research", "coder", "reviewer", "general"],
-                        "default": "general",
-                        "description": "Agent type controlling tool access and system prompt: research (read-only), reviewer (read + shell), coder/general (full tools)."
-                    },
-                    "model": { "type": "string", "description": "Optional model override (model id or 'provider/model', e.g. 'claude-haiku-4-5' or 'codex/gpt-5.4')" },
-                    "provider_id": { "type": "string", "description": "Optional provider override" },
-                    "isolated_worktree": { "type": "boolean", "description": "Run in an isolated git worktree" },
-                    "run_in_background": { "type": "boolean", "description": "Return child session id immediately and notify parent when done" },
-                    "permission_mode": {
-                        "type": "string",
-                        "enum": ["plan", "ask", "auto_edit", "bypass"],
-                        "description": "Optional permission ceiling (plan, ask, auto_edit, bypass)"
-                    }
-                },
-                "required": ["description", "prompt"]
-            }),
+            description: spawn_agent_description(None),
+            input_schema: spawn_agent_input_schema(),
         },
     ]
+}
+
+const SPAWN_AGENT_BASE_DESCRIPTION: &str = "Spawn a focused child agent session with a fresh isolated history to handle a research, review, or implementation subtask and return only its final answer. Multiple `spawn_agent` calls in the same turn run concurrently.";
+
+/// Build the `spawn_agent` tool description shared by `NativeEngine` and
+/// `BlirpMcpServer`, optionally appending a concise summary of all currently
+/// connected providers and sample models.
+pub fn spawn_agent_description(providers_hint: Option<&str>) -> String {
+    match providers_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hint) => format!(
+            "{SPAWN_AGENT_BASE_DESCRIPTION} Specify any connected `provider_id` and/or `model` (or `'provider/model'`). Connected providers: {hint}"
+        ),
+        None => SPAWN_AGENT_BASE_DESCRIPTION.to_string(),
+    }
+}
+
+/// JSON Schema for the `spawn_agent` tool shared by `NativeEngine` and
+/// `BlirpMcpServer`.
+pub fn spawn_agent_input_schema() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "description": { "type": "string", "description": "Short 3-6 word summary of the subagent's task (shown in the UI header, e.g. 'Explore quota and runtime')" },
+            "prompt": { "type": "string", "description": "Complete, self-contained instructions for the child agent. It starts with a fresh history and does NOT see parent messages." },
+            "agent_type": {
+                "type": "string",
+                "enum": ["research", "coder", "reviewer", "general"],
+                "default": "general",
+                "description": "Agent type controlling tool access and system prompt: research (read-only), reviewer (read + shell), coder/general (full tools)."
+            },
+            "model": { "type": "string", "description": "Optional model override (model id or 'provider/model', e.g. 'claude-haiku-4-5' or 'codex/gpt-5.4')" },
+            "provider_id": { "type": "string", "description": "Optional provider override" },
+            "isolated_worktree": { "type": "boolean", "description": "Run in an isolated git worktree" },
+            "run_in_background": { "type": "boolean", "description": "Return child session id immediately and notify parent when done" },
+            "permission_mode": {
+                "type": "string",
+                "enum": ["plan", "ask", "auto_edit", "bypass"],
+                "description": "Optional permission ceiling (plan, ask, auto_edit, bypass)"
+            }
+        },
+        "required": ["description", "prompt"]
+    })
+}
+
+/// Parse raw JSON arguments for `spawn_agent` (or legacy `spawn_subagent`)
+/// into a validated [`SubagentRequest`]. Shared by `NativeEngine` and
+/// `BlirpMcpServer`.
+pub fn parse_spawn_agent_args(
+    args: &JsonValue,
+    call_id: String,
+) -> Result<SubagentRequest, String> {
+    let prompt = match args.get("prompt").and_then(JsonValue::as_str) {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => return Err("missing required string argument `prompt`".to_string()),
+    };
+    let description = args
+        .get("description")
+        .or_else(|| args.get("role"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            prompt
+                .lines()
+                .next()
+                .unwrap_or("Subagent task")
+                .trim()
+                .chars()
+                .take(60)
+                .collect()
+        });
+    let agent_type = args
+        .get("agent_type")
+        .or_else(|| args.get("role"))
+        .and_then(JsonValue::as_str)
+        .map(normalize_agent_type)
+        .unwrap_or("general")
+        .to_string();
+    let provider_id = args
+        .get("provider_id")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let model_id = args
+        .get("model")
+        .or_else(|| args.get("model_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let isolated_worktree = args
+        .get("isolated_worktree")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let run_in_background = args
+        .get("run_in_background")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let permission_mode = match args
+        .get("permission_mode")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<PermissionMode>() {
+            Ok(m) => Some(m),
+            Err(_) => {
+                return Err(format!(
+                    "invalid `permission_mode` `{raw}`; expected one of: plan, ask, auto_edit, bypass"
+                ));
+            }
+        },
+        None => None,
+    };
+    Ok(SubagentRequest {
+        description,
+        agent_type,
+        prompt,
+        provider_id,
+        model_id,
+        isolated_worktree,
+        run_in_background,
+        permission_mode,
+        call_id,
+    })
 }
 
 #[cfg(test)]

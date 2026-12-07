@@ -55,6 +55,7 @@ pub struct NativeTurnParams {
     pub handoff_prefix: Option<String>,
     pub steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     pub subagent_spawner: Option<SubagentSpawner>,
+    pub spawn_agent_hint: Option<String>,
     pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
     pub register_bg_shell_cancel: Option<crate::tools::BackgroundShellRegistrar>,
     pub allowed_tools: Option<Vec<String>>,
@@ -238,6 +239,10 @@ impl NativeEngine {
         }
         if params.subagent_spawner.is_none() {
             tool_specs.retain(|spec| !is_spawn_agent_tool(&spec.name));
+        } else if let Some(ref hint) = params.spawn_agent_hint
+            && let Some(spec) = tool_specs.iter_mut().find(|s| s.name == "spawn_agent")
+        {
+            spec.description = crate::tools::spawn_agent_description(Some(hint));
         }
         let system_static = params
             .system_prompt_override
@@ -1762,6 +1767,7 @@ mod tests {
                     handoff_prefix: None,
                     steering_queue: Arc::new(Mutex::new(Vec::new())),
                     subagent_spawner: None,
+                    spawn_agent_hint: None,
                     external_shell: None,
                     register_bg_shell_cancel: None,
                     allowed_tools: None,
@@ -1982,6 +1988,7 @@ mod tests {
                     handoff_prefix: None,
                     steering_queue: steering_queue.clone(),
                     subagent_spawner: None,
+                    spawn_agent_hint: None,
                     external_shell: None,
                     register_bg_shell_cancel: None,
                     allowed_tools: None,

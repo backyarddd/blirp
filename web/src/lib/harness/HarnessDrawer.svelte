@@ -53,6 +53,7 @@
     formatMinSec,
     formatTokens,
     permissionLabel,
+    shortModelLabel,
     type HarnessStreamStore,
   } from './stream.svelte';
   import {
@@ -1150,6 +1151,7 @@
               {@const failed = sub.status === 'failed'}
               {@const stopped =
                 !running && !failed && (sub.status === 'detached' || Boolean(sub.stoppedByUser))}
+              {@const modelLabel = shortModelLabel(sub.model)}
               <li>
                 <button
                   type="button"
@@ -1167,6 +1169,9 @@
                     <span class="ag-glyph done" aria-hidden="true">✓</span>
                   {/if}
                   <span class="ag-desc ellipsis">{sub.description}</span>
+                  {#if modelLabel}
+                    <span class="ag-model mono ellipsis" title={sub.model}>{modelLabel}</span>
+                  {/if}
                   <span class="ag-dur mono num">{subagentDuration(sub.startedAt, sub.endedAt, sub.status)}</span>
                 </button>
               </li>
@@ -2030,6 +2035,17 @@
     min-width: 0;
     font-size: 12.5px;
     color: var(--text);
+  }
+  .ag-model {
+    flex: 0 1 auto;
+    max-width: 110px;
+    font-size: 10.5px;
+    color: var(--text-3);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    padding: 1px 5px;
+    line-height: 1.3;
   }
   .ag-dur {
     flex: none;
