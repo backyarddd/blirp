@@ -4,14 +4,92 @@
 use crate::ir::UsageReport;
 use blirp_core::config::Config;
 use blirp_core::model::{
-    EffortLevel, EngineKind, McpServerStatus, ModelPricing, ModelSpec, ProviderAuthSource,
-    ProviderInfo, ProviderKind, ProvidersOverview,
+    EffortLevel, EngineCapabilities, EngineKind, McpServerStatus, ModelPricing, ModelSpec,
+    PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, ProvidersOverview,
+    SteerCapability,
 };
 use blirp_core::paths::Paths;
 use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
+
+/// Canonical capability manifest for a `(engine_kind, provider_id)` pair.
+///
+/// The frontend and orchestrator use this instead of scattering hardcoded
+/// provider-string checks across components.
+pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> EngineCapabilities {
+    match engine_kind {
+        EngineKind::Native => EngineCapabilities {
+            steer_mode: SteerCapability::Inject,
+            supports_effort: true,
+            supports_cost_usd: provider_id != "ollama",
+            supports_code_rewind: true,
+            supports_ask_user: true,
+            supports_background_shells: true,
+            supports_subagent_control: true,
+            supports_native_compact: true,
+            supported_permission_modes: PermissionMode::ALL.to_vec(),
+        },
+        EngineKind::Runtime => match provider_id {
+            "claude_code" => EngineCapabilities {
+                steer_mode: SteerCapability::Inject,
+                supports_effort: true,
+                supports_cost_usd: true,
+                supports_code_rewind: false,
+                supports_ask_user: true,
+                supports_background_shells: true,
+                supports_subagent_control: false,
+                supports_native_compact: true,
+                supported_permission_modes: PermissionMode::ALL.to_vec(),
+            },
+            "codex" => EngineCapabilities {
+                steer_mode: SteerCapability::Inject,
+                supports_effort: true,
+                supports_cost_usd: false,
+                supports_code_rewind: false,
+                supports_ask_user: false,
+                supports_background_shells: true,
+                supports_subagent_control: false,
+                supports_native_compact: true,
+                supported_permission_modes: PermissionMode::ALL.to_vec(),
+            },
+            "antigravity" => EngineCapabilities {
+                steer_mode: SteerCapability::Interrupt,
+                supports_effort: true,
+                supports_cost_usd: false,
+                supports_code_rewind: false,
+                supports_ask_user: false,
+                supports_background_shells: true,
+                supports_subagent_control: false,
+                supports_native_compact: false,
+                supported_permission_modes: PermissionMode::ALL.to_vec(),
+            },
+            _ => EngineCapabilities {
+                steer_mode: SteerCapability::Interrupt,
+                supports_effort: false,
+                supports_cost_usd: false,
+                supports_code_rewind: false,
+                supports_ask_user: false,
+                supports_background_shells: true,
+                supports_subagent_control: false,
+                supports_native_compact: false,
+                supported_permission_modes: PermissionMode::ALL.to_vec(),
+            },
+        },
+        EngineKind::Pty => EngineCapabilities {
+            steer_mode: SteerCapability::None,
+            supports_effort: false,
+            supports_cost_usd: false,
+            supports_code_rewind: false,
+            supports_ask_user: false,
+            supports_background_shells: false,
+            supports_subagent_control: false,
+            supports_native_compact: false,
+            supported_permission_modes: Vec::new(),
+        },
+    }
+}
 
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -1402,6 +1480,7 @@ pub async fn build_providers_overview_with_refresh(
             version: None,
             detail: None,
             models,
+            capabilities: capabilities_for_provider(EngineKind::Native, id),
         });
     }
 
@@ -1447,6 +1526,7 @@ pub async fn build_providers_overview_with_refresh(
         version: None,
         detail: ollama_detail,
         models: ollama_models,
+        capabilities: capabilities_for_provider(EngineKind::Native, "ollama"),
     });
 
     // User-defined custom OpenAI-compatible providers in `[providers.<id>]`.
@@ -1499,6 +1579,7 @@ pub async fn build_providers_overview_with_refresh(
             version: None,
             detail: None,
             models,
+            capabilities: capabilities_for_provider(EngineKind::Native, id),
         });
     }
 

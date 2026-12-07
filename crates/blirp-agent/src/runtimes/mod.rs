@@ -23,9 +23,9 @@ use std::time::Duration;
 use blirp_core::claude_token;
 use blirp_core::config::Config;
 use blirp_core::model::{
-    ApprovalDecision, EffortLevel, EngineKind, HarnessEvent, ModelPricing, ModelSpec,
-    PendingApproval, PermissionMode, ProviderAuthSource, ProviderInfo, ProviderKind, ProviderQuota,
-    RiskLevel, SessionStatus, StopReason, ToolCategory,
+    ApprovalDecision, BackgroundShellOrigin, BackgroundShellStatus, EffortLevel, EngineKind,
+    HarnessEvent, ModelPricing, ModelSpec, PendingApproval, PermissionMode, ProviderAuthSource,
+    ProviderInfo, ProviderKind, ProviderQuota, RiskLevel, SessionStatus, StopReason, ToolCategory,
 };
 use blirp_core::paths::Paths;
 use blirp_core::proc_tree::ProcessTree;
@@ -107,6 +107,37 @@ pub enum ExternalSubagentAction {
 
 pub type ExternalSubagentCallback = Arc<dyn Fn(ExternalSubagentAction) + Send + Sync>;
 
+/// Lifecycle action routed from any runtime (Claude Code `local_bash` /
+/// `powershell` / `monitor` tasks, ACP background `run_command` tasks, Codex
+/// active commands, or Native background `run_shell`) into the session's
+/// unified `BackgroundShell` registry.
+#[derive(Debug, Clone)]
+pub enum ExternalShellAction {
+    Upsert {
+        id: String,
+        command: String,
+        description: Option<String>,
+        origin: BackgroundShellOrigin,
+        status: BackgroundShellStatus,
+        exit_code: Option<i32>,
+        output_chunk: Option<String>,
+        call_id: Option<String>,
+        can_kill: bool,
+    },
+    AppendOutput {
+        id: String,
+        chunk: String,
+    },
+    Finish {
+        id: String,
+        status: BackgroundShellStatus,
+        exit_code: Option<i32>,
+        summary: Option<String>,
+    },
+}
+
+pub type ExternalShellCallback = Arc<dyn Fn(ExternalShellAction) + Send + Sync>;
+
 /// Snapshot reader returning the session's live task board from blirp's store.
 pub type BoardReader = Arc<dyn Fn() -> Vec<blirp_core::model::BoardItem> + Send + Sync>;
 
@@ -127,6 +158,7 @@ pub struct RuntimeTurnRequest {
     pub quota: Option<crate::quota::QuotaTracker>,
     pub steer: Option<RuntimeSteerQueue>,
     pub external_subagent: Option<ExternalSubagentCallback>,
+    pub external_shell: Option<ExternalShellCallback>,
     /// Lossless blirp handoff summary injected automatically if an external CLI
     /// fails to resume its prior `external_session_id` and falls back to a fresh session.
     pub resume_handoff: Option<String>,
@@ -152,6 +184,7 @@ impl std::fmt::Debug for RuntimeTurnRequest {
             .field("quota", &self.quota)
             .field("steer", &self.steer)
             .field("external_subagent", &self.external_subagent.is_some())
+            .field("external_shell", &self.external_shell.is_some())
             .field("resume_handoff", &self.resume_handoff.is_some())
             .field("board_reader", &self.board_reader.is_some())
             .finish()
@@ -683,49 +716,339 @@ pub(crate) fn format_prompt_with_attachments(prompt: &str, attachments: &[String
 /// Classify a runtime tool name into a canonical `ToolCategory`.
 pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
     let lower = name.trim().to_ascii_lowercase();
-    if lower.starts_with("mcp__") || lower.contains("mcp") {
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    if stripped.starts_with("mcp__") || stripped.contains("mcp") {
         return ToolCategory::Mcp;
     }
-    if lower.contains("todo") || lower.contains("plan") {
-        return ToolCategory::Plan;
-    }
-    if lower.contains("bash")
-        || lower.contains("shell")
-        || lower.contains("exec")
-        || lower.contains("command")
-        || lower.contains("terminal")
-    {
-        return ToolCategory::Shell;
-    }
-    if lower.contains("edit")
-        || lower.contains("write")
-        || lower.contains("patch")
-        || lower.contains("file_change")
-        || lower.contains("filechange")
-        || lower.contains("delete")
-        || lower.contains("replace")
-    {
-        return ToolCategory::Edit;
-    }
-    if lower.contains("read") || lower.contains("view") || lower.contains("cat") {
-        return ToolCategory::Read;
-    }
-    if lower.contains("grep")
-        || lower.contains("glob")
-        || lower.contains("search")
-        || lower.contains("find")
-        || lower.contains("fetch")
-        || lower.contains("list")
-    {
-        return ToolCategory::Search;
-    }
     if matches!(
-        lower.as_str(),
-        "spawn_agent" | "spawn_subagent" | "invoke_subagent" | "agent" | "task"
+        stripped,
+        "spawn_agent"
+            | "spawn_subagent"
+            | "invoke_subagent"
+            | "agent"
+            | "task"
+            | "collab_agent_tool_call"
+            | "collabagenttoolcall"
     ) {
         return ToolCategory::Agent;
     }
-    ToolCategory::Shell
+    if stripped.contains("todo")
+        || stripped.contains("plan")
+        || matches!(
+            stripped,
+            "update_steps"
+                | "task_boundary"
+                | "ask_user"
+                | "ask_question"
+                | "askuserquestion"
+                | "notify_user"
+                | "update_board"
+        )
+    {
+        return ToolCategory::Plan;
+    }
+    if matches!(
+        stripped,
+        "manage_task" | "command_status" | "send_command_input" | "read_terminal"
+    ) {
+        return ToolCategory::Other;
+    }
+    if stripped.contains("bash")
+        || stripped.contains("powershell")
+        || stripped.contains("shell")
+        || stripped.contains("exec")
+        || stripped.contains("run_command")
+        || stripped.contains("command")
+        || stripped.contains("terminal")
+    {
+        return ToolCategory::Shell;
+    }
+    if stripped.contains("edit")
+        || stripped.contains("write")
+        || stripped.contains("patch")
+        || stripped.contains("file_change")
+        || stripped.contains("filechange")
+        || stripped.contains("delete")
+        || stripped.contains("replace")
+    {
+        return ToolCategory::Edit;
+    }
+    if stripped.contains("read") || stripped.contains("view") || stripped.contains("cat") {
+        return ToolCategory::Read;
+    }
+    if stripped.contains("grep")
+        || stripped.contains("glob")
+        || stripped.contains("search")
+        || stripped.contains("find")
+        || stripped.contains("fetch")
+        || stripped.contains("list")
+    {
+        return ToolCategory::Search;
+    }
+    ToolCategory::Other
+}
+
+/// Normalize PascalCase / engine-specific tool input fields into canonical
+/// snake_case aliases so every runtime renders identically in the UI without
+/// falling back to raw JSON dumps.
+pub(crate) fn normalize_tool_input(input: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(mut obj) = input else {
+        return input;
+    };
+    let copy_if_missing =
+        |map: &mut serde_json::Map<String, serde_json::Value>, src_keys: &[&str], dst: &str| {
+            if map
+                .get(dst)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return;
+            }
+            for &src in src_keys {
+                if let Some(val) = map.get(src).and_then(serde_json::Value::as_str)
+                    && !val.trim().is_empty()
+                {
+                    map.insert(dst.to_string(), serde_json::Value::String(val.to_string()));
+                    return;
+                }
+            }
+        };
+    copy_if_missing(&mut obj, &["CommandLine", "Cmd", "cmd"], "command");
+    copy_if_missing(
+        &mut obj,
+        &[
+            "Path",
+            "AbsolutePath",
+            "TargetFile",
+            "FilePath",
+            "TargetPath",
+        ],
+        "file_path",
+    );
+    copy_if_missing(
+        &mut obj,
+        &[
+            "SearchPath",
+            "DirectoryPath",
+            "Dir",
+            "Directory",
+            "Cwd",
+            "WorkingDirectory",
+        ],
+        "path",
+    );
+    copy_if_missing(
+        &mut obj,
+        &["Pattern", "Query", "SearchTerm", "Regex"],
+        "pattern",
+    );
+    copy_if_missing(&mut obj, &["Url", "URI", "Uri"], "url");
+    copy_if_missing(&mut obj, &["Prompt", "Task", "Instructions"], "prompt");
+    copy_if_missing(&mut obj, &["Role", "Description"], "description");
+    copy_if_missing(
+        &mut obj,
+        &["TypeName", "SubagentType", "AgentType"],
+        "subagent_type",
+    );
+    copy_if_missing(&mut obj, &["Model", "ModelId"], "model");
+    serde_json::Value::Object(obj)
+}
+
+/// Normalize a raw runtime tool name + optional ACP kind + input into a clean
+/// canonical `(name, category, normalized_input)` triple matching Claude Code's
+/// crisp UI conventions (`Read`, `Edit`, `Write`, `Grep`, `Glob`, `Bash`, `Agent`).
+pub(crate) fn normalize_tool_call(
+    raw_name: &str,
+    kind_hint: Option<&str>,
+    input: serde_json::Value,
+) -> (String, ToolCategory, serde_json::Value) {
+    let normalized_input = normalize_tool_input(input);
+    let obj = normalized_input.as_object();
+    let trimmed = raw_name.trim();
+    let stripped = trimmed
+        .strip_prefix("Run ")
+        .or_else(|| trimmed.strip_prefix("run "))
+        .unwrap_or(trimmed)
+        .trim();
+
+    let has_command = obj
+        .and_then(|o| o.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_file_path = obj
+        .and_then(|o| o.get("file_path"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_write_content =
+        obj.is_some_and(|o| o.contains_key("Content") || o.contains_key("content"));
+    let has_edit_fields = obj.is_some_and(|o| {
+        o.contains_key("Target")
+            || o.contains_key("Edits")
+            || o.contains_key("Replacement")
+            || o.contains_key("old_string")
+            || o.contains_key("new_string")
+    });
+
+    let mut category = match kind_hint.unwrap_or_default() {
+        "read" => ToolCategory::Read,
+        "edit" | "delete" | "move" => ToolCategory::Edit,
+        "execute" => ToolCategory::Shell,
+        "search" | "fetch" => ToolCategory::Search,
+        "think" => ToolCategory::Plan,
+        _ => classify_tool_category(stripped),
+    };
+
+    // ACP sometimes reports `kind: "execute"` for non-shell tools like `update_steps`
+    // or `invoke_subagent` when `rawInput` has no `command`/`CommandLine`.
+    if category == ToolCategory::Shell && !has_command {
+        let name_cat = classify_tool_category(stripped);
+        if name_cat != ToolCategory::Shell {
+            category = name_cat;
+        }
+    }
+
+    let is_noisy_title = trimmed.contains('\n')
+        || trimmed.len() > 64
+        || trimmed.starts_with("File ")
+        || trimmed.starts_with("Run ");
+
+    let canonical_name = match category {
+        ToolCategory::Read => "Read".to_string(),
+        ToolCategory::Edit => {
+            if has_write_content && !has_edit_fields {
+                "Write".to_string()
+            } else {
+                "Edit".to_string()
+            }
+        }
+        ToolCategory::Shell => {
+            if is_noisy_title
+                || stripped.eq_ignore_ascii_case("run_command")
+                || stripped.eq_ignore_ascii_case("shell")
+            {
+                "Shell".to_string()
+            } else {
+                stripped.to_string()
+            }
+        }
+        ToolCategory::Search => {
+            let lower = stripped.to_ascii_lowercase();
+            if lower.contains("glob") || lower.contains("find_by_name") {
+                "Glob".to_string()
+            } else if lower.contains("web_search") || lower.contains("search_web") {
+                "WebSearch".to_string()
+            } else if lower.contains("fetch") {
+                "WebFetch".to_string()
+            } else if lower.contains("grep") || lower.contains("search") || is_noisy_title {
+                "Grep".to_string()
+            } else {
+                stripped.to_string()
+            }
+        }
+        ToolCategory::Agent => "Agent".to_string(),
+        ToolCategory::Plan | ToolCategory::Mcp | ToolCategory::Other => {
+            if has_file_path && trimmed.starts_with("File ") {
+                if has_write_content || has_edit_fields {
+                    "Edit".to_string()
+                } else {
+                    "Read".to_string()
+                }
+            } else if stripped.is_empty() {
+                "Tool".to_string()
+            } else {
+                stripped.to_string()
+            }
+        }
+    };
+
+    (canonical_name, category, normalized_input)
+}
+
+/// Produce a clean, Claude-Code-style single-line metadata summary for
+/// `ToolCallFinished` instead of dumping 240 chars of raw stdout onto rows.
+pub(crate) fn compact_tool_summary(
+    category: ToolCategory,
+    ok: bool,
+    raw_output: Option<&str>,
+    fallback: &str,
+) -> String {
+    let trimmed = raw_output.map(str::trim).filter(|s| !s.is_empty());
+    match category {
+        ToolCategory::Shell => {
+            if let Some(out) = trimmed {
+                for line in out.lines().take(3) {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix("Command exited with code ") {
+                        let code = rest.trim_end_matches('.').trim();
+                        if code.parse::<i32>().is_ok() {
+                            return format!("exit {code}");
+                        }
+                    }
+                    if l.starts_with("Tool is running as a background task") {
+                        return "background".to_string();
+                    }
+                }
+            }
+            if ok {
+                "exit 0".to_string()
+            } else {
+                "exit 1".to_string()
+            }
+        }
+        ToolCategory::Read => {
+            if !ok {
+                return trimmed
+                    .and_then(|s| s.lines().next())
+                    .map(|l| truncate_summary(l, 80))
+                    .unwrap_or_else(|| "failed".to_string());
+            }
+            if let Some(out) = trimmed {
+                let count = out.lines().count();
+                if count > 0 {
+                    return format!("{count} {}", if count == 1 { "line" } else { "lines" });
+                }
+            }
+            "read".to_string()
+        }
+        ToolCategory::Search => {
+            if !ok {
+                return "failed".to_string();
+            }
+            if let Some(out) = trimmed {
+                let count = out.lines().filter(|l| !l.trim().is_empty()).count();
+                if count > 0 {
+                    return format!("{count} {}", if count == 1 { "line" } else { "lines" });
+                }
+            }
+            "done".to_string()
+        }
+        ToolCategory::Edit => {
+            if ok {
+                "updated".to_string()
+            } else {
+                trimmed
+                    .and_then(|s| s.lines().next())
+                    .map(|l| truncate_summary(l, 80))
+                    .unwrap_or_else(|| "failed".to_string())
+            }
+        }
+        _ => {
+            if let Some(out) = trimmed
+                && let Some(first_line) = out.lines().map(str::trim).find(|l| !l.is_empty())
+                && !first_line.starts_with('{')
+                && !first_line.starts_with('[')
+            {
+                return truncate_summary(first_line, 80);
+            }
+            if !fallback.trim().is_empty() {
+                truncate_summary(fallback, 80)
+            } else if ok {
+                "done".to_string()
+            } else {
+                "failed".to_string()
+            }
+        }
+    }
 }
 
 /// Estimate approval risk level for a tool invocation.
@@ -733,7 +1056,7 @@ pub(crate) fn classify_risk(tool: &str, command_or_path: Option<&str>) -> RiskLe
     match classify_tool_category(tool) {
         ToolCategory::Read | ToolCategory::Search | ToolCategory::Plan => RiskLevel::Low,
         ToolCategory::Shell => RiskLevel::High,
-        ToolCategory::Edit | ToolCategory::Mcp | ToolCategory::Agent => {
+        ToolCategory::Edit | ToolCategory::Mcp | ToolCategory::Agent | ToolCategory::Other => {
             if let Some(target) = command_or_path {
                 let lower = target.to_ascii_lowercase();
                 if lower.contains(".git/config") || lower.contains(".ssh") || lower.contains(".env")
@@ -1669,6 +1992,7 @@ fn detect_codex(config: &Config) -> ProviderInfo {
         version,
         detail,
         models,
+        capabilities: crate::catalog::capabilities_for_provider(EngineKind::Runtime, "codex"),
     }
 }
 
@@ -1762,6 +2086,7 @@ fn detect_claude_code(
         version,
         detail,
         models,
+        capabilities: crate::catalog::capabilities_for_provider(EngineKind::Runtime, "claude_code"),
     }
 }
 
@@ -1841,6 +2166,7 @@ fn detect_acp_provider(
             cfg.and_then(|p| p.default_model.as_deref()),
             dynamic_models,
         ),
+        capabilities: crate::catalog::capabilities_for_provider(EngineKind::Runtime, id),
     }
 }
 

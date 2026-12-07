@@ -508,6 +508,9 @@
         }}
         ontoggleterminal={() => void toggleAuxTerminal()}
         ontoggleagents={() => toggleDrawer('agents')}
+        hasAuxShell={Boolean(auxShellId)}
+        auxShellRunning={Boolean(auxShellId && isLive(app.sessionById.get(auxShellId)?.status ?? 'idle'))}
+        onfocuscall={(callId) => void streamRef?.focusToolCall(callId)}
         onopenmedia={(it) => (lightboxItem = it)}
         onreverted={(restoredPrompt) => {
           diffTick++;

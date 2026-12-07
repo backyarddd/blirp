@@ -9,7 +9,7 @@ pub mod runtime;
 
 use crate::catalog::{
     DEFAULT_OPENROUTER_BASE_URL, build_providers_overview_with_refresh,
-    builtin_models_for_provider, is_native_provider, lookup_model,
+    builtin_models_for_provider, capabilities_for_provider, is_native_provider, lookup_model,
 };
 use crate::compact::{self, CompactError};
 use crate::diff::compute_diff_default;
@@ -29,12 +29,13 @@ use crate::tools::mcp::McpManager;
 use crate::tools::{SubagentRequest, SubagentSpawner, ToolRegistry};
 use blirp_core::config::Config;
 use blirp_core::model::{
-    ApprovalDecision, AttentionItem, CrossModelReviewRequest, CrossModelReviewResponse,
-    CustomCommandItem, DiffLineKind, EffortLevel, EngineKind, Event, EventKind,
-    HarnessClientMessage, HarnessEvent, HarnessServerMessage, OutputStream, PermissionMode,
-    PromptQueueMode, ProviderQuota, ProvidersOverview, RevertCheckpointResponse, RewindRequest,
-    RewindResponse, SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile,
-    SessionMcpOverview, SessionOrigin, SessionStatus, StopReason, SwitchMode,
+    ApprovalDecision, AttentionItem, BackgroundShell, BackgroundShellStatus,
+    CrossModelReviewRequest, CrossModelReviewResponse, CustomCommandItem, DiffLineKind,
+    EffortLevel, EngineKind, Event, EventKind, HarnessClientMessage, HarnessEvent,
+    HarnessServerMessage, OutputStream, PermissionMode, PromptQueueMode, ProviderQuota,
+    ProvidersOverview, RevertCheckpointResponse, RewindRequest, RewindResponse,
+    SequencedHarnessEvent, ServerEvent, Session, SessionDiff, SessionDiffFile, SessionMcpOverview,
+    SessionOrigin, SessionStatus, StopReason, SwitchMode,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::redact;
@@ -205,6 +206,8 @@ struct SessionRuntimeState {
     active_turn_cancel: Option<CancellationToken>,
     queued: VecDeque<QueuedPrompt>,
     loops: Vec<ActiveSessionLoop>,
+    background_shells: Vec<BackgroundShell>,
+    bg_shell_cancels: HashMap<String, CancellationToken>,
     subagent_ids: Vec<String>,
     active_subagents: usize,
     next_seq: i64,
@@ -569,6 +572,8 @@ impl LiveHarnessSession {
                 active_turn_cancel: None,
                 queued: VecDeque::new(),
                 loops: Vec::new(),
+                background_shells: Vec::new(),
+                bg_shell_cancels: HashMap::new(),
                 subagent_ids: store
                     .list_child_session_ids(&session.id)
                     .unwrap_or_default(),
@@ -637,6 +642,8 @@ impl LiveHarnessSession {
                 active_turn_cancel: Some(cancel.clone()),
                 queued: VecDeque::new(),
                 loops: Vec::new(),
+                background_shells: Vec::new(),
+                bg_shell_cancels: HashMap::new(),
                 subagent_ids: store
                     .list_child_session_ids(&session.id)
                     .unwrap_or_default(),
@@ -724,6 +731,7 @@ impl LiveHarnessSession {
             entry.event,
             HarnessEvent::QueueUpdated { .. }
                 | HarnessEvent::LoopsUpdated { .. }
+                | HarnessEvent::BackgroundShellsUpdated { .. }
                 | HarnessEvent::QuotaUpdated { .. }
         );
 
@@ -850,7 +858,15 @@ impl LiveHarnessSession {
             .get_harness_board(&self.session_id)
             .unwrap_or_default();
         let pending_approvals = self.gate.pending_approvals();
-        let (events, last_seq, queued_prompts, subagent_ids, loops) = {
+        let (
+            events,
+            last_seq,
+            queued_prompts,
+            subagent_ids,
+            loops,
+            background_shells,
+            capabilities,
+        ) = {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let events: Vec<SequencedHarnessEvent> = st.snapshot_events.iter().cloned().collect();
             let last_seq = st.next_seq.saturating_sub(1);
@@ -858,7 +874,17 @@ impl LiveHarnessSession {
             let subagent_ids = st.subagent_ids.clone();
             let loops: Vec<blirp_core::model::SessionLoop> =
                 st.loops.iter().map(|l| l.info.clone()).collect();
-            (events, last_seq, queued_prompts, subagent_ids, loops)
+            let background_shells = st.background_shells.clone();
+            let capabilities = capabilities_for_provider(st.engine_kind, &st.provider_id);
+            (
+                events,
+                last_seq,
+                queued_prompts,
+                subagent_ids,
+                loops,
+                background_shells,
+                capabilities,
+            )
         };
 
         Ok(HarnessServerMessage::Snapshot {
@@ -870,6 +896,8 @@ impl LiveHarnessSession {
             queued_prompts,
             subagent_ids,
             loops,
+            background_shells,
+            capabilities,
         })
     }
 
@@ -1169,8 +1197,184 @@ impl LiveHarnessSession {
 
     fn stop(&self) {
         self.cancel_turn();
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for (_, tok) in st.bg_shell_cancels.drain() {
+                tok.cancel();
+            }
+        }
         self.session_cancel.cancel();
         self.wake.notify_waiters();
+    }
+
+    fn apply_shell_action(&self, action: crate::runtimes::ExternalShellAction) {
+        const MAX_BG_SHELLS: usize = 32;
+        const MAX_TAIL_BYTES: usize = 16 * 1024;
+        let append_tail = |buf: &mut String, chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            if !buf.is_empty() && !buf.ends_with('\n') && !chunk.starts_with('\n') {
+                buf.push('\n');
+            }
+            buf.push_str(chunk);
+            if buf.len() > MAX_TAIL_BYTES {
+                let mut start = buf.len() - MAX_TAIL_BYTES;
+                while start < buf.len() && !buf.is_char_boundary(start) {
+                    start += 1;
+                }
+                buf.drain(..start);
+            }
+        };
+
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = blirp_core::now_ms();
+        match action {
+            crate::runtimes::ExternalShellAction::Upsert {
+                id,
+                command,
+                description,
+                origin,
+                status,
+                exit_code,
+                output_chunk,
+                call_id,
+                can_kill,
+            } => {
+                if let Some(existing) = st.background_shells.iter_mut().find(|s| s.id == id) {
+                    if !command.trim().is_empty() {
+                        existing.command = command;
+                    }
+                    if description.is_some() {
+                        existing.description = description;
+                    }
+                    existing.status = status;
+                    if exit_code.is_some() {
+                        existing.exit_code = exit_code;
+                    }
+                    if status != BackgroundShellStatus::Running && existing.ended_at.is_none() {
+                        existing.ended_at = Some(now);
+                    }
+                    if let Some(chunk) = output_chunk {
+                        append_tail(&mut existing.output_tail, &chunk);
+                    }
+                    existing.can_kill = can_kill && status == BackgroundShellStatus::Running;
+                } else {
+                    let mut output_tail = String::new();
+                    if let Some(chunk) = output_chunk {
+                        append_tail(&mut output_tail, &chunk);
+                    }
+                    st.background_shells.push(BackgroundShell {
+                        id,
+                        command,
+                        description,
+                        origin,
+                        status,
+                        exit_code,
+                        started_at: now,
+                        ended_at: (status != BackgroundShellStatus::Running).then_some(now),
+                        output_tail,
+                        call_id,
+                        can_kill: can_kill && status == BackgroundShellStatus::Running,
+                    });
+                    if st.background_shells.len() > MAX_BG_SHELLS {
+                        if let Some(idx) = st
+                            .background_shells
+                            .iter()
+                            .position(|s| s.status != BackgroundShellStatus::Running)
+                        {
+                            st.background_shells.remove(idx);
+                        } else {
+                            st.background_shells.remove(0);
+                        }
+                    }
+                }
+            }
+            crate::runtimes::ExternalShellAction::AppendOutput { id, chunk } => {
+                if let Some(existing) = st.background_shells.iter_mut().find(|s| s.id == id) {
+                    append_tail(&mut existing.output_tail, &chunk);
+                } else {
+                    return;
+                }
+            }
+            crate::runtimes::ExternalShellAction::Finish {
+                id,
+                status,
+                exit_code,
+                summary,
+            } => {
+                st.bg_shell_cancels.remove(&id);
+                if let Some(existing) = st.background_shells.iter_mut().find(|s| s.id == id) {
+                    existing.status = status;
+                    if exit_code.is_some() {
+                        existing.exit_code = exit_code;
+                    }
+                    existing.ended_at = Some(now);
+                    existing.can_kill = false;
+                    if let Some(sum) = summary
+                        && !sum.trim().is_empty()
+                        && !existing.output_tail.contains(sum.trim())
+                    {
+                        append_tail(&mut existing.output_tail, &sum);
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+        let snapshot = st.background_shells.clone();
+        self.emit_locked(
+            &mut st,
+            HarnessEvent::BackgroundShellsUpdated { shells: snapshot },
+        );
+    }
+
+    fn make_external_shell_callback(self: &Arc<Self>) -> crate::runtimes::ExternalShellCallback {
+        let live = Arc::clone(self);
+        Arc::new(move |action| {
+            live.apply_shell_action(action);
+        })
+    }
+
+    fn make_bg_shell_registrar(self: &Arc<Self>) -> crate::tools::BackgroundShellRegistrar {
+        let live = Arc::clone(self);
+        Arc::new(move |shell_id, cancel| {
+            let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.bg_shell_cancels.insert(shell_id, cancel);
+        })
+    }
+
+    fn kill_background_shell(&self, shell_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tok) = st.bg_shell_cancels.remove(shell_id) {
+            tok.cancel();
+        }
+        if let Some(existing) = st.background_shells.iter_mut().find(|s| s.id == shell_id)
+            && existing.status == BackgroundShellStatus::Running
+        {
+            existing.status = BackgroundShellStatus::Killed;
+            existing.ended_at = Some(blirp_core::now_ms());
+            existing.can_kill = false;
+            let snapshot = st.background_shells.clone();
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::BackgroundShellsUpdated { shells: snapshot },
+            );
+        }
+    }
+
+    fn dismiss_background_shell(&self, shell_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = st.background_shells.len();
+        st.background_shells
+            .retain(|s| s.id != shell_id || s.status == BackgroundShellStatus::Running);
+        if st.background_shells.len() != before {
+            let snapshot = st.background_shells.clone();
+            self.emit_locked(
+                &mut st,
+                HarnessEvent::BackgroundShellsUpdated { shells: snapshot },
+            );
+        }
     }
 }
 
@@ -1529,6 +1733,10 @@ impl HarnessManager {
         let board = self.store.get_harness_board(session_id).unwrap_or_default();
         let events = load_session_events(&self.store, session_id);
         let last_seq = events.last().map_or(0, |e| e.seq);
+        let capabilities = capabilities_for_provider(
+            session.engine_kind,
+            session.provider_id.as_deref().unwrap_or_default(),
+        );
         Ok((
             HarnessServerMessage::Snapshot {
                 session,
@@ -1542,6 +1750,8 @@ impl HarnessManager {
                     .list_child_session_ids(session_id)
                     .unwrap_or_default(),
                 loops: Vec::new(),
+                background_shells: Vec::new(),
+                capabilities,
             },
             status,
         ))
@@ -1754,6 +1964,14 @@ impl HarnessManager {
             HarnessClientMessage::CancelLoop { loop_id } => {
                 self.cancel_loop(session_id, loop_id.as_deref())
             }
+            HarnessClientMessage::KillBackgroundShell { shell_id } => {
+                live.kill_background_shell(&shell_id);
+                Ok(())
+            }
+            HarnessClientMessage::DismissBackgroundShell { shell_id } => {
+                live.dismiss_background_shell(&shell_id);
+                Ok(())
+            }
         }
     }
 
@@ -1953,6 +2171,11 @@ impl HarnessManager {
 
         let mode = if from_engine == EngineKind::Native && target_engine == EngineKind::Native {
             SwitchMode::NativeIr
+        } else if from_engine == EngineKind::Runtime
+            && target_engine == EngineKind::Runtime
+            && from_provider == to_provider
+        {
+            SwitchMode::SameRuntime
         } else {
             SwitchMode::HandoffBridge
         };
@@ -2474,10 +2697,26 @@ impl HarnessManager {
                 .truncate_harness_turns_after(session_id, req.target_turn_seq)?;
             let _ = self.store.delete_harness_events(session_id);
             removed_turns = i64::try_from(removed).unwrap_or(i64::MAX);
+            // Reset CLI runtime session id so the external CLI does not retain
+            // rewound turns; seed a fresh handoff from the truncated session.
+            if session.engine_kind == EngineKind::Runtime {
+                let _ = self.store.modify_session(session_id, |s| {
+                    s.agent_session_id = None;
+                });
+            }
         }
 
         if let Some(live) = self.get_live(session_id) {
             let rebuilt = reconstruct_events_from_turns(&self.store, session_id);
+            let rewind_handoff = if req.restore_chat && session.engine_kind == EngineKind::Runtime {
+                self.store
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| build_handoff_markdown(&self.store, &s))
+            } else {
+                None
+            };
             {
                 let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.snapshot_events.clear();
@@ -2487,6 +2726,10 @@ impl HarnessManager {
                 st.ring.extend(rebuilt);
                 if st.next_seq < rebuilt_next {
                     st.next_seq = rebuilt_next;
+                }
+                if req.restore_chat && st.engine_kind == EngineKind::Runtime {
+                    st.external_session_id = None;
+                    st.pending_handoff = rewind_handoff;
                 }
             }
             live.emit(HarnessEvent::TurnRewound {
@@ -2699,6 +2942,8 @@ impl HarnessManager {
                             handoff_prefix: None,
                             steering_queue: Arc::new(Mutex::new(Vec::new())),
                             subagent_spawner: None,
+                            external_shell: None,
+                            register_bg_shell_cancel: None,
                             allowed_tools: None,
                             system_prompt_override: None,
                         },
@@ -2731,6 +2976,7 @@ impl HarnessManager {
                             blirp_home: self.paths.home().to_path_buf(),
                             steer: None,
                             external_subagent: None,
+                            external_shell: None,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -3242,6 +3488,8 @@ impl HarnessManager {
                                     handoff_prefix,
                                     steering_queue: live.steering_queue.clone(),
                                     subagent_spawner: Some(spawner),
+                                    external_shell: Some(live.make_external_shell_callback()),
+                                    register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
                                     allowed_tools: None,
                                     system_prompt_override: None,
                                 },
@@ -3289,6 +3537,7 @@ impl HarnessManager {
                                     blirp_home: mgr.paths.home().to_path_buf(),
                                     steer: Some(live.runtime_steer.clone()),
                                     external_subagent: Some(external_subagent),
+                                    external_shell: Some(live.make_external_shell_callback()),
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -3838,6 +4087,12 @@ impl HarnessManager {
                                             handoff_prefix: None,
                                             steering_queue: child_live.steering_queue.clone(),
                                             subagent_spawner: nested_spawner,
+                                            external_shell: Some(
+                                                child_live.make_external_shell_callback(),
+                                            ),
+                                            register_bg_shell_cancel: Some(
+                                                child_live.make_bg_shell_registrar(),
+                                            ),
                                             allowed_tools,
                                             system_prompt_override,
                                         },
@@ -3879,6 +4134,9 @@ impl HarnessManager {
                                             blirp_home: mgr.paths.home().to_path_buf(),
                                             steer: Some(child_live.runtime_steer.clone()),
                                             external_subagent: ext_cb,
+                                            external_shell: Some(
+                                                child_live.make_external_shell_callback(),
+                                            ),
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -4075,7 +4333,8 @@ impl HarnessManager {
                         let provider = parent_session
                             .provider_id
                             .clone()
-                            .unwrap_or_else(|| "claude_code".into());
+                            .filter(|p| !p.trim().is_empty())
+                            .unwrap_or_else(|| "runtime".into());
                         let eff_model = model_id
                             .filter(|m| !m.trim().is_empty())
                             .or_else(|| parent_session.model_id.clone());

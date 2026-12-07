@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, HarnessEvent, OutputStream, PendingApproval, PermissionMode, ProviderQuota,
-    StopReason, ToolCategory,
+    ApprovalDecision, BoardItem, BoardStatus, HarnessEvent, OutputStream, PendingApproval,
+    PermissionMode, ProviderQuota, SessionStatus, StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -19,14 +19,15 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
-    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
-    format_prompt_with_attachments, resolve_runtime_image_attachment, spawn_runtime_stdio,
-    spawn_stderr_drain, truncate_summary, write_json_line,
+    ApprovalResponder, ExternalSubagentAction, ExternalSubagentCallback, RuntimeChild,
+    RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue, RuntimeTurnRequest, RuntimeTurnResult,
+    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    resolve_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Mutable per-turn parser state for streaming Codex notifications.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CodexStreamState {
     pub final_text: String,
     pub streamed_text: bool,
@@ -36,6 +37,18 @@ pub struct CodexStreamState {
     pub main_thread_id: Option<String>,
     pub active_turn_id: Option<String>,
     pub collab_call_by_thread: HashMap<String, String>,
+    pub active_subagents: HashSet<String>,
+    pub pending_subagent_actions: Vec<ExternalSubagentAction>,
+}
+
+impl std::fmt::Debug for CodexStreamState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexStreamState")
+            .field("main_thread_id", &self.main_thread_id)
+            .field("active_turn_id", &self.active_turn_id)
+            .field("active_subagents", &self.active_subagents.len())
+            .finish()
+    }
 }
 
 /// Result of parsing a single Codex JSON-RPC notification.
@@ -341,6 +354,15 @@ pub fn parse_codex_notification(
                 if let Some(delta) = extract_delta_text(params)
                     && !delta.is_empty()
                 {
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Event {
+                            call_id: call_id.clone(),
+                            event: HarnessEvent::TextDelta {
+                                turn_id: turn_id.to_string(),
+                                text: delta.to_string(),
+                            },
+                        });
                     events.push(HarnessEvent::SubagentEvent {
                         call_id,
                         kind: "text".to_string(),
@@ -599,6 +621,43 @@ pub fn parse_codex_notification(
                             }
                         });
                     state.tool_starts.insert(call_id.clone(), Instant::now());
+                    if state.active_subagents.insert(call_id.clone()) {
+                        let desc = item
+                            .get("description")
+                            .or_else(|| item.get("role"))
+                            .or_else(|| item.get("agentType"))
+                            .or_else(|| item.get("tool"))
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name)
+                            .to_string();
+                        let agent_type = item
+                            .get("agentType")
+                            .or_else(|| item.get("role"))
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("general")
+                            .to_string();
+                        let prompt = item
+                            .get("prompt")
+                            .or_else(|| item.pointer("/arguments/prompt"))
+                            .or_else(|| item.pointer("/input/prompt"))
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_string();
+                        state
+                            .pending_subagent_actions
+                            .push(ExternalSubagentAction::Start {
+                                call_id: call_id.clone(),
+                                description: desc,
+                                agent_type,
+                                prompt,
+                                model_id: None,
+                            });
+                    }
                     events.push(HarnessEvent::ToolCallStarted {
                         turn_id: turn_id.to_string(),
                         call_id: call_id.clone(),
@@ -760,6 +819,26 @@ pub fn parse_codex_notification(
                     if matches!(item_type, "fileChange" | "file_change") && ok {
                         emit_codex_file_diffs(turn_id, &call_id, item, &mut events);
                     }
+                    if matches!(item_type, "collabAgentToolCall" | "collab_agent_tool_call")
+                        && state.active_subagents.remove(&call_id)
+                    {
+                        let status = if !ok {
+                            SessionStatus::Failed
+                        } else if matches!(status_str, "cancelled" | "declined") {
+                            SessionStatus::Detached
+                        } else {
+                            SessionStatus::Completed
+                        };
+                        state
+                            .pending_subagent_actions
+                            .push(ExternalSubagentAction::Finish {
+                                call_id: call_id.clone(),
+                                status,
+                                summary: collab_output.map(|s| truncate_summary(s, 16_000)),
+                                tokens_used: None,
+                                tool_uses: None,
+                            });
+                    }
                     events.push(HarnessEvent::ToolCallFinished {
                         turn_id: turn_id.to_string(),
                         call_id,
@@ -769,6 +848,51 @@ pub fn parse_codex_notification(
                     });
                 }
                 _ => {}
+            }
+        }
+        "turn/plan/updated" | "plan/updated" => {
+            if let Some(plan) = params
+                .get("plan")
+                .or_else(|| params.get("steps"))
+                .and_then(JsonValue::as_array)
+            {
+                let items: Vec<BoardItem> = plan
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, step)| {
+                        let title = step
+                            .get("step")
+                            .or_else(|| step.get("content"))
+                            .or_else(|| step.get("title"))
+                            .and_then(JsonValue::as_str)?
+                            .trim()
+                            .to_string();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let id = step
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("plan-{}", idx + 1));
+                        let status = match step
+                            .get("status")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("pending")
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "completed" | "done" => BoardStatus::Done,
+                            "in_progress" | "inprogress" | "in-progress" => BoardStatus::InProgress,
+                            "blocked" => BoardStatus::Blocked,
+                            _ => BoardStatus::Pending,
+                        };
+                        Some(BoardItem { id, title, status })
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    events.push(HarnessEvent::BoardUpdated { items });
+                }
             }
         }
         "thread/tokenUsage/updated" | "tokenUsage" | "turn/tokenUsage" => {
@@ -1084,6 +1208,43 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+fn flush_codex_subagent_actions(
+    cb: Option<&ExternalSubagentCallback>,
+    state: &mut CodexStreamState,
+) {
+    if let Some(cb) = cb {
+        for action in state.pending_subagent_actions.drain(..) {
+            cb(action);
+        }
+    } else {
+        state.pending_subagent_actions.clear();
+    }
+}
+
+fn finalize_open_codex_subagents(
+    cb: Option<&ExternalSubagentCallback>,
+    state: &mut CodexStreamState,
+    interrupted: bool,
+) {
+    let open: Vec<String> = state.active_subagents.drain().collect();
+    for call_id in open {
+        state
+            .pending_subagent_actions
+            .push(ExternalSubagentAction::Finish {
+                call_id,
+                status: if interrupted {
+                    SessionStatus::Detached
+                } else {
+                    SessionStatus::Completed
+                },
+                summary: None,
+                tokens_used: None,
+                tool_uses: None,
+            });
+    }
+    flush_codex_subagent_actions(cb, state);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cancel_codex_turn(
     turn_id: &str,
@@ -1093,7 +1254,9 @@ async fn cancel_codex_turn(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     child: &mut RuntimeChild,
     stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    tx: &UnboundedSender<HarnessEvent>,
     state: &mut CodexStreamState,
+    external_subagent: Option<&ExternalSubagentCallback>,
 ) -> Result<RuntimeTurnResult, RuntimeError> {
     let rpc_id = *next_rpc_id;
     *next_rpc_id += 1;
@@ -1120,6 +1283,10 @@ async fn cancel_codex_turn(
             {
                 let params = msg.get("params").unwrap_or(&JsonValue::Null);
                 let parsed = parse_codex_notification(turn_id, m, params, state);
+                for ev in parsed.events {
+                    let _ = tx.send(ev);
+                }
+                flush_codex_subagent_actions(external_subagent, state);
                 if parsed.turn_completed.is_some() {
                     break;
                 }
@@ -1127,6 +1294,7 @@ async fn cancel_codex_turn(
         }
     })
     .await;
+    finalize_open_codex_subagents(external_subagent, state, true);
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(400)).await;
     if let Some(handle) = stderr_task.take() {
@@ -1161,7 +1329,7 @@ async fn handle_server_request(
     msg: &JsonValue,
     method: &str,
     stdin: &mut tokio::process::ChildStdin,
-    tx: &UnboundedSender<HarnessEvent>,
+    _tx: &UnboundedSender<HarnessEvent>,
     approve: &Arc<ApprovalResponder>,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
@@ -1170,10 +1338,6 @@ async fn handle_server_request(
 
     if is_approval_method(method) {
         let pending = parse_codex_approval_request(&id, method, params);
-        let request_id = pending.request_id.clone();
-        let _ = tx.send(HarnessEvent::ApprovalRequested {
-            approval: pending.clone(),
-        });
 
         let fut = (approve)(pending);
         let (decision, _message) = tokio::select! {
@@ -1184,10 +1348,6 @@ async fn handle_server_request(
             decision = fut => decision,
         };
 
-        let _ = tx.send(HarnessEvent::ApprovalResolved {
-            request_id,
-            decision,
-        });
         let reply = build_codex_approval_response(&id, decision);
         write_json_line(stdin, &reply).await?;
     } else {
@@ -1594,7 +1754,9 @@ pub async fn run_turn(
                 &mut lines,
                 &mut child,
                 &mut stderr_task,
+                &tx,
                 &mut state,
+                req.external_subagent.as_ref(),
             )
             .await;
         }
@@ -1623,7 +1785,9 @@ pub async fn run_turn(
                     &mut lines,
                     &mut child,
                     &mut stderr_task,
+                    &tx,
                     &mut state,
+                    req.external_subagent.as_ref(),
                 )
                 .await;
             }
@@ -1753,7 +1917,9 @@ pub async fn run_turn(
                         &mut lines,
                         &mut child,
                         &mut stderr_task,
+                        &tx,
                         &mut state,
+                        req.external_subagent.as_ref(),
                     )
                     .await;
                 }
@@ -1774,6 +1940,7 @@ pub async fn run_turn(
             for ev in parsed.events {
                 let _ = tx.send(ev);
             }
+            flush_codex_subagent_actions(req.external_subagent.as_ref(), &mut state);
             if parsed.turn_completed.is_some() {
                 let is_ignored = parsed
                     .completed_turn_id
@@ -1889,6 +2056,11 @@ pub async fn run_turn(
         }
     }
 
+    finalize_open_codex_subagents(
+        req.external_subagent.as_ref(),
+        &mut state,
+        matches!(turn_outcome, Some(Err(_)) | None),
+    );
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(500)).await;
     if let Some(handle) = stderr_task.take() {

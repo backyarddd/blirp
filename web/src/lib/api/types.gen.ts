@@ -1330,7 +1330,7 @@ export type ProviderKind = "native_api" | "runtime_subscription" | "acp_runtime"
 
 export type ProviderAuthSource = "none" | "secret" | "env" | "oauth" | "cli";
 
-export type ToolCategory = "read" | "edit" | "shell" | "search" | "mcp" | "agent" | "plan";
+export type ToolCategory = "read" | "edit" | "shell" | "search" | "mcp" | "agent" | "plan" | "other";
 
 export type OutputStream = "stdout" | "stderr";
 
@@ -1338,9 +1338,19 @@ export type RiskLevel = "low" | "medium" | "high";
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "allow_project" | "deny";
 
-export type SwitchMode = "native_ir" | "handoff_bridge";
+export type SwitchMode = "native_ir" | "same_runtime" | "handoff_bridge";
 
 export type StopReason = "end_turn" | "max_tokens" | "cancelled" | "error";
+
+export type SteerCapability = "inject" | "interrupt" | "none";
+
+export type BackgroundShellStatus = "running" | "completed" | "failed" | "killed";
+
+export type BackgroundShellOrigin = "native" | "claude" | "acp" | "codex" | "terminal";
+
+export type EngineCapabilities = { steer_mode: SteerCapability, supports_effort: boolean, supports_cost_usd: boolean, supports_code_rewind: boolean, supports_ask_user: boolean, supports_background_shells: boolean, supports_subagent_control: boolean, supports_native_compact: boolean, supported_permission_modes: Array<PermissionMode>, };
+
+export type BackgroundShell = { id: string, command: string, description?: string, origin: BackgroundShellOrigin, status: BackgroundShellStatus, exit_code?: number, started_at: number, ended_at?: number, output_tail: string, call_id?: string, can_kill: boolean, };
 
 export type DiffLineKind = "context" | "added" | "removed";
 
@@ -1356,7 +1366,7 @@ export type ProviderInfo = { id: string, display_name: string, kind: ProviderKin
 /**
  * Masked secret hint (e.g. `sk-a…4f9a`) or CLI login account note.
  */
-auth_hint: string | null, base_url: string | null, supports_oauth: boolean, version: string | null, detail: string | null, models: Array<ModelSpec>, };
+auth_hint: string | null, base_url: string | null, supports_oauth: boolean, version: string | null, detail: string | null, models: Array<ModelSpec>, capabilities: EngineCapabilities, };
 
 export type McpServerStatus = { name: string, enabled: boolean, transport: McpTransport, connected: boolean, tool_count: number, error: string | null, };
 
@@ -1407,7 +1417,7 @@ export type RevertCheckpointResponse = { checkpoint_id: string, path: string, re
 /**
  * Structured live event emitted by both `NativeEngine` and `RuntimeEngine`.
  */
-export type HarnessEvent = { "type": "user_message", turn_id: string, turn_seq: number | null, text: string, attachments: Array<string>, } | { "type": "turn_started", turn_id: string, provider_id: string, model_id: string, effort: EffortLevel, } | { "type": "thinking_delta", turn_id: string, text: string, } | { "type": "thinking_done", turn_id: string, duration_ms: number, } | { "type": "text_delta", turn_id: string, text: string, } | { "type": "tool_call_started", turn_id: string, call_id: string, name: string, category: ToolCategory, input_preview: JsonValue, } | { "type": "tool_output_delta", turn_id: string, call_id: string, stream: OutputStream, chunk: string, } | { "type": "file_diff", turn_id: string, call_id: string, path: string, hunks: Array<DiffHunk>, checkpoint_id: string, lines_added: number, lines_removed: number, } | { "type": "tool_call_finished", turn_id: string, call_id: string, ok: boolean, duration_ms: number, summary: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", request_id: string, decision: ApprovalDecision, } | { "type": "usage_updated", turn_id: string, tokens_in: number, tokens_out: number, cache_read: number, cache_write: number, context_used: number, context_limit: number, cost_usd: number, } | { "type": "board_updated", items: Array<BoardItem>, } | { "type": "queue_updated", queued_prompts: Array<string>, } | { "type": "loops_updated", loops: Array<SessionLoop>, } | { "type": "hook_executed", event: string, tool?: string | null, command: string, blocked: boolean, output?: string | null, duration_ms: number, } | { "type": "subagent_spawned", child_session_id: string, role: string, status: SessionStatus, call_id?: string | null, description?: string, agent_type?: string, model_id?: string, tokens_used?: number, tool_uses?: number, summary?: string, started_at?: number, ended_at?: number, } | { "type": "subagent_event", call_id: string, kind: string, text: string, tool_name?: string | null, ok?: boolean | null, } | { "type": "quota_updated", quota: ProviderQuota, } | { "type": "model_switched", from_provider: string, from_model: string, to_provider: string, to_model: string, mode: SwitchMode, to_context_limit: number, } | { "type": "permission_mode_changed", mode: PermissionMode, } | { "type": "effort_changed", effort: EffortLevel, } | { "type": "compacted", before_tokens: number, after_tokens: number, summary_preview: string, } | { "type": "turn_rewound", target_turn_seq: number, restored_files: Array<string>, removed_turns: number, } | { "type": "turn_finished", turn_id: string, stop_reason: StopReason, duration_ms: number, } | { "type": "error", code: string, message: string, retryable: boolean, };
+export type HarnessEvent = { "type": "user_message", turn_id: string, turn_seq: number | null, text: string, attachments: Array<string>, } | { "type": "turn_started", turn_id: string, provider_id: string, model_id: string, effort: EffortLevel, } | { "type": "thinking_delta", turn_id: string, text: string, } | { "type": "thinking_done", turn_id: string, duration_ms: number, } | { "type": "text_delta", turn_id: string, text: string, } | { "type": "tool_call_started", turn_id: string, call_id: string, name: string, category: ToolCategory, input_preview: JsonValue, } | { "type": "tool_output_delta", turn_id: string, call_id: string, stream: OutputStream, chunk: string, } | { "type": "file_diff", turn_id: string, call_id: string, path: string, hunks: Array<DiffHunk>, checkpoint_id: string, lines_added: number, lines_removed: number, } | { "type": "tool_call_finished", turn_id: string, call_id: string, ok: boolean, duration_ms: number, summary: string, } | { "type": "approval_requested", approval: PendingApproval, } | { "type": "approval_resolved", request_id: string, decision: ApprovalDecision, } | { "type": "usage_updated", turn_id: string, tokens_in: number, tokens_out: number, cache_read: number, cache_write: number, context_used: number, context_limit: number, cost_usd: number, } | { "type": "board_updated", items: Array<BoardItem>, } | { "type": "queue_updated", queued_prompts: Array<string>, } | { "type": "loops_updated", loops: Array<SessionLoop>, } | { "type": "background_shells_updated", shells: Array<BackgroundShell>, } | { "type": "hook_executed", event: string, tool?: string | null, command: string, blocked: boolean, output?: string | null, duration_ms: number, } | { "type": "subagent_spawned", child_session_id: string, role: string, status: SessionStatus, call_id?: string | null, description?: string, agent_type?: string, model_id?: string, tokens_used?: number, tool_uses?: number, summary?: string, started_at?: number, ended_at?: number, } | { "type": "subagent_event", call_id: string, kind: string, text: string, tool_name?: string | null, ok?: boolean | null, } | { "type": "quota_updated", quota: ProviderQuota, } | { "type": "model_switched", from_provider: string, from_model: string, to_provider: string, to_model: string, mode: SwitchMode, to_context_limit: number, } | { "type": "permission_mode_changed", mode: PermissionMode, } | { "type": "effort_changed", effort: EffortLevel, } | { "type": "compacted", before_tokens: number, after_tokens: number, summary_preview: string, } | { "type": "turn_rewound", target_turn_seq: number, restored_files: Array<string>, removed_turns: number, } | { "type": "turn_finished", turn_id: string, stop_reason: StopReason, duration_ms: number, } | { "type": "error", code: string, message: string, retryable: boolean, };
 
 /**
  * Sequenced harness event envelope transmitted on `/api/sessions/:id/ws`.
@@ -1417,12 +1427,12 @@ export type SequencedHarnessEvent = { session_id?: string, seq: number, ts: numb
 /**
  * Frames sent by the server on `/api/sessions/:id/ws`.
  */
-export type HarnessServerMessage = { "type": "snapshot", session: Session, board: Array<BoardItem>, pending_approvals: Array<PendingApproval>, events: Array<SequencedHarnessEvent>, last_seq: number, queued_prompts: Array<string>, subagent_ids: Array<string>, loops: Array<SessionLoop>, } | { "type": "replay", events: Array<SequencedHarnessEvent>, last_seq: number, } | { "type": "event", entry: SequencedHarnessEvent, } | { "type": "readonly" } | { "type": "lag_reset" } | { "type": "exit", status: SessionStatus, };
+export type HarnessServerMessage = { "type": "snapshot", session: Session, board: Array<BoardItem>, pending_approvals: Array<PendingApproval>, events: Array<SequencedHarnessEvent>, last_seq: number, queued_prompts: Array<string>, subagent_ids: Array<string>, loops: Array<SessionLoop>, background_shells: Array<BackgroundShell>, capabilities: EngineCapabilities, } | { "type": "replay", events: Array<SequencedHarnessEvent>, last_seq: number, } | { "type": "event", entry: SequencedHarnessEvent, } | { "type": "readonly" } | { "type": "lag_reset" } | { "type": "exit", status: SessionStatus, };
 
 /**
  * Frames accepted from clients on `/api/sessions/:id/ws`.
  */
-export type HarnessClientMessage = { "type": "send_prompt", text: string, attachments: Array<string>, mode: PromptQueueMode, } | { "type": "cancel_turn" } | { "type": "approve", request_id: string, decision: ApprovalDecision, message: string | null, } | { "type": "switch_model", provider_id: string, model_id: string, } | { "type": "set_effort", effort: EffortLevel, } | { "type": "set_permission_mode", mode: PermissionMode, } | { "type": "compact", focus: string | null, } | { "type": "remove_queued_prompt", index: number, } | { "type": "steer_queued_prompt", index: number, } | { "type": "cancel_subagent", subagent_id: string, } | { "type": "send_subagent_message", subagent_id: string, text: string, } | { "type": "create_loop", interval_secs: number | null, prompt: string, } | { "type": "cancel_loop", loop_id: string | null, };
+export type HarnessClientMessage = { "type": "send_prompt", text: string, attachments: Array<string>, mode: PromptQueueMode, } | { "type": "cancel_turn" } | { "type": "approve", request_id: string, decision: ApprovalDecision, message: string | null, } | { "type": "switch_model", provider_id: string, model_id: string, } | { "type": "set_effort", effort: EffortLevel, } | { "type": "set_permission_mode", mode: PermissionMode, } | { "type": "compact", focus: string | null, } | { "type": "remove_queued_prompt", index: number, } | { "type": "steer_queued_prompt", index: number, } | { "type": "cancel_subagent", subagent_id: string, } | { "type": "send_subagent_message", subagent_id: string, text: string, } | { "type": "create_loop", interval_secs: number | null, prompt: string, } | { "type": "cancel_loop", loop_id: string | null, } | { "type": "kill_background_shell", shell_id: string, } | { "type": "dismiss_background_shell", shell_id: string, };
 
 export type SessionLoop = { id: string, interval_secs: number, prompt: string, created_at: number, next_run_at: number, expires_at: number, run_count: number, };
 

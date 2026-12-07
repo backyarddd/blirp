@@ -375,12 +375,21 @@
       {#if showHeaderQuota && quotaLabel}
         <Gauge size={12} aria-hidden="true" />
         <span class="num">{quotaLabel}</span>
-        <span class="sep" aria-hidden="true">·</span>
+        {#if stream.capabilities?.supports_cost_usd !== false || stream.costUsd > 0 || (stream.isWorking && turnElapsed)}
+          <span class="sep" aria-hidden="true">·</span>
+        {/if}
       {/if}
-      <span class="num">{formatCost(stream.costUsd)}</span>
-      {#if stream.isWorking && turnElapsed}
-        <span class="sep" aria-hidden="true">·</span>
+      {#if stream.capabilities?.supports_cost_usd !== false || stream.costUsd > 0}
+        <span class="num">{formatCost(stream.costUsd)}</span>
+        {#if stream.isWorking && turnElapsed}
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="num working-time">{turnElapsed}</span>
+        {/if}
+      {:else if stream.isWorking && turnElapsed}
         <span class="num working-time">{turnElapsed}</span>
+      {:else if !showHeaderQuota}
+        <Gauge size={12} aria-hidden="true" />
+        <span class="num">Usage</span>
       {/if}
     </button>
 

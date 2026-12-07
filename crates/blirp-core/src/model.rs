@@ -274,6 +274,7 @@ str_enum!(ToolCategory {
     Mcp = "mcp",
     Agent = "agent",
     Plan = "plan",
+    Other = "other",
 });
 
 str_enum!(OutputStream {
@@ -296,7 +297,29 @@ str_enum!(ApprovalDecision {
 
 str_enum!(SwitchMode {
     NativeIr = "native_ir",
+    SameRuntime = "same_runtime",
     HandoffBridge = "handoff_bridge",
+});
+
+str_enum!(SteerCapability {
+    Inject = "inject",
+    Interrupt = "interrupt",
+    None = "none",
+});
+
+str_enum!(BackgroundShellStatus {
+    Running = "running",
+    Completed = "completed",
+    Failed = "failed",
+    Killed = "killed",
+});
+
+str_enum!(BackgroundShellOrigin {
+    Native = "native",
+    Claude = "claude",
+    Acp = "acp",
+    Codex = "codex",
+    Terminal = "terminal",
 });
 
 str_enum!(StopReason {
@@ -2050,6 +2073,60 @@ pub struct ModelSpec {
     pub effort_levels: Vec<EffortLevel>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EngineCapabilities {
+    pub steer_mode: SteerCapability,
+    pub supports_effort: bool,
+    pub supports_cost_usd: bool,
+    pub supports_code_rewind: bool,
+    pub supports_ask_user: bool,
+    pub supports_background_shells: bool,
+    pub supports_subagent_control: bool,
+    pub supports_native_compact: bool,
+    pub supported_permission_modes: Vec<PermissionMode>,
+}
+
+impl Default for EngineCapabilities {
+    fn default() -> Self {
+        Self {
+            steer_mode: SteerCapability::Inject,
+            supports_effort: true,
+            supports_cost_usd: true,
+            supports_code_rewind: true,
+            supports_ask_user: true,
+            supports_background_shells: true,
+            supports_subagent_control: true,
+            supports_native_compact: true,
+            supported_permission_modes: PermissionMode::ALL.to_vec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BackgroundShell {
+    pub id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    pub origin: BackgroundShellOrigin,
+    pub status: BackgroundShellStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub exit_code: Option<i32>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ended_at: Option<i64>,
+    #[serde(default)]
+    pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub can_kill: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ProviderInfo {
     pub id: String,
@@ -2066,6 +2143,8 @@ pub struct ProviderInfo {
     pub version: Option<String>,
     pub detail: Option<String>,
     pub models: Vec<ModelSpec>,
+    #[serde(default)]
+    pub capabilities: EngineCapabilities,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2295,6 +2374,9 @@ pub enum HarnessEvent {
     LoopsUpdated {
         loops: Vec<SessionLoop>,
     },
+    BackgroundShellsUpdated {
+        shells: Vec<BackgroundShell>,
+    },
     HookExecuted {
         event: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2410,6 +2492,10 @@ pub enum HarnessServerMessage {
         subagent_ids: Vec<String>,
         #[serde(default)]
         loops: Vec<SessionLoop>,
+        #[serde(default)]
+        background_shells: Vec<BackgroundShell>,
+        #[serde(default)]
+        capabilities: EngineCapabilities,
     },
     Replay {
         events: Vec<SequencedHarnessEvent>,
@@ -2478,6 +2564,12 @@ pub enum HarnessClientMessage {
     CancelLoop {
         #[serde(default)]
         loop_id: Option<String>,
+    },
+    KillBackgroundShell {
+        shell_id: String,
+    },
+    DismissBackgroundShell {
+        shell_id: String,
     },
 }
 
@@ -2748,6 +2840,7 @@ mod tests {
             ServerEvent, WindowsPty, TerminalServerMessage, TerminalClientMessage,
             EngineKind, EffortLevel, PermissionMode, ProviderKind, ProviderAuthSource,
             ToolCategory, OutputStream, RiskLevel, ApprovalDecision, SwitchMode, StopReason,
+            SteerCapability, BackgroundShellStatus, BackgroundShellOrigin, EngineCapabilities, BackgroundShell,
             DiffLineKind, BoardStatus, PromptQueueMode, ModelPricing, ModelSpec, ProviderInfo,
             McpServerStatus, McpToolInfo, SessionMcpServer, SessionMcpOverview,
             ProvidersOverview, SetProviderSecret, OAuthStartResponse,

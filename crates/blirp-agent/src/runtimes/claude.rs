@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, CustomCommandItem, EffortLevel, HarnessEvent, OutputStream, PendingApproval,
-    PermissionMode, ProviderQuota, SessionStatus, StopReason,
+    ApprovalDecision, BackgroundShellOrigin, BackgroundShellStatus, BoardItem, BoardStatus,
+    CustomCommandItem, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
+    ProviderQuota, SessionStatus, StopReason,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -22,11 +23,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, ExternalSubagentAction, ExternalSubagentCallback, RuntimeChild,
-    RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, format_prompt_with_attachments,
-    load_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
-    write_json_line,
+    ApprovalResponder, ExternalShellAction, ExternalShellCallback, ExternalSubagentAction,
+    ExternalSubagentCallback, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
+    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
+    format_prompt_with_attachments, load_runtime_image_attachment, spawn_runtime_stdio,
+    spawn_stderr_drain, truncate_summary, write_json_line,
 };
 
 /// Captured Edit/Write/MultiEdit tool input so we can emit a syntax-highlighted
@@ -93,6 +94,10 @@ pub struct ClaudeStreamState {
     pub task_id_to_call_id: HashMap<String, String>,
     pub non_subagent_tools: HashSet<String>,
     pub ignored_task_ids: HashSet<String>,
+    /// Captured shell commands/descriptions from `Bash`/`PowerShell` `tool_use` blocks.
+    pub shell_commands: HashMap<String, (String, Option<String>)>,
+    /// Background shell tasks tracked from Claude `system:task_*` frames (`local_bash`, etc.).
+    pub tracked_shell_tasks: HashSet<String>,
 }
 
 fn initial_context_limit(model_id: Option<&str>) -> i64 {
@@ -120,6 +125,7 @@ pub struct ClaudeControlRequest {
 pub struct ClaudeParsedLine {
     pub events: Vec<HarnessEvent>,
     pub subagent_actions: Vec<ExternalSubagentAction>,
+    pub shell_actions: Vec<ExternalShellAction>,
     pub control_request: Option<ClaudeControlRequest>,
     /// `Some(Ok(()))` on normal `result` frame, `Some(Err(msg))` on `is_error: true`.
     pub turn_completed: Option<Result<(), String>>,
@@ -321,17 +327,58 @@ pub fn build_claude_control_response(
     match decision {
         ApprovalDecision::AllowOnce
         | ApprovalDecision::AllowSession
-        | ApprovalDecision::AllowProject => json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success",
-                "request_id": request_id,
-                "response": {
-                    "behavior": "allow",
-                    "updatedInput": original_input,
+        | ApprovalDecision::AllowProject => {
+            let mut updated_input = original_input.clone();
+            if let Some(ans_text) = message.map(str::trim).filter(|m| !m.is_empty())
+                && let Some(obj) = updated_input.as_object_mut()
+                && let Some(questions) = obj.get("questions").and_then(JsonValue::as_array).cloned()
+            {
+                // Populate `answers` map expected by Claude Code's `AskUserQuestion` tool.
+                let mut answers = serde_json::Map::new();
+                if questions.len() == 1 {
+                    if let Some(q_text) = questions[0].get("question").and_then(JsonValue::as_str) {
+                        answers.insert(q_text.to_string(), JsonValue::String(ans_text.to_string()));
+                    }
+                } else {
+                    for q in &questions {
+                        let Some(q_text) = q.get("question").and_then(JsonValue::as_str) else {
+                            continue;
+                        };
+                        let header = q.get("header").and_then(JsonValue::as_str);
+                        let matched = ans_text.lines().find_map(|line| {
+                            let l = line.trim().trim_start_matches('-').trim();
+                            if let Some(rest) = l.strip_prefix(q_text) {
+                                return rest.trim_start_matches(':').trim().to_string().into();
+                            }
+                            if let Some(h) = header
+                                && let Some(rest) = l.strip_prefix(h)
+                            {
+                                return rest.trim_start_matches(':').trim().to_string().into();
+                            }
+                            None
+                        });
+                        answers.insert(
+                            q_text.to_string(),
+                            JsonValue::String(matched.unwrap_or_else(|| ans_text.to_string())),
+                        );
+                    }
+                }
+                if !answers.is_empty() {
+                    obj.insert("answers".to_string(), JsonValue::Object(answers));
                 }
             }
-        }),
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": {
+                        "behavior": "allow",
+                        "updatedInput": updated_input,
+                    }
+                }
+            })
+        }
         ApprovalDecision::Deny => {
             let deny_msg = message
                 .filter(|m| !m.trim().is_empty())
@@ -913,6 +960,14 @@ fn dispatch_subagent_actions(
     }
 }
 
+fn dispatch_shell_actions(cb: Option<&ExternalShellCallback>, actions: Vec<ExternalShellAction>) {
+    if let Some(cb) = cb {
+        for action in actions {
+            cb(action);
+        }
+    }
+}
+
 /// Parse a single NDJSON line from Claude Code stdout into `HarnessEvent`s,
 /// external subagent lifecycle actions, optional `control_request`, and
 /// optional turn completion signal.
@@ -926,6 +981,7 @@ pub fn parse_claude_line(
 
     let mut events = Vec::new();
     let mut subagent_actions = Vec::new();
+    let mut shell_actions = Vec::new();
     let mut control_request = None;
     let mut turn_completed = None;
 
@@ -956,6 +1012,7 @@ pub fn parse_claude_line(
         return Ok(ClaudeParsedLine {
             events,
             subagent_actions,
+            shell_actions,
             control_request,
             turn_completed,
         });
@@ -1016,13 +1073,114 @@ pub fn parse_claude_line(
                     .get("task_id")
                     .and_then(JsonValue::as_str)
                     .filter(|s| !s.is_empty());
-                if !task_id.is_some_and(|tid| state.ignored_task_ids.contains(tid)) {
-                    let task_type_raw = val.get("task_type").and_then(JsonValue::as_str);
-                    let explicit_call_id = parent_tool_use_id.or_else(|| {
-                        val.get("tool_use_id")
+                let task_type_raw = val.get("task_type").and_then(JsonValue::as_str);
+                let explicit_call_id = parent_tool_use_id.or_else(|| {
+                    val.get("tool_use_id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+                let is_shell_task = task_type_raw.is_some_and(is_non_subagent_task_type)
+                    || explicit_call_id.is_some_and(|cid| state.non_subagent_tools.contains(cid))
+                    || task_id.is_some_and(|tid| state.tracked_shell_tasks.contains(tid));
+
+                if is_shell_task {
+                    if let Some(tid) = task_id {
+                        state.ignored_task_ids.insert(tid.to_string());
+                        let shell_id = tid.to_string();
+                        let desc = val
+                            .get("description")
                             .and_then(JsonValue::as_str)
-                            .filter(|s| !s.is_empty())
-                    });
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let (cmd, tool_desc) = explicit_call_id
+                            .and_then(|cid| state.shell_commands.get(cid).cloned())
+                            .unwrap_or_else(|| {
+                                (
+                                    desc.clone()
+                                        .or_else(|| task_type_raw.map(str::to_string))
+                                        .unwrap_or_else(|| shell_id.clone()),
+                                    None,
+                                )
+                            });
+                        let effective_desc = desc.or(tool_desc);
+                        match subtype {
+                            Some("task_started") => {
+                                state.tracked_shell_tasks.insert(shell_id.clone());
+                                shell_actions.push(ExternalShellAction::Upsert {
+                                    id: shell_id,
+                                    command: cmd,
+                                    description: effective_desc,
+                                    origin: BackgroundShellOrigin::Claude,
+                                    status: BackgroundShellStatus::Running,
+                                    exit_code: None,
+                                    output_chunk: None,
+                                    call_id: explicit_call_id.map(str::to_string),
+                                    can_kill: false,
+                                });
+                            }
+                            Some("task_progress") => {
+                                state.tracked_shell_tasks.insert(shell_id.clone());
+                                let chunk = ["output", "summary", "message"].iter().find_map(|k| {
+                                    val.get(*k)
+                                        .and_then(JsonValue::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                });
+                                if let Some(c) = chunk {
+                                    shell_actions.push(ExternalShellAction::AppendOutput {
+                                        id: shell_id,
+                                        chunk: c,
+                                    });
+                                }
+                            }
+                            Some("task_notification") => {
+                                let status = match val
+                                    .get("status")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("completed")
+                                    .to_ascii_lowercase()
+                                    .as_str()
+                                {
+                                    "failed" | "error" => BackgroundShellStatus::Failed,
+                                    "stopped" | "cancelled" | "canceled" | "killed" => {
+                                        BackgroundShellStatus::Killed
+                                    }
+                                    _ => BackgroundShellStatus::Completed,
+                                };
+                                let summary = ["summary", "result", "message", "output"]
+                                    .iter()
+                                    .find_map(|k| {
+                                        val.get(*k)
+                                            .and_then(JsonValue::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| truncate_summary(s, 4000))
+                                    });
+                                if !state.tracked_shell_tasks.contains(&shell_id) {
+                                    shell_actions.push(ExternalShellAction::Upsert {
+                                        id: shell_id.clone(),
+                                        command: cmd,
+                                        description: effective_desc,
+                                        origin: BackgroundShellOrigin::Claude,
+                                        status,
+                                        exit_code: None,
+                                        output_chunk: summary.clone(),
+                                        call_id: explicit_call_id.map(str::to_string),
+                                        can_kill: false,
+                                    });
+                                }
+                                shell_actions.push(ExternalShellAction::Finish {
+                                    id: shell_id,
+                                    status,
+                                    exit_code: None,
+                                    summary,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !task_id.is_some_and(|tid| state.ignored_task_ids.contains(tid)) {
                     let resolved_call_id = explicit_call_id
                         .map(str::to_string)
                         .or_else(|| {
@@ -1376,6 +1534,7 @@ pub fn parse_claude_line(
     Ok(ClaudeParsedLine {
         events,
         subagent_actions,
+        shell_actions,
         control_request,
         turn_completed,
     })
@@ -1567,6 +1726,62 @@ fn parse_assistant_message(
                         }
                         if let Some(edit) = extract_pending_claude_edit(&name, &input) {
                             state.pending_edits.insert(call_id.clone(), edit);
+                        }
+                        if classify_tool_category(&name) == blirp_core::model::ToolCategory::Shell
+                            && let Some(cmd) = input
+                                .get("command")
+                                .and_then(JsonValue::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let desc = input
+                                .get("description")
+                                .and_then(JsonValue::as_str)
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            state
+                                .shell_commands
+                                .insert(call_id.clone(), (cmd.to_string(), desc));
+                        }
+                        if name.eq_ignore_ascii_case("TodoWrite")
+                            && let Some(todos) = input.get("todos").and_then(JsonValue::as_array)
+                        {
+                            let items: Vec<BoardItem> = todos
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, t)| {
+                                    let title = t
+                                        .get("content")
+                                        .or_else(|| t.get("title"))
+                                        .and_then(JsonValue::as_str)?
+                                        .trim()
+                                        .to_string();
+                                    if title.is_empty() {
+                                        return None;
+                                    }
+                                    let id = t
+                                        .get("id")
+                                        .and_then(JsonValue::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("todo-{}", idx + 1));
+                                    let status = match t
+                                        .get("status")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("pending")
+                                        .to_ascii_lowercase()
+                                        .as_str()
+                                    {
+                                        "completed" | "done" => BoardStatus::Done,
+                                        "in_progress" | "in-progress" => BoardStatus::InProgress,
+                                        "blocked" => BoardStatus::Blocked,
+                                        _ => BoardStatus::Pending,
+                                    };
+                                    Some(BoardItem { id, title, status })
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                events.push(HarnessEvent::BoardUpdated { items });
+                            }
                         }
                         events.push(HarnessEvent::ToolCallStarted {
                             turn_id: turn_id.to_string(),
@@ -1883,14 +2098,17 @@ async fn recv_steer(steer: Option<&RuntimeSteerQueue>) -> RuntimeSteerMessage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cancel_claude_turn(
     turn_id: &str,
     mut stdin: tokio::process::ChildStdin,
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     child: &mut RuntimeChild,
     stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
+    tx: &UnboundedSender<HarnessEvent>,
     state: &mut ClaudeStreamState,
     external_subagent: Option<&ExternalSubagentCallback>,
+    external_shell: Option<&ExternalShellCallback>,
 ) -> Result<RuntimeTurnResult, RuntimeError> {
     let interrupt = json!({
         "type": "control_request",
@@ -1905,7 +2123,11 @@ async fn cancel_claude_turn(
                 continue;
             }
             if let Ok(parsed) = parse_claude_line(turn_id, trimmed, state) {
+                for ev in parsed.events {
+                    let _ = tx.send(ev);
+                }
                 dispatch_subagent_actions(external_subagent, parsed.subagent_actions);
+                dispatch_shell_actions(external_shell, parsed.shell_actions);
                 if parsed.turn_completed.is_some() {
                     break;
                 }
@@ -2021,8 +2243,19 @@ pub async fn run_turn(
     };
 
     // Send the initial user prompt message over stream-json stdin.
+    // If starting a fresh CLI session with a resume/rewind handoff, prepend it cleanly.
+    let initial_prompt = if req.external_session_id.is_none()
+        && let Some(handoff) = req
+            .resume_handoff
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+    {
+        format!("{handoff}\n\n{}", req.prompt)
+    } else {
+        req.prompt.clone()
+    };
     let user_msg = build_claude_user_message(
-        &req.prompt,
+        &initial_prompt,
         &req.cwd,
         &req.blirp_home,
         &req.session_id,
@@ -2042,8 +2275,10 @@ pub async fn run_turn(
                     &mut lines,
                     &mut child,
                     &mut stderr_task,
+                    &tx,
                     &mut state,
                     req.external_subagent.as_ref(),
+                    req.external_shell.as_ref(),
                 )
                 .await;
             }
@@ -2113,13 +2348,10 @@ pub async fn run_turn(
             let _ = tx.send(ev);
         }
         dispatch_subagent_actions(req.external_subagent.as_ref(), parsed.subagent_actions);
+        dispatch_shell_actions(req.external_shell.as_ref(), parsed.shell_actions);
 
         if let Some(ctrl) = parsed.control_request {
             if let Some(pending) = ctrl.pending {
-                let request_id = pending.request_id.clone();
-                let _ = tx.send(HarnessEvent::ApprovalRequested {
-                    approval: pending.clone(),
-                });
                 let fut = (approve)(pending);
                 let (decision, msg) = tokio::select! {
                     biased;
@@ -2130,17 +2362,15 @@ pub async fn run_turn(
                             &mut lines,
                             &mut child,
                             &mut stderr_task,
+                            &tx,
                             &mut state,
                             req.external_subagent.as_ref(),
+                            req.external_shell.as_ref(),
                         )
                         .await;
                     }
                     decision = fut => decision,
                 };
-                let _ = tx.send(HarnessEvent::ApprovalResolved {
-                    request_id: request_id.clone(),
-                    decision,
-                });
                 let reply = build_claude_control_response(
                     &ctrl.request_id,
                     &ctrl.input,
@@ -2425,6 +2655,7 @@ mod tests {
             quota: None,
             steer: None,
             external_subagent: None,
+            external_shell: None,
             resume_handoff: None,
             board_reader: None,
         };
@@ -2471,6 +2702,7 @@ mod tests {
             quota: None,
             steer: None,
             external_subagent: None,
+            external_shell: None,
             resume_handoff: None,
             board_reader: None,
         };
@@ -3382,5 +3614,63 @@ mod tests {
         );
         assert!(pending.questions[1].multi_select);
         assert_eq!(pending.questions[1].options[1].label, "Desktop");
+
+        // Verify build_claude_control_response populates `updatedInput.answers` instead of dropping user answers.
+        let single_input = json!({
+            "questions": [{ "question": "Which auth provider should we use?", "options": ["Clerk", "Supabase"] }]
+        });
+        let resp = build_claude_control_response(
+            "req_ask_1",
+            &single_input,
+            ApprovalDecision::AllowOnce,
+            Some("Clerk"),
+        );
+        assert_eq!(
+            resp.pointer(
+                "/response/response/updatedInput/answers/Which auth provider should we use?"
+            )
+            .and_then(JsonValue::as_str),
+            Some("Clerk")
+        );
+    }
+
+    #[test]
+    fn local_bash_task_routes_to_shell_actions_and_todowrite_updates_board() {
+        let mut state = ClaudeStreamState::default();
+        let started = parse_claude_line(
+            "t1",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sh1","name":"Bash","input":{"command":"npm run dev","description":"Start dev server"}},{"type":"tool_use","id":"toolu_todo","name":"TodoWrite","input":{"todos":[{"id":"1","content":"Ship shells UI","status":"in_progress"}]}}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(started.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::BoardUpdated { items } if items.len() == 1 && items[0].title == "Ship shells UI"
+        )));
+
+        let task_start = parse_claude_line(
+            "t1",
+            r#"{"type":"system","subtype":"task_started","task_id":"bash_1","tool_use_id":"toolu_sh1","task_type":"local_bash","description":"Start dev server"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(task_start.subagent_actions.is_empty());
+        assert!(task_start.shell_actions.iter().any(|a| matches!(
+            a,
+            ExternalShellAction::Upsert { id, command, origin: BackgroundShellOrigin::Claude, status: BackgroundShellStatus::Running, .. }
+                if id == "bash_1" && command == "npm run dev"
+        )));
+
+        let task_done = parse_claude_line(
+            "t1",
+            r#"{"type":"system","subtype":"task_notification","task_id":"bash_1","status":"completed","summary":"listening on 3000"}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(task_done.subagent_actions.is_empty());
+        assert!(task_done.shell_actions.iter().any(|a| matches!(
+            a,
+            ExternalShellAction::Finish { id, status: BackgroundShellStatus::Completed, .. } if id == "bash_1"
+        )));
     }
 }

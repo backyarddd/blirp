@@ -161,7 +161,14 @@
     return map;
   });
 
-  const SPAWN_TOOL_NAMES = new Set(['spawn_agent', 'spawn_subagent', 'Agent', 'Task']);
+  const SPAWN_TOOL_NAMES = new Set([
+    'spawn_agent',
+    'spawn_subagent',
+    'invoke_subagent',
+    'Run invoke_subagent',
+    'Agent',
+    'Task',
+  ]);
 
   // Hide raw spawn tool rows when a dedicated SubagentBlock exists for that call.
   const hiddenSpawnCallIds = $derived.by(() => {
@@ -177,7 +184,7 @@
       (it) =>
         !(
           it.kind === 'tool' &&
-          SPAWN_TOOL_NAMES.has(it.name) &&
+          (it.category === 'agent' || SPAWN_TOOL_NAMES.has(it.name)) &&
           hiddenSpawnCallIds.has(it.callId)
         ),
     );
@@ -419,12 +426,14 @@
   function detectToolOutputLang(output: string, inputPreview: JsonValue): string | null {
     if (inputPreview && typeof inputPreview === 'object' && !Array.isArray(inputPreview)) {
       const obj = inputPreview as Record<string, JsonValue>;
-      const pathVal =
-        typeof obj.path === 'string'
-          ? obj.path
-          : typeof obj.file_path === 'string'
-            ? obj.file_path
-            : null;
+      let pathVal: string | null = null;
+      for (const k of ['file_path', 'path', 'Path', 'AbsolutePath', 'TargetFile', 'FilePath'] as const) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim()) {
+          pathVal = v.trim();
+          break;
+        }
+      }
       if (pathVal) {
         const lang = langFromPath(pathVal);
         if (lang) return lang;
@@ -1096,7 +1105,7 @@
           <div class="divider mono small">
             <span class="line"></span>
             <span class="div-label">
-              Switched: {entry.item.fromModel} → {entry.item.toModel} ({entry.item.mode === 'handoff_bridge' ? 'handoff bridge' : 'native IR'})
+              Switched: {entry.item.fromModel} → {entry.item.toModel} ({entry.item.mode === 'handoff_bridge' ? 'handoff bridge' : entry.item.mode === 'same_runtime' ? 'in-place' : 'native IR'})
             </span>
             <span class="line"></span>
           </div>

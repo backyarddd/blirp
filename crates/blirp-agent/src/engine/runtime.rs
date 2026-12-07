@@ -5,13 +5,15 @@
 
 use crate::hooks::{HookOutcome, collect_effective_hooks, run_hooks_detailed};
 use crate::ir::CanonicalMessage;
-use crate::policy::ApprovalGate;
+use crate::policy::{ApprovalGate, PolicyCheck, PolicyDecision, PolicyEngine};
 use crate::quota::QuotaTracker;
-use crate::runtimes::{ApprovalResponder, RuntimeError, RuntimeTurnRequest, run_runtime_turn};
+use crate::runtimes::{
+    ApprovalResponder, RuntimeError, RuntimeTurnRequest, classify_tool_category, run_runtime_turn,
+};
 use blirp_core::config::{Config, HookEvent};
 use blirp_core::model::{
     ApprovalDecision, EffortLevel, Event, EventKind, HarnessEvent, PendingApproval, PermissionMode,
-    SessionStatus, StopReason,
+    SessionStatus, StopReason, ToolCategory,
 };
 use blirp_core::redact::redact;
 use blirp_core::store::{Store, StoredTurn};
@@ -38,6 +40,7 @@ pub struct RuntimeTurnParams {
     pub blirp_home: PathBuf,
     pub steer: Option<crate::runtimes::RuntimeSteerQueue>,
     pub external_subagent: Option<crate::runtimes::ExternalSubagentCallback>,
+    pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,25 +166,46 @@ impl RuntimeEngine {
 
         let approve_store = self.store.clone();
         let approve_sid = params.session_id.clone();
+        let approve_project_id = self
+            .store
+            .get_session(&params.session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.project_id)
+            .unwrap_or_default();
         let approve_tx = tx.clone();
         let approve_gate = gate.clone();
         let approve_cancel = cancel.clone();
         let approve_hooks = effective_hooks.clone();
         let approve_cwd = params.cwd.clone();
         let approve_turn_id = params.turn_id.clone();
+        let approve_provider = params.provider_id.clone();
+        let approve_mode = params.permission_mode;
+        let approve_policy =
+            PolicyEngine::new(&blirp_core::paths::Paths::at(params.blirp_home.clone()));
+        let approve_allow_rules = config.harness.allow_rules.clone();
+        let approve_deny_rules = config.harness.deny_rules.clone();
 
         let responder: Arc<ApprovalResponder> = Arc::new(Box::new(
             move |approval: PendingApproval| {
                 let store = approve_store.clone();
                 let sid = approve_sid.clone();
+                let project_id = approve_project_id.clone();
                 let tx = approve_tx.clone();
                 let gate = approve_gate.clone();
                 let cancel = approve_cancel.clone();
                 let hooks = approve_hooks.clone();
                 let cwd = approve_cwd.clone();
                 let turn_id = approve_turn_id.clone();
+                let provider = approve_provider.clone();
+                let policy = approve_policy.clone();
+                let allow_rules = approve_allow_rules.clone();
+                let deny_rules = approve_deny_rules.clone();
                 Box::pin(async move {
-                    if !hooks.is_empty() {
+                    let is_ask_user = approval.tool.eq_ignore_ascii_case("ask_user");
+
+                    // Claude Code already executes projected PreToolUse hooks via `--settings`.
+                    if !is_ask_user && provider != "claude_code" && !hooks.is_empty() {
                         let report = run_hooks_detailed(
                             &hooks,
                             HookEvent::PreToolUse,
@@ -208,7 +232,48 @@ impl RuntimeEngine {
                         }
                     }
 
+                    // Enforce unified PolicyEngine across all CLI runtimes (AutoEdit, Plan,
+                    // hard .git/BLIRP_HOME guards, deny_rules, and persisted session/project allowlists).
+                    if !is_ask_user {
+                        let category = classify_tool_category(&approval.tool);
+                        let target_path = if category == ToolCategory::Edit {
+                            approval
+                                .command_or_path
+                                .as_deref()
+                                .map(std::path::Path::new)
+                        } else {
+                            None
+                        };
+                        let command = if category == ToolCategory::Shell {
+                            approval.command_or_path.as_deref()
+                        } else {
+                            None
+                        };
+                        let check = PolicyCheck {
+                            mode: approve_mode,
+                            tool: &approval.tool,
+                            category,
+                            target_path,
+                            command,
+                            cwd: &cwd,
+                            project_id: &project_id,
+                            session_id: &sid,
+                        };
+                        match policy.evaluate_with_rules(&store, &check, &allow_rules, &deny_rules)
+                        {
+                            PolicyDecision::Allow => {
+                                return (ApprovalDecision::AllowOnce, None);
+                            }
+                            PolicyDecision::Deny { reason } => {
+                                return (ApprovalDecision::Deny, Some(reason));
+                            }
+                            PolicyDecision::Prompt { .. } => {}
+                        }
+                    }
+
                     let req_id = approval.request_id.clone();
+                    let tool_name = approval.tool.clone();
+                    let cmd_or_path = approval.command_or_path.clone();
                     let rx = gate.register(approval.clone());
                     let _ = store.modify_session(&sid, |s| {
                         s.status = SessionStatus::Waiting;
@@ -223,6 +288,22 @@ impl RuntimeEngine {
                         }
                         r = rx => r.unwrap_or((ApprovalDecision::Deny, Some("Approval channel closed".into()))),
                     };
+
+                    if !is_ask_user
+                        && matches!(
+                            res.0,
+                            ApprovalDecision::AllowSession | ApprovalDecision::AllowProject
+                        )
+                    {
+                        PolicyEngine::record_allow(
+                            &store,
+                            res.0,
+                            &project_id,
+                            &sid,
+                            &tool_name,
+                            cmd_or_path.as_deref(),
+                        );
+                    }
 
                     let _ = store.modify_session(&sid, |s| {
                         s.status = SessionStatus::Working;
@@ -263,6 +344,7 @@ impl RuntimeEngine {
             quota: Some(self.quota.clone()),
             steer: params.steer,
             external_subagent: params.external_subagent,
+            external_shell: params.external_shell,
             resume_handoff,
             board_reader: Some(board_reader),
         };

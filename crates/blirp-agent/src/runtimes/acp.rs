@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
-    ApprovalDecision, BoardItem, BoardStatus, CustomCommandItem, EffortLevel, HarnessEvent,
-    OutputStream, PendingApproval, StopReason, ToolCategory,
+    ApprovalDecision, BackgroundShellOrigin, BackgroundShellStatus, BoardItem, BoardStatus,
+    CustomCommandItem, EffortLevel, HarnessEvent, OutputStream, PendingApproval, SessionStatus,
+    StopReason, ToolCategory,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,24 +21,48 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ApprovalResponder, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
+    ApprovalResponder, ExternalShellAction, ExternalShellCallback, ExternalSubagentAction,
+    ExternalSubagentCallback, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
     RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
-    format_prompt_with_attachments, load_runtime_image_attachment, spawn_runtime_stdio,
-    spawn_stderr_drain, truncate_summary, write_json_line,
+    compact_tool_summary, format_prompt_with_attachments, load_runtime_image_attachment,
+    normalize_tool_call, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
+    write_json_line,
 };
 
 /// Mutable per-turn parser state for ACP `session/update` notifications.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AcpStreamState {
     pub final_text: String,
     pub started_tools: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
+    pub tool_categories: HashMap<String, ToolCategory>,
+    pub tool_commands: HashMap<String, (String, Option<String>)>,
+    pub last_tool_output: HashMap<String, String>,
     pub finished_tools: HashSet<String>,
     pub thinking_started: Option<Instant>,
     pub last_context_used: i64,
     pub last_context_limit: i64,
     pub subagent_calls: HashSet<String>,
+    pub active_subagents: HashSet<String>,
+    pub child_sid_to_call_id: HashMap<String, String>,
+    pub active_bg_tasks: HashMap<String, String>,
+    pub pending_subagent_actions: Vec<ExternalSubagentAction>,
+    pub pending_shell_actions: Vec<ExternalShellAction>,
+    pub external_subagent: Option<ExternalSubagentCallback>,
+    pub external_shell: Option<ExternalShellCallback>,
     pub discovered_commands: Vec<CustomCommandItem>,
+}
+
+impl std::fmt::Debug for AcpStreamState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpStreamState")
+            .field("started_tools", &self.started_tools.len())
+            .field("finished_tools", &self.finished_tools.len())
+            .field("active_subagents", &self.active_subagents.len())
+            .field("last_context_used", &self.last_context_used)
+            .field("last_context_limit", &self.last_context_limit)
+            .finish()
+    }
 }
 
 /// One selectable option advertised in an ACP `session/request_permission` request.
@@ -266,22 +291,23 @@ pub fn parse_acp_session_update(
                 .and_then(JsonValue::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(blirp_core::new_id);
-            let name = update
+            let raw_name = update
                 .get("title")
                 .or_else(|| update.get("name"))
                 .or_else(|| update.get("kind"))
                 .and_then(JsonValue::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let input_preview = update
+                .unwrap_or("tool");
+            let raw_input = update
                 .get("rawInput")
                 .or_else(|| update.get("input"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let kind_opt = update.get("kind").and_then(JsonValue::as_str);
-            let mut category = map_acp_tool_kind(kind_opt, &name);
-            if is_acp_subagent_tool(kind_opt, &name, &input_preview) {
+            let (mut name, mut category, input_preview) =
+                normalize_tool_call(raw_name, kind_opt, raw_input);
+            if is_acp_subagent_tool(kind_opt, raw_name, &input_preview) {
                 category = ToolCategory::Agent;
+                name = "Agent".to_string();
             }
             if category == ToolCategory::Agent {
                 state.subagent_calls.insert(call_id.clone());
@@ -289,6 +315,27 @@ pub fn parse_acp_session_update(
 
             if state.started_tools.insert(call_id.clone()) {
                 state.tool_starts.insert(call_id.clone(), Instant::now());
+                state.tool_categories.insert(call_id.clone(), category);
+                if category == ToolCategory::Shell {
+                    let cmd = input_preview
+                        .get("command")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let desc = input_preview
+                        .get("toolSummary")
+                        .or_else(|| input_preview.get("description"))
+                        .and_then(JsonValue::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if !cmd.is_empty() {
+                        state.tool_commands.insert(call_id.clone(), (cmd, desc));
+                    }
+                }
+                if category == ToolCategory::Agent && state.active_subagents.insert(call_id.clone())
+                {
+                    queue_acp_subagent_start(&call_id, &input_preview, state);
+                }
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
@@ -298,14 +345,17 @@ pub fn parse_acp_session_update(
                 });
             }
 
-            if let Some(output) = extract_acp_tool_output(update)
-                && !output.is_empty()
+            emit_acp_tool_diffs(turn_id, &call_id, update, &mut events);
+
+            let raw_output = extract_acp_tool_output(update);
+            if let Some(ref output) = raw_output
+                && let Some(delta) = compute_output_delta(&call_id, output, state)
             {
                 events.push(HarnessEvent::ToolOutputDelta {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
                     stream: OutputStream::Stdout,
-                    chunk: output,
+                    chunk: delta,
                 });
             }
 
@@ -319,10 +369,23 @@ pub fn parse_acp_session_update(
                     .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
                     .unwrap_or(0);
                 let ok = status == "completed";
-                let summary = extract_acp_tool_output(update)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| truncate_summary(&s, 240))
-                    .unwrap_or_else(|| status.to_string());
+                let cat = state
+                    .tool_categories
+                    .get(&call_id)
+                    .copied()
+                    .unwrap_or(category);
+                let summary = compact_tool_summary(cat, ok, raw_output.as_deref(), status);
+                maybe_track_acp_background_shell(
+                    &call_id,
+                    cat,
+                    ok,
+                    raw_output.as_deref(),
+                    update,
+                    state,
+                );
+                if state.active_subagents.remove(&call_id) {
+                    queue_acp_subagent_finish(&call_id, status, raw_output.as_deref(), state);
+                }
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
                     call_id,
@@ -343,27 +406,49 @@ pub fn parse_acp_session_update(
 
             // If an update arrives before `tool_call`, synthesize ToolCallStarted.
             if state.started_tools.insert(call_id.clone()) {
-                let name = update
+                let raw_name = update
                     .get("title")
                     .or_else(|| update.get("name"))
                     .or_else(|| update.get("kind"))
                     .and_then(JsonValue::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                let input_preview = update
+                    .unwrap_or("tool");
+                let raw_input = update
                     .get("rawInput")
                     .or_else(|| update.get("input"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let kind_opt = update.get("kind").and_then(JsonValue::as_str);
-                let mut category = map_acp_tool_kind(kind_opt, &name);
-                if is_acp_subagent_tool(kind_opt, &name, &input_preview) {
+                let (mut name, mut category, input_preview) =
+                    normalize_tool_call(raw_name, kind_opt, raw_input);
+                if is_acp_subagent_tool(kind_opt, raw_name, &input_preview) {
                     category = ToolCategory::Agent;
+                    name = "Agent".to_string();
                 }
                 if category == ToolCategory::Agent {
                     state.subagent_calls.insert(call_id.clone());
                 }
                 state.tool_starts.insert(call_id.clone(), Instant::now());
+                state.tool_categories.insert(call_id.clone(), category);
+                if category == ToolCategory::Shell {
+                    let cmd = input_preview
+                        .get("command")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let desc = input_preview
+                        .get("toolSummary")
+                        .or_else(|| input_preview.get("description"))
+                        .and_then(JsonValue::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if !cmd.is_empty() {
+                        state.tool_commands.insert(call_id.clone(), (cmd, desc));
+                    }
+                }
+                if category == ToolCategory::Agent && state.active_subagents.insert(call_id.clone())
+                {
+                    queue_acp_subagent_start(&call_id, &input_preview, state);
+                }
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
@@ -385,8 +470,16 @@ pub fn parse_acp_session_update(
                     .unwrap_or(&JsonValue::Null);
                 if is_acp_subagent_tool(kind_opt, name_hint, input_hint) {
                     state.subagent_calls.insert(call_id.clone());
+                    state
+                        .tool_categories
+                        .insert(call_id.clone(), ToolCategory::Agent);
+                    if state.active_subagents.insert(call_id.clone()) {
+                        queue_acp_subagent_start(&call_id, input_hint, state);
+                    }
                 }
             }
+
+            emit_acp_tool_diffs(turn_id, &call_id, update, &mut events);
 
             let output = extract_acp_tool_output(update);
             let status = update
@@ -395,7 +488,7 @@ pub fn parse_acp_session_update(
                 .unwrap_or_default();
 
             if let Some(ref text) = output
-                && !text.is_empty()
+                && let Some(delta) = compute_output_delta(&call_id, text, state)
             {
                 events.push(HarnessEvent::ToolOutputDelta {
                     turn_id: turn_id.to_string(),
@@ -405,13 +498,13 @@ pub fn parse_acp_session_update(
                     } else {
                         OutputStream::Stdout
                     },
-                    chunk: text.clone(),
+                    chunk: delta.clone(),
                 });
                 if state.subagent_calls.contains(&call_id) {
                     events.push(HarnessEvent::SubagentEvent {
                         call_id: call_id.clone(),
                         kind: "progress".into(),
-                        text: text.clone(),
+                        text: delta.clone(),
                         tool_name: None,
                         ok: if is_terminal_tool_status(status) {
                             Some(status == "completed")
@@ -419,6 +512,15 @@ pub fn parse_acp_session_update(
                             None
                         },
                     });
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Event {
+                            call_id: call_id.clone(),
+                            event: HarnessEvent::TextDelta {
+                                turn_id: turn_id.to_string(),
+                                text: delta,
+                            },
+                        });
                 }
             }
 
@@ -429,10 +531,23 @@ pub fn parse_acp_session_update(
                     .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
                     .unwrap_or(0);
                 let ok = status == "completed";
-                let summary = output
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| truncate_summary(&s, 240))
-                    .unwrap_or_else(|| status.to_string());
+                let cat = state
+                    .tool_categories
+                    .get(&call_id)
+                    .copied()
+                    .unwrap_or(ToolCategory::Other);
+                let summary = compact_tool_summary(cat, ok, output.as_deref(), status);
+                maybe_track_acp_background_shell(
+                    &call_id,
+                    cat,
+                    ok,
+                    output.as_deref(),
+                    update,
+                    state,
+                );
+                if state.active_subagents.remove(&call_id) {
+                    queue_acp_subagent_finish(&call_id, status, output.as_deref(), state);
+                }
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
                     call_id,
@@ -931,6 +1046,285 @@ fn extract_acp_chunk_text(update: &JsonValue) -> Option<String> {
         .map(str::to_string)
 }
 
+fn compute_output_delta(
+    call_id: &str,
+    new_text: &str,
+    state: &mut AcpStreamState,
+) -> Option<String> {
+    if new_text.is_empty() {
+        return None;
+    }
+    if let Some(prev) = state.last_tool_output.get(call_id) {
+        if prev == new_text {
+            return None;
+        }
+        if let Some(suffix) = new_text.strip_prefix(prev.as_str()) {
+            let delta = suffix.to_string();
+            state
+                .last_tool_output
+                .insert(call_id.to_string(), new_text.to_string());
+            return (!delta.is_empty()).then_some(delta);
+        }
+    }
+    state
+        .last_tool_output
+        .insert(call_id.to_string(), new_text.to_string());
+    Some(new_text.to_string())
+}
+
+fn emit_acp_tool_diffs(
+    turn_id: &str,
+    call_id: &str,
+    update: &JsonValue,
+    events: &mut Vec<HarnessEvent>,
+) {
+    let Some(arr) = update.get("content").and_then(JsonValue::as_array) else {
+        return;
+    };
+    for item in arr {
+        if item.get("type").and_then(JsonValue::as_str) != Some("diff") {
+            continue;
+        }
+        let Some(path) = item
+            .get("path")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let old_text = item
+            .get("oldText")
+            .or_else(|| item.get("old_text"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let new_text = item
+            .get("newText")
+            .or_else(|| item.get("new_text"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let diff = crate::diff::compute_diff_default(old_text, new_text);
+        if diff.hunks.is_empty() {
+            continue;
+        }
+        events.push(HarnessEvent::FileDiff {
+            turn_id: turn_id.to_string(),
+            call_id: call_id.to_string(),
+            path: path.to_string(),
+            hunks: diff.hunks,
+            checkpoint_id: String::new(),
+            lines_added: diff.lines_added,
+            lines_removed: diff.lines_removed,
+        });
+    }
+}
+
+fn queue_acp_subagent_start(call_id: &str, input: &JsonValue, state: &mut AcpStreamState) {
+    let description = input
+        .get("description")
+        .or_else(|| input.get("Role"))
+        .or_else(|| input.get("role"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Subagent")
+        .to_string();
+    let agent_type = input
+        .get("subagent_type")
+        .or_else(|| input.get("TypeName"))
+        .or_else(|| input.get("agent_type"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general")
+        .to_string();
+    let prompt = input
+        .get("prompt")
+        .or_else(|| input.get("Prompt"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let model_id = input
+        .get("model")
+        .or_else(|| input.get("Model"))
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+        .map(str::to_string);
+    state
+        .pending_subagent_actions
+        .push(ExternalSubagentAction::Start {
+            call_id: call_id.to_string(),
+            description,
+            agent_type,
+            prompt,
+            model_id,
+        });
+}
+
+fn queue_acp_subagent_finish(
+    call_id: &str,
+    status: &str,
+    raw_output: Option<&str>,
+    state: &mut AcpStreamState,
+) {
+    let sess_status = match status {
+        "failed" | "error" => SessionStatus::Failed,
+        "cancelled" | "canceled" => SessionStatus::Detached,
+        _ => SessionStatus::Completed,
+    };
+    let summary = raw_output
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_summary(s, 16_000));
+    state
+        .pending_subagent_actions
+        .push(ExternalSubagentAction::Finish {
+            call_id: call_id.to_string(),
+            status: sess_status,
+            summary,
+            tokens_used: None,
+            tool_uses: None,
+        });
+}
+
+fn extract_bg_task_id(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(idx) = line.find("task id:") {
+            let rest = line[idx + "task id:".len()..].trim();
+            let id = rest
+                .split_whitespace()
+                .next()
+                .map(|s| s.trim_matches(|c: char| c == '"' || c == '\'' || c == '.' || c == ','))
+                .unwrap_or_default();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn maybe_track_acp_background_shell(
+    call_id: &str,
+    category: ToolCategory,
+    ok: bool,
+    raw_output: Option<&str>,
+    update: &JsonValue,
+    state: &mut AcpStreamState,
+) {
+    let Some(out) = raw_output else {
+        return;
+    };
+    if category == ToolCategory::Shell
+        && out.contains("running as a background task")
+        && let Some(task_id) = extract_bg_task_id(out)
+    {
+        let (cmd, desc) = state
+            .tool_commands
+            .get(call_id)
+            .cloned()
+            .unwrap_or_else(|| (task_id.clone(), None));
+        state
+            .active_bg_tasks
+            .insert(task_id.clone(), task_id.clone());
+        state
+            .pending_shell_actions
+            .push(ExternalShellAction::Upsert {
+                id: task_id,
+                command: cmd,
+                description: desc,
+                origin: BackgroundShellOrigin::Acp,
+                status: BackgroundShellStatus::Running,
+                exit_code: None,
+                output_chunk: Some(truncate_summary(out, 2000)),
+                call_id: Some(call_id.to_string()),
+                can_kill: false,
+            });
+        return;
+    }
+
+    // Track `manage_task` kill/status updates against previously registered ACP background shells.
+    let input = update.get("rawInput").or_else(|| update.get("input"));
+    if let Some(tid) = input
+        .and_then(|i| i.get("TaskId").or_else(|| i.get("task_id")))
+        .and_then(JsonValue::as_str)
+        && state.active_bg_tasks.contains_key(tid)
+    {
+        let action = input
+            .and_then(|i| i.get("Action").or_else(|| i.get("action")))
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        if action.eq_ignore_ascii_case("kill") {
+            state.active_bg_tasks.remove(tid);
+            state
+                .pending_shell_actions
+                .push(ExternalShellAction::Finish {
+                    id: tid.to_string(),
+                    status: BackgroundShellStatus::Killed,
+                    exit_code: None,
+                    summary: Some(truncate_summary(out, 2000)),
+                });
+        } else if out.contains("exited")
+            || out.contains("finished")
+            || out.contains("completed")
+            || !ok
+        {
+            let status = if !ok || out.contains("failed") {
+                BackgroundShellStatus::Failed
+            } else {
+                BackgroundShellStatus::Completed
+            };
+            state
+                .pending_shell_actions
+                .push(ExternalShellAction::Finish {
+                    id: tid.to_string(),
+                    status,
+                    exit_code: None,
+                    summary: Some(truncate_summary(out, 2000)),
+                });
+        } else {
+            state
+                .pending_shell_actions
+                .push(ExternalShellAction::AppendOutput {
+                    id: tid.to_string(),
+                    chunk: truncate_summary(out, 2000),
+                });
+        }
+    }
+}
+
+fn flush_acp_external_actions(state: &mut AcpStreamState) {
+    if let Some(ref cb) = state.external_subagent {
+        for action in state.pending_subagent_actions.drain(..) {
+            cb(action);
+        }
+    } else {
+        state.pending_subagent_actions.clear();
+    }
+    if let Some(ref cb) = state.external_shell {
+        for action in state.pending_shell_actions.drain(..) {
+            cb(action);
+        }
+    } else {
+        state.pending_shell_actions.clear();
+    }
+}
+
+fn finalize_open_acp_subagents(state: &mut AcpStreamState, interrupted: bool) {
+    let open: Vec<String> = state.active_subagents.drain().collect();
+    let status = if interrupted {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    for call_id in open {
+        queue_acp_subagent_finish(&call_id, status, None, state);
+    }
+    flush_acp_external_actions(state);
+}
+
 fn extract_acp_tool_output(update: &JsonValue) -> Option<String> {
     if let Some(arr) = update.get("content").and_then(JsonValue::as_array) {
         let mut out = String::new();
@@ -968,17 +1362,6 @@ fn extract_acp_tool_output(update: &JsonValue) -> Option<String> {
         }
     }
     None
-}
-
-fn map_acp_tool_kind(kind: Option<&str>, name: &str) -> ToolCategory {
-    match kind.unwrap_or_default() {
-        "read" => ToolCategory::Read,
-        "edit" | "delete" | "move" => ToolCategory::Edit,
-        "execute" => ToolCategory::Shell,
-        "search" | "fetch" => ToolCategory::Search,
-        "think" => ToolCategory::Plan,
-        _ => classify_tool_category(name),
-    }
 }
 
 fn is_terminal_tool_status(status: &str) -> bool {
@@ -1188,6 +1571,32 @@ fn dispatch_acp_session_update(
         && nsid != main
     {
         if let Some(ev) = parse_acp_child_update(nsid, params) {
+            // Also route child session text/tool updates to the active external subagent child session.
+            let mapped_call = state.child_sid_to_call_id.get(nsid).cloned().or_else(|| {
+                if state.active_subagents.len() == 1 {
+                    let cid = state.active_subagents.iter().next().cloned()?;
+                    state
+                        .child_sid_to_call_id
+                        .insert(nsid.to_string(), cid.clone());
+                    Some(cid)
+                } else {
+                    None
+                }
+            });
+            if let (Some(call_id), HarnessEvent::SubagentEvent { text, .. }) = (mapped_call, &ev)
+                && !text.is_empty()
+            {
+                state
+                    .pending_subagent_actions
+                    .push(ExternalSubagentAction::Event {
+                        call_id,
+                        event: HarnessEvent::TextDelta {
+                            turn_id: turn_id.to_string(),
+                            text: text.clone(),
+                        },
+                    });
+                flush_acp_external_actions(state);
+            }
             let _ = tx.send(ev);
         }
         return;
@@ -1195,6 +1604,7 @@ fn dispatch_acp_session_update(
     for ev in parse_acp_session_update(turn_id, params, state) {
         let _ = tx.send(ev);
     }
+    flush_acp_external_actions(state);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1203,7 +1613,7 @@ async fn handle_acp_server_request(
     method: &str,
     active_session_id: Option<&str>,
     stdin: &mut tokio::process::ChildStdin,
-    tx: &UnboundedSender<HarnessEvent>,
+    _tx: &UnboundedSender<HarnessEvent>,
     approve: &Arc<ApprovalResponder>,
     child: &mut RuntimeChild,
     cancel: &CancellationToken,
@@ -1213,10 +1623,6 @@ async fn handle_acp_server_request(
 
     if method == "session/request_permission" {
         let (pending, options) = parse_acp_permission_request(&id, params);
-        let request_id = pending.request_id.clone();
-        let _ = tx.send(HarnessEvent::ApprovalRequested {
-            approval: pending.clone(),
-        });
 
         let fut = (approve)(pending);
         let (decision, _message) = tokio::select! {
@@ -1231,10 +1637,6 @@ async fn handle_acp_server_request(
             decision = fut => decision,
         };
 
-        let _ = tx.send(HarnessEvent::ApprovalResolved {
-            request_id,
-            decision,
-        });
         let reply = build_acp_permission_response(&id, &options, decision);
         write_json_line(stdin, &reply).await?;
     } else {
@@ -1473,10 +1875,17 @@ async fn wait_for_acp_response_with_steer(
     }
 
     loop {
+        // Never interrupt active ACP subagents on mid-turn steer; keep steers buffered
+        // until open subagent calls complete so `session/cancel` doesn't kill them.
+        let steer_for_select = if state.active_subagents.is_empty() {
+            steer
+        } else {
+            None
+        };
         let ev = tokio::select! {
             biased;
             () = cancel.cancelled() => SelectEvent::Cancelled,
-            msg = recv_optional_steer(steer) => SelectEvent::Steer(msg),
+            msg = recv_optional_steer(steer_for_select) => SelectEvent::Steer(msg),
             res = lines.next_line() => {
                 let line = res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?;
                 SelectEvent::Line(line)
@@ -1674,7 +2083,16 @@ pub async fn run_turn(
 
     let mut stderr_task = Some(spawn_stderr_drain(stderr, "acp"));
     let mut lines = BufReader::new(stdout).lines();
-    let mut state = AcpStreamState::default();
+    let mut state = AcpStreamState {
+        last_context_limit: req
+            .model_id
+            .as_deref()
+            .map(|m| crate::catalog::infer_context_limit(provider_id, m))
+            .unwrap_or(0),
+        external_subagent: req.external_subagent.clone(),
+        external_shell: req.external_shell.clone(),
+        ..AcpStreamState::default()
+    };
     let mut next_id: u64 = 1;
 
     // 1. initialize
@@ -1978,6 +2396,7 @@ pub async fn run_turn(
                         duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
                     });
                 }
+                finalize_open_acp_subagents(&mut state, true);
                 drop(stdin);
                 child.shutdown_gracefully(Duration::from_millis(400)).await;
                 if let Some(handle) = stderr_task.take() {
@@ -2001,6 +2420,7 @@ pub async fn run_turn(
             duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
         });
     }
+    finalize_open_acp_subagents(&mut state, false);
 
     drop(stdin);
     child.shutdown_gracefully(Duration::from_millis(500)).await;
@@ -2254,7 +2674,7 @@ mod tests {
                 ok: true,
                 summary,
                 ..
-            } if call_id == "tc_1" && summary == "Finished dev profile"
+            } if call_id == "tc_1" && summary == "exit 0"
         ));
 
         let plan = parse_acp_session_update(
@@ -3163,5 +3583,126 @@ mod tests {
             resolve_acp_model_id("antigravity", "custom-model", EffortLevel::High, &[]),
             "custom-model"
         );
+    }
+
+    #[test]
+    fn acp_normalizes_tools_diffs_subagents_and_background_shells() {
+        let mut state = AcpStreamState::default();
+
+        // 1. `Run update_steps` must be Plan (not Shell) with clean name.
+        let steps_ev = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_steps",
+                    "title": "Run update_steps",
+                    "kind": "execute",
+                    "rawInput": { "steps": [{ "status": "in_progress", "title": "Audit" }] }
+                }
+            }),
+            &mut state,
+        );
+        assert!(matches!(
+            steps_ev.as_slice(),
+            [HarnessEvent::ToolCallStarted { name, category: ToolCategory::Plan, .. }] if name == "update_steps"
+        ));
+
+        // 2. PascalCase `CommandLine` is normalized to `command`, and bg task output registers a BackgroundShell.
+        let sh_start = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_bg",
+                    "title": "cargo test --workspace\nline2",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "cargo test --workspace", "toolSummary": "Run workspace tests" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(matches!(
+            sh_start.as_slice(),
+            [HarnessEvent::ToolCallStarted { name, category: ToolCategory::Shell, input_preview, .. }]
+                if name == "Shell" && input_preview.get("command").and_then(JsonValue::as_str) == Some("cargo test --workspace")
+        ));
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_bg",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Tool is running as a background task with task id: sess/task-99" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_shell_actions.iter().any(|a| matches!(
+            a,
+            ExternalShellAction::Upsert { id, command, origin: BackgroundShellOrigin::Acp, status: BackgroundShellStatus::Running, .. }
+                if id == "sess/task-99" && command == "cargo test --workspace"
+        )));
+
+        // 3. ACP `diff` content blocks emit `HarnessEvent::FileDiff`.
+        let diff_evs = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_edit",
+                    "title": "File src/main.rs",
+                    "kind": "edit",
+                    "status": "completed",
+                    "rawInput": { "Path": "src/main.rs" },
+                    "content": [{ "type": "diff", "path": "src/main.rs", "oldText": "fn a() {}\n", "newText": "fn b() {}\n" }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(diff_evs.iter().any(|e| matches!(
+            e,
+            HarnessEvent::FileDiff { path, lines_added: 1, lines_removed: 1, .. } if path == "src/main.rs"
+        )));
+
+        // 4. `invoke_subagent` queues ExternalSubagentAction::Start + Finish for the Agents tab.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_agent",
+                    "title": "Run invoke_subagent",
+                    "kind": "execute",
+                    "rawInput": { "Role": "Gemini Auditor", "TypeName": "research", "Prompt": "Audit repo" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.active_subagents.contains("tc_agent"));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Start { call_id, description, .. }
+                if call_id == "tc_agent" && description == "Gemini Auditor"
+        )));
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_agent",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Audit complete" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(!state.active_subagents.contains("tc_agent"));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Finish { call_id, status: SessionStatus::Completed, .. }
+                if call_id == "tc_agent"
+        )));
     }
 }

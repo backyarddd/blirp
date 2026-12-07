@@ -23,6 +23,7 @@ export type ComposerPopup =
   | { kind: 'model'; query?: string }
   | { kind: 'mcp' }
   | { kind: 'hooks' }
+  | { kind: 'shells' }
   | { kind: 'status'; tab: 'overview' | 'cost' }
   | { kind: 'rewind' }
   | { kind: 'commands' }
@@ -32,6 +33,13 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
   // Popups & primary controls
   { name: '/mcp', usage: '/mcp', desc: 'Inspect & manage MCP servers and tools', group: 'popups' },
   { name: '/hooks', usage: '/hooks', desc: 'Inspect & edit lifecycle hooks (Claude/Codex style)', group: 'popups' },
+  {
+    name: '/shells',
+    usage: '/shells',
+    desc: 'Inspect running & background shells',
+    group: 'popups',
+    aliases: ['/tasks', '/bashes'],
+  },
   { name: '/model', usage: '/model [query]', desc: 'Switch active model or provider', group: 'controls' },
   { name: '/status', usage: '/status', desc: 'Show session info, context & CLI quotas', group: 'popups' },
   {

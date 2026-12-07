@@ -14,6 +14,7 @@
   import Shield from '@lucide/svelte/icons/shield';
   import Sparkles from '@lucide/svelte/icons/sparkles';
   import Square from '@lucide/svelte/icons/square';
+  import TerminalIcon from '@lucide/svelte/icons/terminal';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
   import X from '@lucide/svelte/icons/x';
   import { untrack } from 'svelte';
@@ -65,10 +66,12 @@
   import type { LightboxItem } from './MediaLightbox.svelte';
   import ModelPicker from './ModelPicker.svelte';
   import RewindPopup from './RewindPopup.svelte';
+  import ShellsPopup from './ShellsPopup.svelte';
   import StatusPopup from './StatusPopup.svelte';
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
+    extractShellCommand,
     findModelSpec,
     formatCost,
     formatTokens,
@@ -100,6 +103,9 @@
     ontoggleverbose: () => void;
     ontoggleterminal: () => void;
     ontoggleagents?: () => void;
+    hasAuxShell?: boolean;
+    auxShellRunning?: boolean;
+    onfocuscall?: (callId: string) => void;
     onopenmedia?: (item: LightboxItem) => void;
     onreverted?: (restoredPrompt?: string) => void;
     onrefreshoverview?: () => void;
@@ -121,6 +127,9 @@
     ontoggleverbose,
     ontoggleterminal,
     ontoggleagents,
+    hasAuxShell = false,
+    auxShellRunning = false,
+    onfocuscall,
     onopenmedia,
     onreverted,
     onrefreshoverview,
@@ -550,8 +559,26 @@
   );
 
   const showEffortControl = $derived(
-    !activeModelSpec || activeModelSpec.effort_levels.length > 1,
+    stream.capabilities?.supports_effort !== false &&
+      (!activeModelSpec || activeModelSpec.effort_levels.length > 1),
   );
+
+  const runningShellsTotal = $derived(
+    stream.runningBackgroundShellsCount + stream.activeShellTools.length + (auxShellRunning ? 1 : 0),
+  );
+  const trackedShellsTotal = $derived(
+    stream.backgroundShells.length + stream.activeShellTools.length + (hasAuxShell ? 1 : 0),
+  );
+  const latestShellPreview = $derived.by(() => {
+    const liveBg = [...stream.backgroundShells].reverse().find((s) => s.status === 'running');
+    if (liveBg) return liveBg.description || `$ ${liveBg.command}`;
+    const liveFg = stream.activeShellTools[stream.activeShellTools.length - 1];
+    if (liveFg) return `$ ${extractShellCommand(liveFg.inputPreview)}`;
+    const recentBg = stream.backgroundShells[stream.backgroundShells.length - 1];
+    if (recentBg) return recentBg.description || `$ ${recentBg.command}`;
+    if (hasAuxShell) return 'Interactive terminal (/terminal)';
+    return '';
+  });
 
   const modelDisplayName = $derived(
     activeModelSpec?.display_name ??
@@ -595,6 +622,11 @@
         return 'ui';
       case '/hooks':
         onpopupchange({ kind: 'hooks' });
+        return 'ui';
+      case '/shells':
+      case '/tasks':
+      case '/bashes':
+        onpopupchange({ kind: 'shells' });
         return 'ui';
       case '/loop':
       case '/loops':
@@ -1571,6 +1603,43 @@
       </div>
     {/if}
 
+    {#if trackedShellsTotal > 0}
+      <div
+        class="shells-bar"
+        class:running={runningShellsTotal > 0}
+        role="status"
+        aria-label="Session shells"
+      >
+        <button
+          type="button"
+          class="shells-bar-btn"
+          aria-expanded={activePopup?.kind === 'shells'}
+          onclick={() => onpopupchange(activePopup?.kind === 'shells' ? null : { kind: 'shells' })}
+        >
+          <TerminalIcon size={12} class="shells-icon" aria-hidden="true" />
+          {#if runningShellsTotal > 0}
+            <span class="shells-dot pulse" aria-hidden="true"></span>
+            <span class="mono small shells-count">
+              {runningShellsTotal} {runningShellsTotal === 1 ? 'shell' : 'shells'} running
+            </span>
+          {:else}
+            <span class="mono small shells-count muted">
+              {trackedShellsTotal} {trackedShellsTotal === 1 ? 'shell' : 'shells'}
+            </span>
+          {/if}
+          {#if latestShellPreview}
+            <span class="mono small ellipsis shells-preview" title={latestShellPreview}>
+              {latestShellPreview}
+            </span>
+          {/if}
+          <span class="spacer"></span>
+          <span class="mono tiny shells-hint">
+            {activePopup?.kind === 'shells' ? 'Hide' : 'Inspect'}
+          </span>
+        </button>
+      </div>
+    {/if}
+
     {#if stream.loops.length > 0 && live}
       <div class="loop-list" role="status" aria-label="Active loops">
         {#each stream.loops as lp (lp.id)}
@@ -1656,6 +1725,17 @@
             {compact}
             readonly={stream.readonly}
             onclose={() => onpopupchange(null)}
+          />
+        {:else if activePopup.kind === 'shells'}
+          <ShellsPopup
+            {stream}
+            {compact}
+            readonly={stream.readonly}
+            {hasAuxShell}
+            {auxShellRunning}
+            onclose={() => onpopupchange(null)}
+            {ontoggleterminal}
+            {onfocuscall}
           />
         {:else if activePopup.kind === 'status'}
           <StatusPopup
@@ -2063,6 +2143,70 @@
   .quota-warn-btn:hover {
     background: color-mix(in srgb, currentColor 12%, transparent);
     border-color: color-mix(in srgb, currentColor 50%, transparent);
+  }
+
+  .shells-bar {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+  }
+  .shells-bar.running {
+    border-color: color-mix(in srgb, var(--working) 34%, var(--border));
+    background: var(--working-bg);
+  }
+  .shells-bar-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 9px;
+    background: transparent;
+    border: 0;
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+    min-width: 0;
+  }
+  .shells-bar-btn:hover {
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .shells-bar-btn :global(.shells-icon) {
+    color: var(--text-2);
+    flex: none;
+  }
+  .shells-bar.running .shells-bar-btn :global(.shells-icon) {
+    color: var(--working);
+  }
+  .shells-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--working);
+    flex: none;
+  }
+  .shells-dot.pulse {
+    animation: shells-pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes shells-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  .shells-count {
+    font-weight: 600;
+    color: var(--text);
+    flex: none;
+  }
+  .shells-bar.running .shells-count {
+    color: var(--working);
+  }
+  .shells-preview {
+    flex: 1 1 0;
+    min-width: 0;
+    color: var(--text-2);
+  }
+  .shells-hint {
+    color: var(--text-3);
+    flex: none;
   }
 
   .loop-list {

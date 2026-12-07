@@ -241,7 +241,7 @@ async fn put_provider_secret(
         .and_then(|c| c.base_url.clone());
     Ok(Json(ProviderInfo {
         id: id.clone(),
-        display_name: id,
+        display_name: id.clone(),
         kind: ProviderKind::NativeApi,
         engine_kind: EngineKind::Native,
         enabled: true,
@@ -253,6 +253,7 @@ async fn put_provider_secret(
         version: None,
         detail: None,
         models: Vec::new(),
+        capabilities: blirp_agent::catalog::capabilities_for_provider(EngineKind::Native, &id),
     }))
 }
 
@@ -275,7 +276,7 @@ async fn delete_provider_secret(
     }
     Ok(Json(ProviderInfo {
         id: id.clone(),
-        display_name: id,
+        display_name: id.clone(),
         kind: ProviderKind::NativeApi,
         engine_kind: EngineKind::Native,
         enabled: true,
@@ -287,6 +288,7 @@ async fn delete_provider_secret(
         version: None,
         detail: None,
         models: Vec::new(),
+        capabilities: blirp_agent::catalog::capabilities_for_provider(EngineKind::Native, &id),
     }))
 }
 

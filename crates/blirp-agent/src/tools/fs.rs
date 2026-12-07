@@ -530,6 +530,8 @@ mod tests {
             tx,
             cancel: CancellationToken::new(),
             subagent_spawner: None,
+            external_shell: None,
+            register_bg_shell_cancel: None,
             http: reqwest::Client::new(),
             gate: None,
         };

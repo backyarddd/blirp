@@ -108,6 +108,9 @@ pub type SubagentSpawner = Arc<
         + Sync,
 >;
 
+/// Registers a cancellation token for a killable native background shell.
+pub type BackgroundShellRegistrar = Arc<dyn Fn(String, CancellationToken) + Send + Sync>;
+
 /// Execution context passed to every tool invocation.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -122,6 +125,8 @@ pub struct ToolContext {
     pub tx: mpsc::UnboundedSender<HarnessEvent>,
     pub cancel: CancellationToken,
     pub subagent_spawner: Option<SubagentSpawner>,
+    pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
+    pub register_bg_shell_cancel: Option<BackgroundShellRegistrar>,
     pub http: reqwest::Client,
     pub gate: Option<Arc<ApprovalGate>>,
 }
@@ -657,7 +662,9 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to execute." },
                     "cwd": { "type": "string", "description": "Optional working directory override." },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Timeout in seconds (default 120)." }
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Timeout in seconds (default 120)." },
+                    "run_in_background": { "type": "boolean", "description": "Start the command in the background and return immediately; visible in the session Shells panel." },
+                    "description": { "type": "string", "description": "Optional short description for the command." }
                 },
                 "required": ["command"]
             }),
@@ -913,6 +920,8 @@ mod tests {
             tx,
             cancel: CancellationToken::new(),
             subagent_spawner: None,
+            external_shell: None,
+            register_bg_shell_cancel: None,
             http: reqwest::Client::new(),
             gate: Some(gate.clone()),
         };

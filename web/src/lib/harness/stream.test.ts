@@ -1,11 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  EngineCapabilities,
   HarnessEvent,
   HarnessServerMessage,
   ProviderQuota,
   SequencedHarnessEvent,
   Session,
 } from '../api/types.gen';
+
+const DEFAULT_CAPS: EngineCapabilities = {
+  steer_mode: 'inject',
+  supports_effort: true,
+  supports_cost_usd: true,
+  supports_code_rewind: true,
+  supports_ask_user: true,
+  supports_background_shells: true,
+  supports_subagent_control: true,
+  supports_native_compact: true,
+  supported_permission_modes: ['ask', 'auto_edit', 'plan', 'bypass'],
+};
 
 const FakeWebSocket = vi.hoisted(() => {
   class MockWebSocket {
@@ -79,6 +92,8 @@ vi.mock('../app.svelte', () => ({
 
 const {
   HarnessStreamStore,
+  engineBadgeLabel,
+  extractShellCommand,
   extractSubagentModel,
   extractSubagentPrompt,
   extractSubagentRole,
@@ -401,6 +416,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items.map((it) => (it.kind === 'user' ? it.text : ''))).toEqual([
       'Earlier prompt',
@@ -434,6 +451,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[1]).toMatchObject({ kind: 'user', id: 'u-2', turnSeq: 1 });
@@ -713,6 +732,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
 
     // User sends another "continue" prompt after seq 1.
@@ -744,6 +765,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', text: 'continue' });
@@ -780,6 +803,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({ kind: 'user', id: 'u-1', turnSeq: 1, text: 'continue' });
@@ -843,6 +868,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[0]).toMatchObject({
@@ -882,6 +909,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.items).toHaveLength(2);
     expect(store.items[1]).toMatchObject({
@@ -919,6 +948,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
 
     expect(store.items).toHaveLength(1);
@@ -1065,6 +1096,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: ['fix bug'],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     expect(store.queuedPrompts).toEqual(['fix bug']);
 
@@ -1259,6 +1292,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: ['child-snap-1'],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
 
     expect(snapStore.subagents).toEqual([
@@ -1626,6 +1661,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     ws1.receive({ type: 'exit', status: 'detached' });
     ws1.close();
@@ -1688,6 +1725,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     ws1.receive({ type: 'exit', status: 'detached' });
     ws1.close();
@@ -1712,6 +1751,8 @@ describe('HarnessStreamStore', () => {
       queued_prompts: [],
       subagent_ids: [],
       loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
     });
     ws2.receive({
       type: 'event',
@@ -2090,5 +2131,34 @@ describe('usage quota helpers', () => {
     expect(quotaTone(skewedAntigravity.status, claudeMax)).toBe('crit');
 
     expect(quotaMaxPct(skewedAntigravity)).toBe(96);
+  });
+
+  it('normalizes legacy PascalCase ACP tool inputs and tracks background shells', () => {
+    expect(
+      extractShellCommand({ CommandLine: 'cargo test --workspace', WaitMsBeforeAsync: 5000 }),
+    ).toBe('cargo test --workspace');
+    expect(
+      formatSubagentToolLine('File crates/blirp-agent/src/runtimes/acp.rs', {
+        Path: 'C:\\Users\\david\\blirp\\crates\\blirp-agent\\src\\runtimes\\acp.rs',
+        StartLine: 1,
+      }),
+    ).toEqual({
+      verb: 'Read',
+      target: 'C:\\Users\\david\\blirp\\crates\\blirp-agent\\src\\runtimes\\acp.rs',
+    });
+    expect(
+      formatSubagentToolLine('Run update_steps', {
+        steps: [
+          { title: 'One', status: 'done' },
+          { title: 'Two', status: 'in_progress' },
+        ],
+      }),
+    ).toEqual({
+      verb: 'Plan',
+      target: '2 steps',
+    });
+    expect(engineBadgeLabel({ engine_kind: 'runtime', provider_id: 'antigravity' })).toBe(
+      'Antigravity',
+    );
   });
 });

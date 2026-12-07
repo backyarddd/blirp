@@ -2,9 +2,11 @@ import { untrack } from 'svelte';
 import { harnessWsPath, socketUrl } from '../api/client';
 import type {
   ApprovalDecision,
+  BackgroundShell,
   BoardItem,
   DiffHunk,
   EffortLevel,
+  EngineCapabilities,
   HarnessClientMessage,
   HarnessEvent,
   HarnessServerMessage,
@@ -151,82 +153,122 @@ export function formatSubagentToolLine(
     typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)
       ? (inputPreview as Record<string, JsonValue>)
       : null;
-  const str = (key: string): string => {
-    const v = obj?.[key];
-    return typeof v === 'string' ? v.trim() : '';
+  const str = (...keys: string[]): string => {
+    for (const key of keys) {
+      const v = obj?.[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
   };
   const fallbackTarget = isEmptyInputPreview(inputPreview) ? '' : summarizeInput(inputPreview);
+  const rawTrimmed = name.trim();
 
-  switch (name.trim().toLowerCase()) {
+  // Normalize legacy ACP titles (`"File crates/..."`, `"Run update_steps"`, multi-line scripts).
+  if (rawTrimmed.startsWith('File ')) {
+    const fileTarget = str('file_path', 'path', 'Path', 'AbsolutePath', 'TargetFile') || rawTrimmed.slice(5).trim();
+    const isEdit = Boolean(obj && ('Content' in obj || 'content' in obj || 'Target' in obj || 'Edits' in obj || 'Replacement' in obj));
+    return { verb: isEdit ? 'Edit' : 'Read', target: fileTarget };
+  }
+  const cleanName = rawTrimmed.replace(/^Run\s+/i, '').trim();
+  const lower = cleanName.toLowerCase();
+
+  if (rawTrimmed.includes('\n') || rawTrimmed.length > 64) {
+    const cmd = str('command', 'CommandLine', 'cmd', 'Cmd');
+    if (cmd) return { verb: 'Run', target: clipText(cmd, 72) };
+  }
+
+  switch (lower) {
     case 'read_file':
+    case 'view_file':
     case 'read':
       return {
         verb: 'Read',
-        target: str('path') || str('file_path') || fallbackTarget,
+        target: str('file_path', 'path', 'Path', 'AbsolutePath', 'TargetFile') || fallbackTarget,
       };
     case 'grep':
+    case 'grep_search':
     case 'search_files': {
-      const pattern = str('pattern') || str('query');
-      const path = str('path') || str('file_path');
+      const pattern = str('pattern', 'Pattern', 'query', 'Query');
+      const path = str('path', 'file_path', 'SearchPath', 'DirectoryPath', 'Path');
       if (pattern && path) return { verb: 'Grep', target: `"${pattern}" in ${path}` };
       if (pattern) return { verb: 'Grep', target: `"${pattern}"` };
       if (path) return { verb: 'Grep', target: path };
       return { verb: 'Grep', target: fallbackTarget };
     }
-    case 'glob': {
-      const pattern = str('pattern');
-      const path = str('path') || str('dir');
+    case 'glob':
+    case 'find_by_name': {
+      const pattern = str('pattern', 'Pattern');
+      const path = str('path', 'dir', 'SearchPath', 'DirectoryPath');
       if (pattern && path) return { verb: 'Glob', target: `${pattern} in ${path}` };
       if (pattern) return { verb: 'Glob', target: pattern };
       if (path) return { verb: 'Glob', target: path };
       return { verb: 'Glob', target: fallbackTarget };
     }
     case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
+    case 'file_change':
     case 'edit':
       return {
         verb: 'Edit',
-        target: str('path') || str('file_path') || fallbackTarget,
+        target: str('file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath') || fallbackTarget,
       };
     case 'write_file':
+    case 'write_to_file':
     case 'write':
       return {
         verb: 'Write',
-        target: str('path') || str('file_path') || fallbackTarget,
+        target: str('file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath') || fallbackTarget,
       };
     case 'run_shell':
+    case 'run_command':
+    case 'shell':
     case 'bash':
     case 'powershell':
       return {
         verb: 'Run',
-        target: clipText(str('command') || str('cmd') || fallbackTarget, 72),
+        target: clipText(str('command', 'CommandLine', 'cmd', 'Cmd') || fallbackTarget, 72),
       };
     case 'web_fetch':
     case 'webfetch':
       return {
         verb: 'Fetch',
-        target: str('url') || fallbackTarget,
+        target: str('url', 'Url') || fallbackTarget,
       };
     case 'web_search':
     case 'websearch':
+    case 'search_web':
       return {
         verb: 'Search',
-        target: str('query') || fallbackTarget,
+        target: str('query', 'Query', 'pattern') || fallbackTarget,
       };
     case 'load_skill':
       return {
         verb: 'Skill',
         target: str('name') || fallbackTarget,
       };
+    case 'update_steps':
+    case 'update_board':
+    case 'todowrite': {
+      const steps = obj?.steps ?? obj?.items ?? obj?.todos;
+      const count = Array.isArray(steps) ? steps.length : 0;
+      return {
+        verb: 'Plan',
+        target: count > 0 ? `${count} ${count === 1 ? 'step' : 'steps'}` : fallbackTarget,
+      };
+    }
     case 'spawn_agent':
     case 'spawn_subagent':
+    case 'invoke_subagent':
     case 'agent':
+    case 'task':
       return {
         verb: 'Spawn',
-        target: str('description') || str('role') || str('Role') || fallbackTarget,
+        target: str('description', 'Role', 'role', 'subagent_type', 'TypeName') || fallbackTarget,
       };
     default:
       return {
-        verb: humanizeToolName(name),
+        verb: humanizeToolName(cleanName),
         target: fallbackTarget,
       };
   }
@@ -240,6 +282,8 @@ export function engineBadgeLabel(session: Pick<Session, 'engine_kind' | 'provide
       return 'Codex';
     case 'claude_code':
       return 'Claude Sub';
+    case 'antigravity':
+      return 'Antigravity';
     case 'opencode':
       return 'OpenCode';
     case 'copilot':
@@ -549,6 +593,8 @@ export class HarnessStreamStore {
   pendingApprovals: PendingApproval[] = $state.raw([]);
   queuedPrompts: string[] = $state.raw([]);
   loops: SessionLoop[] = $state.raw([]);
+  backgroundShells: BackgroundShell[] = $state.raw([]);
+  capabilities: EngineCapabilities | null = $state.raw(null);
   subagentIds: string[] = $state.raw([]);
   subagents: SubagentEntry[] = $state.raw([]);
   auditLog: AuditEntry[] = $state.raw([]);
@@ -590,6 +636,24 @@ export class HarnessStreamStore {
       if (s.status === 'working' || s.status === 'starting') count++;
     }
     return count;
+  }
+
+  get runningBackgroundShellsCount(): number {
+    let count = 0;
+    for (const sh of this.backgroundShells) {
+      if (sh.status === 'running') count++;
+    }
+    return count;
+  }
+
+  get activeShellTools(): Extract<StreamItem, { kind: 'tool' }>[] {
+    const out: Extract<StreamItem, { kind: 'tool' }>[] = [];
+    for (const it of this.items) {
+      if (it.kind === 'tool' && it.category === 'shell' && !it.finished) {
+        out.push(it);
+      }
+    }
+    return out;
   }
 
   get isStreamingAssistant(): boolean {
@@ -1038,6 +1102,8 @@ export class HarnessStreamStore {
         }
         this.subagents = [...this.#subagentById.values()];
         this.loops = parsed.loops ?? [];
+        this.backgroundShells = parsed.background_shells ?? [];
+        this.capabilities = parsed.capabilities ?? null;
         break;
       }
       case 'replay': {
@@ -1648,6 +1714,10 @@ export class HarnessStreamStore {
         this.loops = ev.loops;
         break;
       }
+      case 'background_shells_updated': {
+        this.backgroundShells = ev.shells;
+        break;
+      }
       case 'hook_executed': {
         audit.push({
           id: `aud-${seq}`,
@@ -1900,6 +1970,14 @@ export class HarnessStreamStore {
     return this.#send({ type: 'cancel_loop', loop_id: loopId });
   }
 
+  killBackgroundShell(shellId: string): boolean {
+    return this.#send({ type: 'kill_background_shell', shell_id: shellId });
+  }
+
+  dismissBackgroundShell(shellId: string): boolean {
+    return this.#send({ type: 'dismiss_background_shell', shell_id: shellId });
+  }
+
   approve(requestId: string, decision: ApprovalDecision, message: string | null = null): boolean {
     const sent = this.#send({ type: 'approve', request_id: requestId, decision, message });
     if (sent) {
@@ -1949,9 +2027,30 @@ export function summarizeInput(input: JsonValue): string {
   if (typeof input === 'object' && !Array.isArray(input)) {
     const obj = input as Record<string, JsonValue>;
     const preferred =
-      obj.command ?? obj.cmd ?? obj.path ?? obj.file_path ?? obj.pattern ?? obj.query ?? obj.url ?? obj.prompt;
+      obj.command ??
+      obj.CommandLine ??
+      obj.cmd ??
+      obj.Cmd ??
+      obj.file_path ??
+      obj.path ??
+      obj.Path ??
+      obj.AbsolutePath ??
+      obj.TargetFile ??
+      obj.FilePath ??
+      obj.SearchPath ??
+      obj.DirectoryPath ??
+      obj.pattern ??
+      obj.Pattern ??
+      obj.query ??
+      obj.Query ??
+      obj.url ??
+      obj.Url ??
+      obj.description ??
+      obj.Role ??
+      obj.prompt ??
+      obj.Prompt;
     if (typeof preferred === 'string' && preferred.trim()) {
-      return preferred.trim().slice(0, 140);
+      return preferred.trim().replace(/\s+/g, ' ').slice(0, 140);
     }
   }
   try {
@@ -1966,8 +2065,10 @@ export function extractShellCommand(input: JsonValue): string {
   if (typeof input === 'string') return input;
   if (typeof input === 'object' && input !== null && !Array.isArray(input)) {
     const obj = input as Record<string, JsonValue>;
-    if (typeof obj.command === 'string') return obj.command;
-    if (typeof obj.cmd === 'string') return obj.cmd;
+    for (const key of ['command', 'CommandLine', 'cmd', 'Cmd', 'script'] as const) {
+      const v = obj[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
   }
   return summarizeInput(input);
 }

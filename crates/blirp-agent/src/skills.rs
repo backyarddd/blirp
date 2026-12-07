@@ -229,8 +229,9 @@ pub fn discover_custom_commands_in(
             description: skill.description,
             source: format!("skill:{}", skill.source),
             prompt: format!(
-                "Use the skill `{}` via load_skill and follow its instructions.",
-                skill.name
+                "Use the skill `{}` (read `{}` or call `load_skill`) and follow its instructions.",
+                skill.name,
+                skill.path.display()
             ),
         });
     }
