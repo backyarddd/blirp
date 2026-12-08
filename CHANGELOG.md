@@ -10,6 +10,30 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- **Universal cross-model `spawn_agent` MCP bridge & Agents drawer model pills**: added an ephemeral per-turn loopback Streamable HTTP MCP server (`BlirpMcpServer`) that projects blirp's unified `spawn_agent` into every connected runtime (`codex`, `claude_code`, `antigravity`, `opencode`, `copilot`, `gemini_cli`, and custom ACP runtimes), with dynamic connected-provider discovery (built-in native APIs, local Ollama `/api/tags`, OpenRouter, subscription/ACP CLIs, and custom providers), depth-2 omission, clean stream dedupe, and compact model pills on every row in the Agents drawer.
+- **Unified runtime tools, policy, capabilities & background shells UI**: normalized ACP tool names and PascalCase inputs to canonical form, emitted ACP `FileDiff` events, unified subagent routing and `PolicyEngine` across all runtimes, exposed `EngineCapabilities` to the UI, and added live `BackgroundShell` tracking in a composer strip, `ShellsPopup`, and `/shells` with native shell kill support.
+- **Real child subagents, inline mini-session cards & background subagents**: promoted subagents to real persisted child sessions with inline `SubagentBlock` mini-session cards, live follow-up/steer messaging, `run_in_background` auto-reporting, usage roll-up, and a dedicated child session header with back-to-parent navigation.
+- **Unified context layer, `/loop` scheduler & full lifecycle hooks**: added daemon-side `/loop` recurring prompt scheduler, 12 Claude/Codex-style lifecycle hooks (`HooksPopup`, `GET/PUT /api/sessions/{id}/hooks`), steer framing, task-board reminders, microcompaction, `/compact` on all engines, and lossless handoffs across every engine.
+- **Session file editor, clickable file links & interactive question popups**: added `GET/PUT /api/sessions/{id}/file`, `FileEditorTab` for editing files clicked from chat or diffs, and `QuestionPopup` for structured `ask_user` prompts.
+- **Redesigned harness workspace, Agents & Files drawers, Ctrl+K palette & local dev updater**: introduced a 42px single-row header, right-side Agents & Files drawer tabs, resizable sidebar/memory/drawer panels, single-line composer with rich context popover and rewind-to-composer, Ctrl+K command palette, per-session drafts, `blirp update --from-local` with SHA-256 backup/rollback (`--rollback`), and detached `scripts/local-stage.{ps1,sh}` staging/sandbox scripts.
+
+### Changed
+
+- **Sync protocol upgraded to v5** (`SYNC_VERSIONS = &[5]`): paired machines must update to 0.6.0 for replication and remote harness tunneling.
+- **Collapsed Antigravity effort variants**: `agy models` (`agy_models_v3.json`) collapses effort-suffixed variants into one base model with `effort_levels`, while ACP resolves model + effort to the wire ID and legacy suffixed IDs continue to map cleanly.
+
+### Fixed
+
+- **Provider detection, shell-task filtering & runtime stability**: added a 10 s `--version` probe with a 10-min success cache (treating slow ACP CLI timeouts as installed), filtered Claude background shell tasks out of the Agents tab, fixed ACP tool classification (no longer misclassifying unknown tools as Shell), deduped Claude sessions, fixed Codex MCP `isError` / server qualification and quota/compact edge cases, reconnected session streams cleanly on resume with lag-reset replay recovery, added atomic `[Image #N]` token deletion, and expanded chat syntax highlighting.
+
+### Notes
+
+- Update every paired machine to 0.6.0 for sync protocol v5.
+
 ## [0.5.6] - 2026-12-05
 
 ### Added
@@ -618,7 +642,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.0
 [0.5.6]: https://github.com/backyarddd/blirp/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.5
 [0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
