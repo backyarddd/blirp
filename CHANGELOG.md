@@ -10,7 +10,7 @@ so every tag needs one.
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-08
+## [0.6.1] - 2026-12-08
 
 ### Added
 
@@ -23,16 +23,17 @@ so every tag needs one.
 
 ### Changed
 
-- **Sync protocol upgraded to v5** (`SYNC_VERSIONS = &[5]`): paired machines must update to 0.6.0 for replication and remote harness tunneling.
+- **Sync protocol upgraded to v5** (`SYNC_VERSIONS = &[5]`): paired machines must update to 0.6.1 for replication and remote harness tunneling.
 - **Collapsed Antigravity effort variants**: `agy models` (`agy_models_v3.json`) collapses effort-suffixed variants into one base model with `effort_levels`, while ACP resolves model + effort to the wire ID and legacy suffixed IDs continue to map cleanly.
 
 ### Fixed
 
 - **Provider detection, shell-task filtering & runtime stability**: added a 10 s `--version` probe with a 10-min success cache (treating slow ACP CLI timeouts as installed), filtered Claude background shell tasks out of the Agents tab, fixed ACP tool classification (no longer misclassifying unknown tools as Shell), deduped Claude sessions, fixed Codex MCP `isError` / server qualification and quota/compact edge cases, reconnected session streams cleanly on resume with lag-reset replay recovery, added atomic `[Image #N]` token deletion, and expanded chat syntax highlighting.
+- **Security**: upgraded `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`).
 
 ### Notes
 
-- Update every paired machine to 0.6.0 for sync protocol v5.
+- Update every paired machine to 0.6.1 for sync protocol v5.
 
 ## [0.5.6] - 2026-12-05
 
@@ -642,8 +643,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.0...HEAD
-[0.6.0]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.0
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.1
 [0.5.6]: https://github.com/backyarddd/blirp/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.5
 [0.5.3]: https://github.com/backyarddd/blirp/compare/v0.5.2...v0.5.3
