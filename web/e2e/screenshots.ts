@@ -250,18 +250,102 @@ async function main(): Promise<void> {
     mkdirSync(join(userHome, '.claude', 'projects'), { recursive: true });
     mkdirSync(join(userHome, 'AppData', 'Local', 'Temp'), { recursive: true });
 
-    let mockStep = 0;
+    let parentStep = 0;
     mockServer = createServer((req, res) => {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
-        mockStep++;
+        // Handle OpenRouter model catalog / key probes cleanly if requested.
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ data: [] }));
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
         });
-        if (mockStep === 1) {
+
+        // Distinguish fresh child subagent turns (2-message [system, user] history) from parent turns.
+        let childPrompt = '';
+        try {
+          const parsed = JSON.parse(body || '{}') as { messages?: { role?: string; content?: unknown }[] };
+          const msgs = parsed.messages ?? [];
+          if (msgs.length === 2 && msgs[1]?.role === 'user' && typeof msgs[1].content === 'string') {
+            childPrompt = msgs[1].content;
+          }
+        } catch {}
+
+        if (childPrompt.includes('Audit pagination edge cases in src/orders.js')) {
+          const chunks = [
+            {
+              choices: [
+                {
+                  delta: {
+                    content:
+                      'Verified cursor bounds in `src/orders.js`: unknown cursors fall back cleanly to index `0`, `limit` clamps to `1..100`, and `next_cursor` is `null` on the final page.',
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 6420, completion_tokens: 48, prompt_cache_hit_tokens: 4100 },
+            },
+          ];
+          for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        if (childPrompt.includes('Review test coverage for orders and webhooks')) {
+          const chunks = [
+            {
+              choices: [
+                {
+                  delta: {
+                    content:
+                      'Reviewed `test/orders.test.js` and `test/webhooks.test.js`: first, middle, and final cursor pages plus empty-order totals are covered cleanly.',
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 5890, completion_tokens: 42, prompt_cache_hit_tokens: 3900 },
+            },
+          ];
+          for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        if (childPrompt.includes('Check CHANGELOG.md and README.md for pagination docs')) {
+          const chunks = [
+            {
+              choices: [
+                {
+                  delta: {
+                    content:
+                      '`CHANGELOG.md` already documents `GET /orders` cursor pagination and `README.md` includes the `npm test` pre-push note.',
+                  },
+                },
+              ],
+            },
+            {
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 4120, completion_tokens: 34, prompt_cache_hit_tokens: 2800 },
+            },
+          ];
+          for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+
+        parentStep++;
+        if (parentStep === 1) {
           const chunks = [
             {
               choices: [
@@ -288,7 +372,7 @@ async function main(): Promise<void> {
                             items: [
                               { id: '1', title: 'Audit cursor bounds in src/orders.js', status: 'done' },
                               { id: '2', title: 'Clamp page limit to 1..100', status: 'done' },
-                              { id: '3', title: 'Verify node test suite passes', status: 'in_progress' },
+                              { id: '3', title: 'Run cross-model verification & tests', status: 'in_progress' },
                             ],
                           }),
                         },
@@ -332,7 +416,7 @@ async function main(): Promise<void> {
           res.end();
           return;
         }
-        if (mockStep === 2) {
+        if (parentStep === 2) {
           const cmd =
             process.platform === 'win32'
               ? "Write-Host \"`e[32mPASS`e[0m test/orders.test.js (5/5 tests) `e[90m18ms`e[0m\"; Write-Host \"`e[36mOK`e[0m cursor bounds verified\""
@@ -355,8 +439,83 @@ async function main(): Promise<void> {
               ],
             },
             {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 1,
+                        id: 'call_sub_1',
+                        type: 'function',
+                        function: {
+                          name: 'spawn_agent',
+                          arguments: JSON.stringify({
+                            description: 'Audit pagination edge cases',
+                            agent_type: 'reviewer',
+                            provider_id: 'openrouter',
+                            model: 'anthropic/claude-sonnet-4.6',
+                            prompt: 'Audit pagination edge cases in src/orders.js.',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 2,
+                        id: 'call_sub_2',
+                        type: 'function',
+                        function: {
+                          name: 'spawn_agent',
+                          arguments: JSON.stringify({
+                            description: 'Review error handling & tests',
+                            agent_type: 'research',
+                            provider_id: 'openrouter',
+                            model: 'openai/gpt-5',
+                            prompt: 'Review test coverage for orders and webhooks.',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 3,
+                        id: 'call_sub_3',
+                        type: 'function',
+                        function: {
+                          name: 'spawn_agent',
+                          arguments: JSON.stringify({
+                            description: 'Check changelog & docs',
+                            agent_type: 'research',
+                            provider_id: 'deepseek',
+                            model: 'deepseek-flash',
+                            prompt: 'Check CHANGELOG.md and README.md for pagination docs.',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+            {
               choices: [{ delta: {}, finish_reason: 'tool_calls' }],
-              usage: { prompt_tokens: 19240, completion_tokens: 95, prompt_cache_hit_tokens: 16800 },
+              usage: { prompt_tokens: 19240, completion_tokens: 245, prompt_cache_hit_tokens: 16800 },
             },
           ];
           for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
@@ -370,14 +529,14 @@ async function main(): Promise<void> {
               {
                 delta: {
                   content:
-                    'Hardened `paginate()` in `src/orders.js` so `limit` is clamped to `1..100` and unknown cursors safely start from index `0`.\n\n- **File changed:** `src/orders.js` (`+3 -1`)\n- **Verification:** `PASS test/orders.test.js (5/5 tests)`',
+                    'Hardened `paginate()` in `src/orders.js` so `limit` is clamped to `1..100` and unknown cursors safely start from index `0`.\n\n- **File changed:** `src/orders.js` (`+3 -1`)\n- **Verification:** `PASS test/orders.test.js (5/5 tests)`\n- **Cross-model checks:** Claude Sonnet, GPT-5, and DeepSeek Flash subagents all verified edge cases, tests, and docs with zero issues.',
                 },
               },
             ],
           },
           {
             choices: [{ delta: {}, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 21450, completion_tokens: 142, prompt_cache_hit_tokens: 18900 },
+            usage: { prompt_tokens: 21450, completion_tokens: 162, prompt_cache_hit_tokens: 18900 },
           },
         ];
         for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
@@ -404,10 +563,15 @@ async function main(): Promise<void> {
       JSON.stringify({ api_key: 'sk-demo-local-mock' }),
     );
     writeFileSync(
+      join(blirpHome, 'secrets', 'providers', 'openrouter.json'),
+      JSON.stringify({ api_key: 'sk-or-demo-local-mock' }),
+    );
+    writeFileSync(
       join(blirpHome, 'config.toml'),
       '[machine]\nname = "workstation"\n\n[memory]\nsummarizer = "none"\n\n[sync]\nrelay = "disabled"\n\n[update]\ncheck = false\n\n' +
         '[harness]\ndefault_provider = "deepseek"\ndefault_model = "deepseek-reasoner"\ndefault_permission_mode = "bypass"\n\n' +
         `[providers.deepseek]\nenabled = true\nbase_url = "http://127.0.0.1:${mockPort}/v1"\n\n` +
+        `[providers.openrouter]\nenabled = true\nbase_url = "http://127.0.0.1:${mockPort}/v1"\n\n` +
         demoShell(path),
     );
     // Allowlist, not the parent environment: anything else (SHELL, ZDOTDIR, HISTFILE, BASH_ENV,
@@ -519,13 +683,13 @@ async function main(): Promise<void> {
     await api('PATCH', `/api/sessions/${harness.id}`, { title: 'Harden cursor pagination bounds' });
     await waitFor('the demo harness turn to finish', 30_000, async () => {
       const s = await api<Session>('GET', `/api/sessions/${harness.id}`);
-      return s.status === 'idle' && mockStep >= 3 ? true : undefined;
+      return s.status === 'idle' && parentStep >= 3 ? true : undefined;
     });
 
     // Only what this script seeded may exist: proves nothing from the real home was ingested.
     const all = await api<{ items: Session[] }>('GET', '/api/sessions?limit=200&include_children=true');
     const projects = await api<Project[]>('GET', '/api/projects');
-    if (all.items.length !== 5) throw new Error(`expected 5 demo sessions, found ${all.items.length}`);
+    if (all.items.length !== 8) throw new Error(`expected 8 demo sessions (5 top-level + 3 subagents), found ${all.items.length}`);
     const names = projects.map((p) => p.name).sort();
     if (names.join() !== 'acme-api,design-notes,infra') throw new Error(`unexpected projects: ${names.join(', ')}`);
 
@@ -573,11 +737,17 @@ async function main(): Promise<void> {
     await page.goto(`${url}/sessions/${harness.id}`);
     await page.getByText('Hardened').first().waitFor({ timeout: 15_000 });
     // Close Memory panel if open so the Review-to-Ship drawer takes center stage cleanly.
-    const memToggle = page.getByRole('button', { name: 'Memory panel', exact: true });
-    if ((await memToggle.getAttribute('aria-pressed')) === 'true') await memToggle.click();
-    await page.getByRole('button', { name: /^Review\s+\d/ }).first().click();
+    const closeMemBtn = page.locator('button[aria-label="Close memory panel"]').first();
+    if (await closeMemBtn.isVisible().catch(() => false)) await closeMemBtn.click();
+    await page.locator('button[title="Review file changes"]').first().click();
     await page.getByRole('button', { name: /Cross-Model Review/i }).waitFor({ timeout: 10_000 });
     await shot('harness');
+
+    // 1b. Cross-Model Subagents & Agents drawer with model pills.
+    await page.locator('button[title="Inspect subagents (Alt+Left)"]').first().click();
+    await page.locator('.agents-panel').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.locator('.agents-list .agent-row').first().waitFor({ state: 'visible', timeout: 10_000 });
+    await shot('agents');
 
     // 2. Terminal workspace: live terminal with the memory panel showing what the session was given.
     await page.goto(`${url}/sessions/${tests.id}`);

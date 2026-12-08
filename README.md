@@ -2,200 +2,217 @@
 
 # blirp
 
-**A local-first, multi-model AI coding harness and terminal workspace with automatic cross-agent project memory and encrypted multi-PC sync.**
+**A local-first, multi-model coding-agent harness with universal cross-model subagents, automatic project memory, and encrypted multi-PC sync.**
 
 [![CI](https://github.com/backyarddd/blirp/actions/workflows/ci.yml/badge.svg)](https://github.com/backyarddd/blirp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/backyarddd/blirp?display_name=tag)](https://github.com/backyarddd/blirp/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)
 
-[Install](#install) · [Quick start](#quick-start) · [Native harness](#native-agent-harness) · [How memory works](#how-memory-works) · [Supported agents & providers](#supported-agents--providers) · [Docs](docs/README.md)
+[Install](#install) · [Quick start](#quick-start) · [Core capabilities](#core-capabilities) · [Screenshots](#screenshots) · [Providers & runtimes](#supported-providers--runtimes) · [Docs](docs/README.md)
 
 </div>
 
-![blirp Native Harness workspace: structured reasoning, tool diffs, ANSI shell verification, and the Review-to-Ship drawer with inline comments, staging, commit, push, PR, and cross-model review](docs/images/harness.png)
+![blirp 0.6.0 workspace: structured reasoning, inline cross-model subagent cards, Review-to-Ship diff drawer with Cross-Model Review, and live project memory](docs/images/harness.png)
 
-blirp is a free, open-source single-binary Rust daemon, desktop app, and LAN mobile portal for coding agents. Run models directly through blirp's **Native Agent Harness** (direct APIs, headless Codex / Claude Code / Antigravity / ACP runtimes), or run unmodified CLI agents in real terminal tabs. Every session gets automatic, redacted, cross-agent project memory and replicates end-to-end encrypted across your own machines.
+**blirp** is a free, open-source single-binary Rust daemon, desktop app (Tauri), and LAN mobile portal built as **its own coding-agent harness**. Instead of wrapping CLIs in raw terminal windows or locking you into one vendor, blirp puts direct API models and headless subscription/ACP CLIs (Claude Code, Codex, Antigravity, OpenCode, Copilot, Gemini CLI, Ollama, and custom providers) behind one unified event stream, live mid-session model switching, universal cross-model subagents, automatic redacted project memory, and end-to-end encrypted multi-machine sync.
 
-> **Status:** pre-1.0 (0.x). Data formats can still change between minor versions.
+> **Status:** pre-1.0 (`0.6.x`). Sync protocol is v5 (pair machines on the same minor version).
 
-## Why
+---
 
-Coding agents forget everything between sessions, lock you into one vendor's model or cloud relay, and scatter approvals and diffs across half a dozen terminal windows.
+## Why blirp?
 
-blirp brings them into one fast local workspace:
-- Switch models or providers mid-session without losing context.
-- Review diffs line-by-line, comment directly back to the agent, rewind any turn atomically, or run a 1-click cross-model review before committing and opening a PR.
-- Keep a versioned project brief, decisions, open threads, gotchas, and wiki automatically distilled from both native harness turns and external CLI transcripts.
-- Pair your desktop, laptop, and home server or VPS directly over encrypted QUIC (`iroh`) with no vendor account and no cloud proxy.
+Most AI coding workflows force painful trade-offs: pick one vendor's model, juggle half a dozen disconnected terminals, lose project context every time you open a fresh session, and re-configure rules, MCP servers, and hooks per tool.
 
-## Native Agent Harness
+blirp fixes that from the ground up:
 
-- **Multi-provider & zero-PTY runtimes.** Talk directly to Anthropic, OpenAI Responses, DeepSeek, OpenRouter (with 1-click OAuth PKCE), Gemini, and Ollama/OpenAI-compatible endpoints, or drive installed subscription/ACP CLIs headlessly (`codex`, `claude`, `agy` Antigravity CLI, `opencode`, `copilot`, `gemini`, or custom ACP binaries) with automatic binary detection.
-- **Mid-session switching & steering.** Switch models/providers live with `/model` (`Ctrl+M` / `Cmd+M`), cycle reasoning effort (`/effort`) and permission modes (`Shift+Tab`: `ask`, `auto_edit`, `plan`, `bypass`), queue prompts or steer mid-turn (`Ctrl+Enter`), and inspect real-time context utilization and prompt-cache hits with automatic or manual `/compact`.
-- **Review-to-Ship drawer & atomic `/rewind`.** Toggle unified or split diffs, click any diff line to queue inline review comments back to the agent, stage/unstage files, commit, push, check/create GitHub PRs via `gh`, run a 1-click **Cross-Model Review** pass, or rewind code and conversation back to any turn (or fork from it).
-- **Parallel subagents, skills, hooks & tools.** Spawn parallel worktree-isolated subagents on any provider/model under a strict parent permission ceiling; auto-discover `SKILL.md` skills, custom slash commands, and hierarchical `AGENTS.md`/`CLAUDE.md`; trigger `@`-mentions for files/skills/memory; configure deterministic lifecycle hooks (`PreToolUse`, `PostEdit`, `PostToolUse`, `PreCompact`, `Stop`), glob allow/deny rules, provider failover chains, per-session USD spend caps, SSRF-safe `web_fetch`, structured `ask_user`, MCP servers (global + trusted repo `.mcp.json`), image/video attachments + lightbox, and push-to-talk voice dictation.
-- **Global Attention Inbox & multi-session layouts.** Single pane, up to 4-pane Split View (including 2-model side-by-side bakeoff), draggable Grid View, and a top-bar **Attention Inbox** (`Alt+N` jumps to the next waiting session) with inline approve/deny and `ask_user` replies across every project and machine.
+- **One harness, every backend.** Mix your existing CLI subscriptions (`claude`, `codex`, `agy`, `opencode`, `copilot`, `gemini`) with direct API keys (Anthropic, OpenAI, DeepSeek, OpenRouter OAuth, Gemini, Ollama, custom OpenAI-compatible, custom ACP) in the same workspace — and switch models mid-session without losing context.
+- **Universal cross-model subagents.** Any session on any connected backend can spawn real, inspectable child subagents on *any other* connected model or provider (e.g., an Antigravity or Claude session dispatching Gemini, Claude, GPT, and DeepSeek subagents in parallel).
+- **Own your config once.** Define skills, slash commands, instructions (`AGENTS.md`), rules, MCP servers (`.blirp/mcp.json`), and lifecycle hooks once in `.blirp/` and `~/.blirp/` — blirp projects them consistently into every engine.
+- **Automatic memory that survives across agents.** Every session is redacted for secrets, distilled into a versioned project brief plus typed records and wiki pages, and injected automatically into the next session.
+- **Zero accounts, zero cloud relay.** All state lives locally in `~/.blirp` (API keys stay local and never sync). Pair your desktop, laptop, and home server or VPS directly over encrypted QUIC (`iroh`).
 
-## Terminal Sessions, Memory & Multi-PC Sync
+---
 
-**Real terminals & worktrees**
-- **Real terminals.** Run unmodified CLI agents in a pseudo-terminal (ConPTY on Windows) rendered with xterm.js and kitty keyboard protocol, or open an inline `/terminal` shell inside any harness session.
-- **Worktree bootstrap.** Launch any session in an isolated git worktree (`blirp/<name>`), with optional `.worktreeinclude` / `.blirp/worktree.toml` file copying (e.g. `.env.local`) and auto-allocated `BLIRP_PORT`.
-- **Headless CLI & editor interop.** Run single-shot tasks in scripts/CI with `blirp run`, or connect Zed, JetBrains, and Neovim to blirp's native harness and synced memory via `blirp acp`.
+## Core capabilities
 
-**Automatic project memory**
-- **Automatic & redacted.** Both native harness turns and external CLI transcripts are redacted for secrets, then summarized by the summarizer you choose: `auto`, `native` (with optional dedicated `distill_provider`/`distill_model`), `claude`, `codex`, `ollama`, or `none`.
-- **Visible, editable & searchable.** Versioned briefs with revert, typed records (`decision`, `plan`, `note`, `open_thread`, `gotcha`), project wiki, FTS5 search, `blirp mem`, in-process memory tools, and an inbound MCP server (`blirp mcp`).
+### 1. Universal cross-model subagents & Agents drawer
+- **Works from every connected runtime and API provider.** Native API sessions call `spawn_agent` directly; external CLI/ACP runtimes (`claude_code`, `codex`, `antigravity`, `opencode`, `copilot`, `gemini_cli`, and custom ACP runtimes) automatically receive an ephemeral per-turn loopback MCP bridge exposing the same unified `spawn_agent` tool with a live catalog of all connected providers and models.
+- **Real persisted child sessions.** Every subagent runs as a real child session (with nested depth cap, permission ceiling clamping, optional isolated git worktree, and `run_in_background` auto-reporting) and rolls token/cost usage back up to the parent.
+- **Inspect, steer, and open.** Track all child subagents in the **Agents** header badge, the right-side **Agents** drawer (with status, model pills, and durations), the sidebar tree, and inline clickable `SubagentBlock` cards. Click any subagent to open its full transcript, send live follow-ups/steers, or stop it without interrupting the parent.
 
-**Multi-PC mesh & mobile portal**
-- **Self-hosted encrypted hub.** Pair machines with an 8-character code, join link (`blirp://join/...`), or QR code. Projects, sessions, files, and memory replicate end-to-end encrypted over QUIC (`iroh`).
-- **Remote & cloud sessions.** Start native harness or terminal sessions on any paired PC or always-on hub (with sleep prevention while active) and stream diffs, approvals, and terminals remotely.
-- **LAN web portal & webhooks.** Serve the same UI over HTTPS on your LAN (or behind `tailscale serve`) for phones and tablets with per-device permissions (`control`, `files`, `admin`), plus optional Slack/Discord/webhook notifications on `waiting`, `completed`, and `failed` transitions.
+### 2. Unified steering, context, compaction & quotas
+- **Non-destructive in-turn steering & daemon prompt queue.** Queue multiple follow-ups, reorder/edit/remove queued prompts, or steer a busy turn mid-flight (`Ctrl+Enter`) across Native, Claude Code, Codex, and ACP without killing the process tree or subagents.
+- **Context & compaction everywhere.** Real-time context occupancy and prompt-cache meter, task-board reminders, microcompaction, `/compact` on every engine, and lossless handoffs when switching engines or resuming after a restart.
+- **Live CLI & API quotas.** Built-in quota tracking for Antigravity (`agy`), Codex, Claude Code, and OpenRouter, surfaced in the header usage pill, `/cost` popup, and Settings.
 
-**No accounts, no telemetry, no blirp servers.** All state stays in `~/.blirp` (`%USERPROFILE%\.blirp` on Windows). API keys and OAuth tokens stay strictly local (`0600` files under `~/.blirp/secrets`, never synced).
+### 3. Review, edit, rewind & ship
+- **Review-to-Ship drawer.** Unified and split syntax-highlighted diffs (`highlight.js`), clickable inline line review comments routed back to the agent, per-file stage/unstage, commit, push, GitHub PR status/creation via `gh`, and 1-click **Cross-Model Review**.
+- **In-app file editor & interactive popups.** Click any file link in chat or diffs to edit it in the **Files** drawer tab (`GET/PUT /api/sessions/{id}/file`); answer structured agent prompts cleanly via `QuestionPopup` (`ask_user`).
+- **Atomic `/rewind` & background shells.** Rewind code + chat, code only, or fork from any turn; monitor live background shells from a composer strip, `ShellsPopup`, and `/shells` (with kill support for native shells).
+
+### 4. Automation, hooks, MCP & multi-session layouts
+- **12 lifecycle hooks & `/loop`.** Configure Claude/Codex-style hooks (`PreToolUse`, `PostEdit`, `PostToolUse`, `SubagentStart`, `SubagentStop`, `PreCompact`, `Stop`, etc.) in `HooksPopup`, `config.toml`, or `hooks.json`, and run recurring prompt loops via `/loop`.
+- **Slash commands, `@`-mentions & `Ctrl+K`.** Dedicated popups for `/model`, `/effort`, `/mode` (`ask`, `auto_edit`, `plan`, `bypass`), `/mcp` (search tools, reconnect, manage project trust), `/hooks`, `/shells`, `/skills`, `/status`, `/cost`, `/rewind`, `/compact`, `/review`, `/board`, `/audit`, `/memory`, `/terminal`, plus inline `[Image #N]` attachments and push-to-talk dictation.
+- **Flexible workspace layouts.** Single pane, up to 4-pane **Split View** (including 2-model side-by-side bakeoff), interactive **Grid View** (full live harness streams inside tiles), resizable sidebar/drawer/memory panels, per-session drafts, and a global **Attention Inbox** (`Alt+N`) across all projects and machines.
+- **Headless CLI & IDE interop.** Run single-shot tasks with `blirp run`, expose blirp to Zed/JetBrains/Neovim via `blirp acp`, or still open real PTY terminal sessions (ConPTY on Windows) whenever you want a raw shell.
+
+---
 
 ## Screenshots
 
 <table>
   <tr>
+    <td width="50%"><img src="docs/images/agents.png" alt="Agents drawer showing cross-model subagents with model pills alongside inline SubagentBlock cards"></td>
+    <td width="50%"><img src="docs/images/providers.png" alt="Settings, Providers and Models: usage and quota dashboard, default harness, auto-detected CLIs, and direct API providers"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Cross-model subagents &amp; Agents drawer.</b> Spawn and inspect subagents across models with model pills and full child transcripts.</sub></td>
+    <td align="center"><sub><b>Providers, quotas &amp; usage.</b> Auto-detected CLI subscriptions, direct API keys, OAuth, and live spend/quota tracking.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/images/new-session.png" alt="New Session dialog with Native Harness and Terminal/CLI tabs, provider and model pickers, 2-model bakeoff, effort and permissions, and worktree toggle"></td>
+    <td width="50%"><img src="docs/images/memory.png" alt="Project Memory tab showing the versioned brief and typed records filtered by decisions, open threads, and gotchas"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>New session.</b> Pick any provider and model, launch a 2-model bakeoff, or isolate in a git worktree.</sub></td>
+    <td align="center"><sub><b>Project memory.</b> Versioned brief, decisions, open threads, and gotchas automatically injected into new sessions.</sub></td>
+  </tr>
+  <tr>
     <td width="50%"><img src="docs/images/workspace.png" alt="Live terminal workspace with project memory panel showing injected brief and open threads"></td>
-    <td width="50%"><img src="docs/images/providers.png" alt="Settings, Providers and Models: default harness model, safety/fallback/webhook guardrails, direct API providers, and auto-detected CLIs"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Terminal workspace &amp; memory.</b> Real PTY tabs alongside injected project memory.</sub></td>
-    <td align="center"><sub><b>Providers, safety &amp; auto-detected CLIs.</b> API keys, OAuth, failover chains, and local runtimes.</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/images/new-session.png" alt="New Session dialog with Native Harness and Terminal/CLI tabs, model selector, Compare 2 models bakeoff, effort and permission controls, and worktree toggle"></td>
-    <td width="50%"><img src="docs/images/memory.png" alt="Project Memory tab showing the versioned brief and typed records filtered by decisions, open threads and gotchas"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>New session.</b> Native Harness or Terminal/CLI, presets, 2-model bakeoff, or isolated worktree.</sub></td>
-    <td align="center"><sub><b>Project memory.</b> Versioned brief and records injected into every new session.</sub></td>
-  </tr>
-  <tr>
     <td width="50%"><img src="docs/images/sync.png" alt="Settings, Machines and Sync: hub role, pairing code, invite link, and QR code"></td>
-    <td width="50%" align="center"><img src="docs/images/mobile.png" width="260" alt="Phone-width project page served over the LAN web portal"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Hub pairing.</b> Encrypted QUIC mesh via pairing code, invite link, or QR.</sub></td>
-    <td align="center"><sub><b>Phone width.</b> Same UI served by a hub's LAN portal for mobile review and approvals.</sub></td>
+    <td align="center"><sub><b>Terminal &amp; memory panel.</b> Real PTY tabs alongside live injected project memory.</sub></td>
+    <td align="center"><sub><b>Encrypted hub pairing.</b> Pair PCs over QUIC (<code>iroh</code>) via code, join link, or QR — no cloud accounts.</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/images/mobile.png" width="280" alt="Phone-width project page served over the LAN web portal"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><sub><b>LAN mobile portal.</b> Review diffs, approve tools, and start sessions from your phone over HTTPS.</sub></td>
   </tr>
 </table>
 
+---
+
 ## Install
 
-macOS / Linux (x86_64 or arm64):
+**macOS / Linux** (`x86_64` or `arm64`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/backyarddd/blirp/main/install.sh | sh
 ```
 
-Windows 10 1809+ / 11, in PowerShell:
+**Windows 10 1809+ / 11** (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/backyarddd/blirp/main/install.ps1 | iex
 ```
 
-This installs the `blirp` CLI and desktop app after verifying every download against `SHA256SUMS.txt` and its signature, plus any missing prerequisite (`BLIRP_NO_PREREQS=1` disables prerequisite checks). blirp itself needs no admin rights. Update with `blirp update`, remove with `blirp uninstall`.
+Both installers verify every download against `SHA256SUMS.txt` and its minisign signature, and install the `blirp` CLI plus desktop app without admin rights (`BLIRP_NO_PREREQS=1` skips prerequisite checks).
 
-Options (`--no-app`, `--service`, `--version X`), manual downloads, and platform details: [docs/install.md](docs/install.md). To build from source, see [Building from source](#building-from-source).
+- Update anytime: `blirp update` (or test local builds safely with `blirp update --from-local <path>` and `blirp update --rollback`)
+- Remove cleanly: `blirp uninstall`
+- Flags (`--no-app`, `--hub`, `--service`, `--version X`) and manual archives: [docs/install.md](docs/install.md)
+
+---
 
 ## Quick start
 
-1. **Run `blirp`.** Starts the daemon and opens the desktop app (or browser UI, already signed in).
-2. **Connect a provider or use installed CLIs.** Open **Settings > Providers & Models** to auto-detect local CLIs (`codex`, `claude`, `agy`, `opencode`, `copilot`, `gemini`), connect OpenRouter in one click, or paste an API key.
-3. **Start a session.** Press `Ctrl+T` (`Cmd+T` on macOS), choose **Native Harness** or **Terminal / CLI**, pick a project, and go.
-4. **Review & ship.** Open **Review** to inspect diffs, click lines to queue review feedback back to the agent, run a **Cross-Model Review**, rewind to any turn, or stage, commit, push, and create a PR.
-5. **Optional:** `blirp hooks install` gives sessions started in your own terminal the same automatic memory; `blirp skills install` installs blirp's skills into external agents ([Agent skills](docs/skills.md)).
+1. **Run `blirp`.** Starts the local daemon and opens the desktop app (or signed-in browser UI).
+2. **Connect providers or CLIs.** Open **Settings > Providers & Models** — installed CLIs (`claude`, `codex`, `agy`, `opencode`, `copilot`, `gemini`) are auto-detected, OpenRouter connects via 1-click OAuth, and API keys or local Ollama endpoints take seconds.
+3. **Start a session (`Ctrl+T` / `Cmd+T`).** Pick a project, choose any provider and model, and prompt.
+4. **Orchestrate & ship.** Spawn cross-model subagents into the **Agents** drawer, review diffs and click lines to comment in **Review**, edit files in **Files**, rewind any turn with `/rewind`, or stage, commit, push, and open a PR.
 
-Closing the window keeps the daemon and every session running; the tray icon brings it back.
+Closing the desktop window leaves the daemon and all sessions running; click the tray icon to bring it back.
 
 ```sh
 blirp status                         # daemon status, port, version
 blirp run "Fix failing auth tests"   # headless single-shot harness run (--json for CI)
-blirp acp                            # start blirp as an ACP v1 stdio server for Zed/IDEs
+blirp acp                            # expose blirp as an ACP v1 stdio server for Zed/IDEs
 blirp sessions                       # list recent sessions
 blirp mem search "pagination"        # search project memory from the CLI
 blirp doctor                         # inspect config, database, git, agents, ingest
-blirp service install                # start the daemon at login
+blirp service install                # start the daemon automatically at login
 ```
 
 Full walkthrough: [docs/getting-started.md](docs/getting-started.md).
 
+---
+
 ## How memory works
 
 ```
- 1  ingest    capture native harness turns + tail external agent transcripts (~/.claude, ~/.codex, opencode.db, ...)
- 2  redact    secrets become [REDACTED:<kind>] before anything is stored, synced, or sent to webhooks
- 3  distill   idle 5 min or ended -> summarizer -> title, summary, decisions,
-              open threads, gotchas, and a new version of the project brief
- 4  inject    next session starts with: brief, open threads, recent decisions,
-              gotchas, recent sessions (size-capped, prompt-cache-ordered)
- 5  recall    on demand: native mem_* tools, MCP server (`blirp mcp`), `blirp mem`, UI search
+1  ingest    capture native/runtime harness turns + external CLI transcripts
+2  redact    strip keys, tokens, JWTs, private keys, connection strings, and .env secrets
+3  distill   idle 5 min or ended -> summarizer -> title, summary, decisions,
+             open threads, gotchas, and a new version of the project brief
+4  inject    new sessions receive: brief, open threads, recent decisions,
+             gotchas, and recent sessions (size-capped, prompt-cache-ordered)
+5  recall    on demand via native mem_* tools, MCP (`blirp mcp`), `blirp mem`, or UI search
 ```
 
-- Your edits win: the distiller never overwrites a record you edited, and in review mode proposes brief changes as suggestions.
-- Distilling has a daily budget (40 runs by default), supports dedicated `distill_provider`/`distill_model` overrides, and can be turned off entirely.
+- **Your edits win:** the distiller never overwrites a record you edited, and review mode proposes brief edits as diffable suggestions.
+- **Flexible summarizer:** choose `auto`, `native` (with optional `distill_provider`/`distill_model`), `claude`, `codex`, `ollama`, or `none`, with a configurable daily budget.
 
-Details, summarizer options, and settings: [docs/memory.md](docs/memory.md).
+Details: [docs/memory.md](docs/memory.md).
 
-## Hub and cloud sessions
+---
 
-Run blirp on an always-on machine (for example a Mac mini, home server, or Linux VPS), enable the hub role with `blirp hub enable` or **Settings > Machines & Sync**, and pair your other PCs with `blirp pair <invite> <code>` (or `blirp pair <code>` on the same LAN).
+## Hub, sync & cloud sessions
 
-- Projects, sessions, transcripts, briefs, records, wiki pages, and resources replicate through the hub.
-- Start native harness or terminal sessions on any paired PC and inspect diffs, approve tools, or attach remotely.
-- **Cloud sessions:** choose **Run on > Cloud** to run sessions on the hub with automatic sleep prevention.
-- Connections use QUIC (`iroh`) with NAT traversal; no port forwarding required.
+Enable the hub role on an always-on machine (Mac mini, home server, or Linux VPS via `install.sh --hub`) with `blirp hub enable` or **Settings > Machines & Sync**, then pair other machines using an 8-character code, join link (`blirp://join/...`), or QR code.
 
-No always-on machine? [Run the hub on a VPS](docs/vps.md): `install.sh --hub` sets up a small Linux server in one command.
+- **Encrypted QUIC mesh (`iroh`).** Projects, sessions, diffs, files, briefs, records, and wiki pages replicate peer-to-peer with NAT traversal and no port forwarding.
+- **Remote & cloud sessions.** Launch sessions on any paired PC or your hub (with automatic sleep prevention) and stream live diffs, approvals, subagents, and terminals remotely.
+- **LAN HTTPS portal & webhooks.** Review and approve from phones/tablets with per-device permissions (`control`, `files`, `admin`), plus optional Slack/Discord/webhook notifications.
 
-Guides: [sync and hub](docs/sync-and-hub.md), [cloud sessions](docs/cloud-sessions.md), [web portal](docs/portal.md).
+Guides: [sync and hub](docs/sync-and-hub.md) · [VPS hub](docs/vps.md) · [cloud sessions](docs/cloud-sessions.md) · [web portal](docs/portal.md).
 
-## Supported agents & providers
+---
 
-### Native Harness providers & headless runtimes
+## Supported providers & runtimes
 
-| Provider / Runtime | Transport | Notes |
+### Direct API providers (Native engine)
+
+| Provider | Transport | Highlights |
 |---|---|---|
 | Anthropic (`anthropic`) | Direct HTTP/SSE | Prompt caching, extended thinking, vision |
 | OpenAI (`openai`) | Direct Responses API | Reasoning effort, prompt caching, vision |
 | DeepSeek (`deepseek`) | Direct HTTP/SSE | Preserves `reasoning_content` across tool loops |
-| OpenRouter (`openrouter`) | Direct HTTP/SSE + OAuth PKCE | 1-click browser login, live model catalog & credit balance |
-| Gemini (`gemini`) | Direct HTTP/SSE | Thinking, vision |
-| Ollama / OpenAI-compatible (`ollama`) | Direct HTTP/SSE | Local models or custom `base_url` |
-| Codex (`codex`) | Headless `codex app-server` (JSON-RPC) | Auto-detected; uses your existing ChatGPT CLI login |
-| Claude Code (`claude_code`) | Headless `stream-json` | Auto-detected; uses your existing Claude CLI login or setup token |
-| Antigravity CLI (`antigravity`) | Headless `agy acp --stdio` (ACP v1) | Auto-detected (`PATH`, `%LOCALAPPDATA%\agy\bin`, `~/.agy/bin`) |
-| OpenCode (`opencode`), Copilot (`copilot`), Gemini CLI (`gemini_cli`), custom ACP | Headless ACP v1 stdio | Auto-detected or configured via `[providers.<id>]` |
+| OpenRouter (`openrouter`) | Direct HTTP/SSE + OAuth PKCE | 1-click browser login, live catalog, credit & usage stats |
+| Google Gemini (`gemini`) | Direct HTTP/SSE | Thinking, vision |
+| Ollama (`ollama`) | Direct HTTP/SSE | Local models auto-discovered via `/api/tags` |
+| Custom OpenAI-compatible | Direct HTTP/SSE | Any `[providers.<id>]` with `base_url` |
 
-### Terminal / CLI agents
+### Headless subscription & ACP runtimes
 
-| Agent | Memory at launch | MCP tools | Resume | Status |
-|---|---|---|---|---|
-| Claude Code (`claude`) | SessionStart hook | yes | `--resume` | Verified 2.1.283 |
-| Codex (`codex`) | `developer_instructions` | yes | `codex resume` | Verified 0.153.2 |
-| Antigravity CLI (`agy`) | `BLIRP_MEMORY_FILE` + ACP native | yes (ACP/MCP) | `--resume` | Verified 1.5.22 |
-| opencode (`opencode`) | `instructions` entry | yes | `--session` | Verified 1.18.25 |
-| Gemini CLI (`gemini`) | SessionStart hook | yes | `--resume` | Docs |
-| Cursor CLI (`cursor-agent`) | global hooks | global hooks | `--resume` | Partial (transcript ingest) |
-| Amp (`amp`) | per-launch settings copy | yes | `threads continue` | Docs |
-| pi (`pi`) | `--append-system-prompt` | via `blirp mem` | relaunches fresh | Docs |
-| Aider (`aider`) | `--read <memory file>` | no | relaunches fresh | Docs |
-| DeepSeek Harness (`dsh`) | `BLIRP_MEMORY_FILE` | no | relaunches fresh | Partial (transcript ingest) |
-| Shell, or any command via `[[agents.custom]]` | `BLIRP_MEMORY_FILE` | no | relaunches fresh | n/a |
+| Runtime | Protocol | Highlights |
+|---|---|---|
+| Claude Code (`claude_code`) | Headless `stream-json` | Uses your existing `claude` CLI login, live subagents, hooks, MCP & cross-model `spawn_agent` |
+| Codex (`codex`) | Headless `codex app-server` | Uses your existing ChatGPT CLI login, in-turn steering, quotas & cross-model `spawn_agent` |
+| Antigravity (`antigravity`) | Headless `agy acp --stdio` (ACP v1) | Auto-detected, collapsed effort levels, ACP diffs, quotas & cross-model `spawn_agent` |
+| OpenCode (`opencode`) | Headless ACP v1 stdio | Auto-detected, live model catalog & cross-model `spawn_agent` |
+| Copilot (`copilot`), Gemini CLI (`gemini_cli`), Custom ACP | Headless ACP v1 stdio | Auto-detected or any `[providers.<id>]` with `command`, all with cross-model `spawn_agent` |
 
-Transcript locations, hooks, and per-agent details: [docs/agents.md](docs/agents.md).
+### Terminal / CLI agents (PTY mode)
 
-## Security and privacy
+Still need a raw terminal? blirp supports `claude`, `codex`, `agy`, `opencode`, `gemini`, `cursor-agent`, `amp`, `pi`, `aider`, `dsh`, `shell`, and any `[[agents.custom]]` command with automatic memory injection and transcript ingest. See [docs/agents.md](docs/agents.md).
 
-- All state stays in `~/.blirp` (`%USERPROFILE%\.blirp` on Windows): one SQLite database plus config, local-only secrets (`0600`), keys, and logs.
-- Transcript text is redacted (cloud keys, tokens, private keys, JWTs, connection strings, `.env` lines) before it is stored, synced, summarized, or sent to notifications.
-- Hard non-bypassable policy guards protect `.git/config`, `.git/hooks`, and `BLIRP_HOME`, even in `bypass` mode. Built-in `web_fetch` and webhook alerts enforce DNS-pinned SSRF protection against private, loopback, and link-local addresses.
-- The local API listens on `127.0.0.1` only. Sync uses encrypted QUIC (`iroh`); the LAN portal is off by default and exists only on a hub.
+---
 
-Threat model and details: [docs/security.md](docs/security.md). Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
+## Security & privacy
+
+- **Local-first storage:** everything lives in `~/.blirp` (`%USERPROFILE%\.blirp` on Windows) — one SQLite database, config, local-only secrets (`0600` under `~/.blirp/secrets`, never synced), keys, and logs.
+- **Redaction before persistence:** API keys, cloud tokens, private keys, JWTs, connection strings, and `.env` secrets are redacted before storing, syncing, distilling, or sending webhooks.
+- **Hard policy boundaries:** non-bypassable guards protect `.git/config`, `.git/hooks`, and `BLIRP_HOME` even in `bypass` mode. Built-in `web_fetch` and webhooks enforce DNS-pinned SSRF protection.
+- **Loopback-only local API & MCP bridge:** local HTTP/WS API and per-turn `BlirpMcpServer` bind `127.0.0.1` only with random per-session/per-turn secrets. Sync is end-to-end encrypted (`iroh`); the LAN portal is off by default.
+
+Threat model: [docs/security.md](docs/security.md) · Report vulnerabilities privately: [SECURITY.md](SECURITY.md).
+
+---
 
 ## Documentation
 
@@ -207,16 +224,20 @@ Threat model and details: [docs/security.md](docs/security.md). Report vulnerabi
 | **Reference** | [Configuration](docs/configuration.md) · [CLI](docs/cli.md) · [HTTP API](docs/api.md) · [Security](docs/security.md) · [Troubleshooting](docs/troubleshooting.md) |
 | **Develop** | [Development](docs/development.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) |
 
+---
+
 ## Building from source
 
-Requirements: Rust 1.91+ (CI pins 1.94.0), Node.js 22, pnpm 12. For the desktop app also the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/).
+Requirements: Rust 1.91+ (CI pins 1.94.0), Node.js 22, pnpm 12 (plus [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for the desktop app).
 
 ```sh
-pnpm -C web install && pnpm -C web build     # the UI, embedded into the binary
-cargo build --release -p blirp               # target/release/blirp
+pnpm -C web install && pnpm -C web build     # builds web/dist (embedded into release binary)
+cargo build --release -p blirp               # produces target/release/blirp
 ```
 
-A source build is not touched by `blirp update` or `blirp uninstall`. Tests, the desktop app, regenerating screenshots (`pnpm -C web screenshots`), and the release process: [docs/development.md](docs/development.md).
+Tests, desktop builds, regenerating screenshots (`pnpm -C web screenshots`), and release steps: [docs/development.md](docs/development.md).
+
+---
 
 ## License
 
