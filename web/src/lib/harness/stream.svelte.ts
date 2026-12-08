@@ -451,6 +451,37 @@ export function isBlirpMcpSpawnTool(name: string, _category?: ToolCategory): boo
   return normalized.includes('blirp') && normalized.includes('spawn_agent');
 }
 
+export function isCodeExecTool(name: string): boolean {
+  const normalized = name.trim().toLowerCase().replace(/^run\s+/, '');
+  return (
+    normalized === 'code_exec' ||
+    normalized === 'repl' ||
+    normalized.endsWith('__code_exec') ||
+    normalized.endsWith('_code_exec') ||
+    normalized.endsWith('/code_exec')
+  );
+}
+
+export interface CodeExecDetails {
+  code: string;
+  description: string;
+  lineCount: number;
+}
+
+export function extractCodeExecDetails(inputPreview: JsonValue): CodeExecDetails {
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    const code = typeof obj.code === 'string' ? obj.code : '';
+    const description =
+      typeof obj.description === 'string' && obj.description.trim()
+        ? obj.description.trim()
+        : '';
+    const lineCount = code ? code.split(/\r?\n/).length : 0;
+    return { code, description, lineCount };
+  }
+  return { code: '', description: '', lineCount: 0 };
+}
+
 function truncateSubagentRole(s: string): string {
   return s.length > 60 ? `${s.slice(0, 59)}…` : s;
 }
@@ -617,6 +648,7 @@ export class HarnessStreamStore {
   modelId: string = $state('');
   effort: EffortLevel = $state('medium');
   permissionMode: PermissionMode = $state('ask');
+  codeMode: boolean = $state(false);
 
   tokensIn = $state(0);
   tokensOut = $state(0);
@@ -774,6 +806,7 @@ export class HarnessStreamStore {
     this.modelId = s.model_id ?? this.modelId;
     if (s.effort) this.effort = s.effort;
     if (s.permission_mode) this.permissionMode = s.permission_mode;
+    this.codeMode = Boolean(s.code_mode);
     this.tokensIn = s.tokens_in;
     this.tokensOut = s.tokens_out;
     this.cacheRead = s.cache_read_tokens;
@@ -1784,6 +1817,21 @@ export class HarnessStreamStore {
         this.effort = ev.effort;
         break;
       }
+      case 'code_mode_changed': {
+        this.codeMode = ev.enabled;
+        audit.push({
+          id: `aud-${seq}`,
+          ts,
+          kind: 'mode',
+          title: `Code Mode: ${ev.enabled ? 'on' : 'off'}`,
+          detail: ev.enabled
+            ? 'JS REPL tool batching enabled'
+            : 'Switched back to standard tool calls',
+          ok: true,
+          durationMs: null,
+        });
+        break;
+      }
       case 'compacted': {
         this.contextUsed = ev.after_tokens;
         items.push({
@@ -2015,6 +2063,12 @@ export class HarnessStreamStore {
   setPermissionMode(mode: PermissionMode): boolean {
     const sent = this.#send({ type: 'set_permission_mode', mode });
     if (sent) this.permissionMode = mode;
+    return sent;
+  }
+
+  setCodeMode(enabled: boolean): boolean {
+    const sent = this.#send({ type: 'set_code_mode', enabled });
+    if (sent) this.codeMode = enabled;
     return sent;
   }
 

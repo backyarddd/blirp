@@ -466,6 +466,7 @@ fn claude_session_launched_by_blirp_keeps_its_fields() {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     };
     h.store.insert_session(&launched).unwrap();
     put_claude(&h);
@@ -720,6 +721,7 @@ fn codex_rollout_links_to_blirp_launch() {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     };
     // Machine id of the engine's machine.
     let machine = h.store.get_setting("machine_id").unwrap().unwrap();
@@ -2093,6 +2095,7 @@ fn transcripts_of_other_machines_sessions_are_left_alone() {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     };
     h.store
         .apply_remote(&blirp_core::store::Change::Session(remote.clone()))
@@ -2583,6 +2586,7 @@ fn headless_runs_blirp_launched_or_hook_created() {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     };
     // A blirp launch whose transcript says headless keeps its session.
     h.store
@@ -2843,6 +2847,7 @@ fn stored_codex_subagents_of_a_scripted_run_are_removed_once() {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         })
         .unwrap();
     // The parent's rollout records a `codex exec` run.
@@ -2936,6 +2941,7 @@ fn ingested_headless_runs_are_removed_once() {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         };
         h.store.insert_session(&s).unwrap();
         s

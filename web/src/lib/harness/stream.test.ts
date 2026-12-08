@@ -17,6 +17,7 @@ const DEFAULT_CAPS: EngineCapabilities = {
   supports_background_shells: true,
   supports_subagent_control: true,
   supports_native_compact: true,
+  supports_code_mode: true,
   supported_permission_modes: ['ask', 'auto_edit', 'plan', 'bypass'],
 };
 
@@ -93,6 +94,7 @@ vi.mock('../app.svelte', () => ({
 const {
   HarnessStreamStore,
   engineBadgeLabel,
+  extractCodeExecDetails,
   extractShellCommand,
   extractSubagentModel,
   extractSubagentPrompt,
@@ -102,6 +104,7 @@ const {
   formatTokens,
   formatWholeSeconds,
   isBlirpMcpSpawnTool,
+  isCodeExecTool,
   isSubagentTool,
   shortModelLabel,
 } = await import('./stream.svelte');
@@ -156,6 +159,7 @@ function makeSession(overrides: Partial<Session> = {}): Session {
     context_limit: 200_000,
     cache_read_tokens: 0,
     cache_write_tokens: 0,
+    code_mode: false,
     ...overrides,
   };
 }
@@ -2292,5 +2296,39 @@ describe('usage quota helpers', () => {
     expect(engineBadgeLabel({ engine_kind: 'runtime', provider_id: 'antigravity' })).toBe(
       'Antigravity',
     );
+  });
+
+  it('tracks Code Mode toggle state and parses code_exec tool details', async () => {
+    const { store, ws } = await openStore(makeSession({ code_mode: false }));
+    expect(store.codeMode).toBe(false);
+
+    expect(store.setCodeMode(true)).toBe(true);
+    expect(store.codeMode).toBe(true);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({ type: 'set_code_mode', enabled: true });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, { type: 'code_mode_changed', enabled: false }),
+    });
+    expect(store.codeMode).toBe(false);
+
+    expect(isCodeExecTool('code_exec')).toBe(true);
+    expect(isCodeExecTool('mcp__blirp__code_exec')).toBe(true);
+    expect(isCodeExecTool('mcp_code_mode_code_exec')).toBe(true);
+    expect(isCodeExecTool('REPL')).toBe(true);
+    expect(isCodeExecTool('read_file')).toBe(false);
+
+    expect(
+      extractCodeExecDetails({
+        code: 'const x = 1;\nconst y = 2;\n({ x, y })',
+        description: 'Compute sum',
+      }),
+    ).toEqual({
+      code: 'const x = 1;\nconst y = 2;\n({ x, y })',
+      description: 'Compute sum',
+      lineCount: 3,
+    });
+
+    store.dispose();
   });
 });

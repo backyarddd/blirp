@@ -244,21 +244,34 @@
     }
     const startX = e.clientX;
     const startW = customDrawerWidth ?? currentElWidth;
+    // Cache container width once on pointerdown to eliminate layout thrashing during pointermove.
+    const containerW = mainEl?.clientWidth || window.innerWidth;
+    const maxW = Math.min(MAX_DRAWER_W, Math.max(MIN_DRAWER_W, containerW - 320));
+    const drawerNode = mainEl?.querySelector<HTMLElement>('.drawer') ?? null;
+    let pendingW = Math.round(Math.min(maxW, Math.max(MIN_DRAWER_W, startW)));
+    let rafId = 0;
     resizingDrawer = true;
     document.body.style.userSelect = 'none';
     document.body.style.cursor = 'col-resize';
+    const flush = (): void => {
+      rafId = 0;
+      drawerNode?.style.setProperty('--drawer-w', `${pendingW}px`);
+    };
     const onMove = (ev: PointerEvent): void => {
-      const containerW = mainEl?.clientWidth || window.innerWidth;
-      const maxW = Math.min(MAX_DRAWER_W, Math.max(MIN_DRAWER_W, containerW - 320));
-      customDrawerWidth = Math.round(
-        Math.min(maxW, Math.max(MIN_DRAWER_W, startW + (startX - ev.clientX))),
-      );
+      const next = Math.round(Math.min(maxW, Math.max(MIN_DRAWER_W, startW + (startX - ev.clientX))));
+      if (next === pendingW) return;
+      pendingW = next;
+      if (!rafId) rafId = requestAnimationFrame(flush);
     };
     const finish = (): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       window.removeEventListener('blur', finish);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       if (handleEl) {
         try {
           if (handleEl.hasPointerCapture(pointerId)) {
@@ -270,14 +283,14 @@
       }
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+      customDrawerWidth = pendingW;
+      drawerNode?.style.setProperty('--drawer-w', `${pendingW}px`);
       resizingDrawer = false;
       stopDrawerResize = null;
-      if (customDrawerWidth !== null) {
-        writePref('blirp.drawer.width', String(customDrawerWidth));
-      }
+      writePref('blirp.drawer.width', String(pendingW));
     };
     stopDrawerResize = finish;
-    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);
     window.addEventListener('blur', finish);
@@ -285,6 +298,7 @@
 
   function resetDrawerWidth(): void {
     customDrawerWidth = null;
+    mainEl?.querySelector<HTMLElement>('.drawer')?.style.removeProperty('--drawer-w');
     try {
       localStorage.removeItem('blirp.drawer.width');
     } catch {
@@ -441,7 +455,7 @@
     {/if}
   {/if}
 
-  <div class="harness-main" bind:this={mainEl}>
+  <div class="harness-main" class:resizing-drawer={resizingDrawer} bind:this={mainEl}>
     <div class="stream-col">
       <HarnessStream
         bind:this={streamRef}
@@ -590,6 +604,12 @@
     display: flex;
     position: relative;
     overflow: hidden;
+  }
+  .harness-main.resizing-drawer .stream-col {
+    pointer-events: none;
+  }
+  .harness-main.resizing-drawer :global(.drawer-body) {
+    pointer-events: none;
   }
   .stream-col {
     flex: 1;

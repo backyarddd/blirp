@@ -2,6 +2,7 @@
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import AtSign from '@lucide/svelte/icons/at-sign';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
+  import Code2 from '@lucide/svelte/icons/code-2';
   import CornerDownRight from '@lucide/svelte/icons/corner-down-right';
   import Film from '@lucide/svelte/icons/film';
   import Gauge from '@lucide/svelte/icons/gauge';
@@ -831,6 +832,22 @@
         app.toast(`Permission mode: ${permissionLabel(target)}`, 'info');
         return 'ui';
       }
+      case '/codemode':
+      case '/cm': {
+        let next = !stream.codeMode;
+        if (arg) {
+          const lower = arg.toLowerCase();
+          if (lower === 'on' || lower === 'true' || lower === '1') next = true;
+          else if (lower === 'off' || lower === 'false' || lower === '0') next = false;
+          else {
+            app.toast(`Unknown value "${arg}". Use: /codemode on or /codemode off`);
+            return 'ui';
+          }
+        }
+        if (!stream.setCodeMode(next)) return 'failed';
+        app.toast(next ? 'Code Mode enabled (JS REPL batching)' : 'Code Mode disabled', 'info');
+        return 'ui';
+      }
       case '/plan': {
         if (!arg) {
           const next: PermissionMode = stream.permissionMode === 'plan' ? 'ask' : 'plan';
@@ -1417,6 +1434,14 @@
     stream.setPermissionMode(nextPermissionMode(stream.permissionMode));
   }
 
+  function toggleCodeMode(): void {
+    if (disabled) return;
+    const next = !stream.codeMode;
+    if (stream.setCodeMode(next)) {
+      app.toast(next ? 'Code Mode enabled' : 'Code Mode disabled', 'info');
+    }
+  }
+
   async function handleResume(): Promise<void> {
     if (resuming) return;
     resuming = true;
@@ -1988,6 +2013,23 @@
               <Shield size={12} aria-hidden="true" />
               <span class="ellipsis">{compactPermissionLabel(stream.permissionMode)}</span>
             </button>
+
+            {#if stream.capabilities?.supports_code_mode !== false}
+              <button
+                type="button"
+                class="ctrl-pill code-pill"
+                class:active={stream.codeMode}
+                aria-pressed={stream.codeMode}
+                {disabled}
+                title={stream.codeMode
+                  ? 'Code Mode on: JS REPL tool batching (/codemode)'
+                  : 'Enable Code Mode: JS REPL tool batching (/codemode)'}
+                onclick={toggleCodeMode}
+              >
+                <Code2 size={12} aria-hidden="true" />
+                <span>Code{stream.codeMode ? ' on' : ''}</span>
+              </button>
+            {/if}
           </div>
 
           <div class="bar-right">
@@ -2603,6 +2645,17 @@
   }
   .perm-pill.bypass:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .code-pill.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    font-weight: 600;
+  }
+  .code-pill.active:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
     background: var(--accent-soft);
     color: var(--accent);
   }

@@ -801,6 +801,7 @@ async fn subagent_children_are_filtered_and_counted() {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     };
     store
         .insert_session(&mk("top", None, SessionOrigin::External, 1))

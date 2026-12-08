@@ -138,6 +138,7 @@
         cache_read_tokens: 0,
         cache_write_tokens: 0,
         agent_type: subagent.agentType,
+        code_mode: false,
       };
       const s = new HarnessStreamStore(base);
       s.connect();

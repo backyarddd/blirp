@@ -1978,6 +1978,7 @@ mod tests {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         };
         store.insert_session(&session).unwrap();
 

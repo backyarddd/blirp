@@ -360,6 +360,9 @@ pub struct HarnessConfig {
     pub max_subagents: u32,
     /// Show full verbose tool calls/diffs in the stream by default.
     pub verbose_stream: bool,
+    /// Enable Code Mode (JS REPL tool batching) by default for new sessions.
+    #[serde(default)]
+    pub code_mode: bool,
     /// Refresh the `models.dev` catalog cache in the background (at most daily).
     pub refresh_catalog: bool,
     /// Apply blirp's built-in harness rules (clear, concise, natural human tone
@@ -405,6 +408,7 @@ impl Default for HarnessConfig {
             auto_compact_threshold: 0.90,
             max_subagents: 4,
             verbose_stream: true,
+            code_mode: false,
             refresh_catalog: true,
             apply_default_rules: true,
             custom_rules: None,

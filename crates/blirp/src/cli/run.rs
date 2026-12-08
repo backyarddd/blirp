@@ -143,6 +143,7 @@ pub async fn run(paths: &Paths, args: RunArgs) -> anyhow::Result<ExitCode> {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: config.harness.code_mode,
     };
     store.insert_session(&session)?;
 

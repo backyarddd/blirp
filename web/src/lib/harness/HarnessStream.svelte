@@ -3,6 +3,8 @@
   import Check from '@lucide/svelte/icons/check';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Code2 from '@lucide/svelte/icons/code-2';
+  import Copy from '@lucide/svelte/icons/copy';
   import FileCode from '@lucide/svelte/icons/file-code';
   import Folder from '@lucide/svelte/icons/folder';
   import GitBranch from '@lucide/svelte/icons/git-branch';
@@ -39,12 +41,14 @@
   import { consumeScrollPos, saveScrollPos } from './nav.svelte';
   import SubagentBlock from './SubagentBlock.svelte';
   import {
+    extractCodeExecDetails,
     extractShellCommand,
     formatDurationMs,
     formatSubagentToolLine,
     formatTokens,
     formatWholeSeconds,
     isBlirpMcpSpawnTool,
+    isCodeExecTool,
     type HarnessStreamStore,
     type StreamItem,
     type SubagentEntry,
@@ -126,9 +130,24 @@
   const expandedThinking = new SvelteSet<string>();
   const collapsedThinking = new SvelteSet<string>();
   const expandedTools = new SvelteSet<string>();
+  const expandedCodeOutputs = new SvelteSet<string>();
+  const collapsedCodeOutputs = new SvelteSet<string>();
   const expandedShells = new SvelteSet<string>();
   const expandedGroups = new SvelteSet<string>();
   const expandedCompactions = new SvelteSet<string>();
+  let copiedScriptId: string | null = $state(null);
+
+  async function copyCodeScript(id: string, code: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(code);
+      copiedScriptId = id;
+      setTimeout(() => {
+        if (copiedScriptId === id) copiedScriptId = null;
+      }, 1500);
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
 
   let denyNotes: Record<string, string> = $state({});
   let dismissedQuestionItemId: string | null = $state(null);
@@ -1028,6 +1047,84 @@
               {/each}
             </div>
           </section>
+        {:else if entry.item.kind === 'tool' && isCodeExecTool(entry.item.name)}
+          {@const ce = entry.item}
+          {@const details = extractCodeExecDetails(ce.inputPreview)}
+          {@const scriptOpen = expandedTools.has(ce.id) || (!ce.finished && verbose)}
+          {@const outDefaultOpen = ce.finished && ce.ok === false}
+          {@const outOpen = outDefaultOpen
+            ? !collapsedCodeOutputs.has(ce.id)
+            : expandedCodeOutputs.has(ce.id)}
+          <section class="code-exec-card" data-call-id={ce.callId} aria-label="Code Mode script">
+            <header class="code-exec-head">
+              <button
+                type="button"
+                class="code-exec-toggle"
+                aria-expanded={scriptOpen}
+                onclick={() => toggleSet(expandedTools, ce.id)}
+              >
+                {#if scriptOpen}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
+                <Code2 size={13} class="code-exec-ic" aria-hidden="true" />
+                <span class="code-exec-badge mono">Code</span>
+                <span class="code-exec-desc ellipsis" title={details.description || 'JavaScript script'}>
+                  {details.description || 'JavaScript script'}
+                </span>
+                {#if details.lineCount > 0}
+                  <span class="code-exec-meta mono num">{details.lineCount}L</span>
+                {/if}
+              </button>
+              <span class="spacer"></span>
+              {#if ce.summary}
+                <span class="code-exec-sum mono ellipsis" title={ce.summary}>{ce.summary}</span>
+              {/if}
+              <span
+                class="exit-badge mono num"
+                class:running={!ce.finished}
+                class:ok={ce.finished && ce.ok === true}
+                class:fail={ce.finished && ce.ok === false}
+              >
+                {!ce.finished ? 'running…' : ce.ok === false ? 'error' : 'ok'}{!isChildSession && ce.durationMs !== null ? ` · ${formatDurationMs(ce.durationMs)}` : ''}
+              </span>
+              {#if details.code}
+                <button
+                  type="button"
+                  class="code-copy-btn"
+                  title="Copy script"
+                  aria-label="Copy script"
+                  onclick={() => void copyCodeScript(ce.id, details.code)}
+                >
+                  {#if copiedScriptId === ce.id}<Check size={12} />{:else}<Copy size={12} />{/if}
+                </button>
+              {/if}
+            </header>
+            {#if scriptOpen && details.code}
+              <div class="code-exec-script-wrap">
+                <pre class="code-exec-script mono hljs">{@html highlightCode(details.code, 'javascript')}</pre>
+              </div>
+            {/if}
+            {#if ce.output}
+              <div class="code-exec-out-wrap">
+                <button
+                  type="button"
+                  class="code-exec-out-bar mono"
+                  aria-expanded={outOpen}
+                  onclick={() => {
+                    if (outDefaultOpen) {
+                      toggleSet(collapsedCodeOutputs, ce.id);
+                    } else {
+                      toggleSet(expandedCodeOutputs, ce.id);
+                    }
+                  }}
+                >
+                  {#if outOpen}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}
+                  <span>Output ({ce.output.split(/\r?\n/).length} lines)</span>
+                </button>
+                {#if outOpen}
+                  <pre class="code-exec-out mono hljs">{@html highlightToolOutput(ce.output, ce.inputPreview)}</pre>
+                {/if}
+              </div>
+            {/if}
+          </section>
         {:else if entry.item.kind === 'tool' && entry.item.category === 'shell'}
           {@const sh = entry.item}
           {@const disp = shellDisplayOutput(sh)}
@@ -1858,6 +1955,128 @@
   }
 
   /* Tool rows */
+  .code-exec-card {
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .code-exec-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: color-mix(in srgb, var(--accent) 6%, var(--panel-2));
+    border-bottom: 1px solid transparent;
+    min-width: 0;
+  }
+  .code-exec-card:has(.code-exec-script-wrap) .code-exec-head,
+  .code-exec-card:has(.code-exec-out-wrap) .code-exec-head {
+    border-bottom-color: var(--border);
+  }
+  .code-exec-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    min-width: 0;
+    text-align: left;
+  }
+  .code-exec-toggle :global(.code-exec-ic) {
+    color: var(--accent);
+    flex: none;
+  }
+  .code-exec-badge {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 1px 5px;
+    border-radius: 999px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    flex: none;
+  }
+  .code-exec-desc {
+    font-weight: 500;
+    color: var(--text);
+    min-width: 0;
+  }
+  .code-exec-meta,
+  .code-exec-sum {
+    font-size: 11px;
+    color: var(--text-3);
+    flex-shrink: 1;
+    max-width: 220px;
+  }
+  .code-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-3);
+    cursor: pointer;
+    flex: none;
+  }
+  .code-copy-btn:hover {
+    color: var(--text);
+    background: var(--panel);
+    border-color: var(--border);
+  }
+  .code-exec-script-wrap {
+    background: var(--bg);
+  }
+  .code-exec-script {
+    margin: 0;
+    padding: 10px 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 360px;
+    overflow: auto;
+    white-space: pre;
+    tab-size: 2;
+  }
+  .code-exec-out-wrap {
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .code-exec-out-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: 0;
+    background: var(--panel-2);
+    color: var(--text-3);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .code-exec-out-bar:hover {
+    color: var(--text);
+  }
+  .code-exec-out {
+    margin: 0;
+    padding: 8px 12px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    max-height: 260px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border-top: 1px solid var(--border);
+  }
+
   .tool-block,
   .tool-group {
     display: grid;

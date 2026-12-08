@@ -60,6 +60,8 @@ pub struct NativeTurnParams {
     pub register_bg_shell_cancel: Option<crate::tools::BackgroundShellRegistrar>,
     pub allowed_tools: Option<Vec<String>>,
     pub system_prompt_override: Option<String>,
+    pub code_mode: bool,
+    pub code_mode_runtime: Option<Arc<crate::code_mode::CodeModeRuntime>>,
 }
 
 /// Result of one completed turn in [`NativeEngine`].
@@ -244,10 +246,19 @@ impl NativeEngine {
         {
             spec.description = crate::tools::spawn_agent_description(Some(hint));
         }
-        let system_static = params
+        let catalog_specs = Arc::new(tool_specs.clone());
+        let code_mode_active = params.code_mode && params.code_mode_runtime.is_some();
+        if code_mode_active {
+            tool_specs = vec![crate::code_mode::code_exec_tool_spec()];
+        }
+        let mut system_static = params
             .system_prompt_override
             .clone()
             .unwrap_or_else(|| crate::harness_rules::native_static_system_prompt(config));
+        if code_mode_active {
+            system_static.push_str("\n\n");
+            system_static.push_str(crate::code_mode::CODE_MODE_SYSTEM_RULES);
+        }
         let mut active_provider = params.provider_id.clone();
         let mut active_model = params.model_id.clone();
         let mut model_spec = lookup_model(&active_provider, &active_model);
@@ -534,6 +545,7 @@ impl NativeEngine {
                     &params,
                     last_turn_seq,
                     &step.tool_calls,
+                    &catalog_specs,
                     &gate,
                     &tx,
                     cancel.clone(),
@@ -894,6 +906,7 @@ impl NativeEngine {
         params: &NativeTurnParams,
         turn_seq: i64,
         calls: &[PendingCall],
+        catalog_specs: &Arc<Vec<crate::ir::ToolSpec>>,
         gate: &Arc<ApprovalGate>,
         tx: &mpsc::UnboundedSender<HarnessEvent>,
         cancel: CancellationToken,
@@ -1199,12 +1212,30 @@ impl NativeEngine {
                                 HookOutcome::Block(reason) => ToolOutput::err(reason),
                                 HookOutcome::Allow => {
                                     executed = true;
-                                    let ctx = self.make_tool_context(
-                                        params, &call.id, turn_seq, gate, tx, &cancel,
-                                    );
                                     let args =
                                         pre.updated_input.as_ref().unwrap_or(&call.arguments);
-                                    self.tools.execute(&ctx, &call.name, args).await
+                                    if call.name == "code_exec"
+                                        && let Some(ref runtime) = params.code_mode_runtime
+                                    {
+                                        self.execute_code_exec(
+                                            config,
+                                            params,
+                                            runtime,
+                                            catalog_specs,
+                                            &call.id,
+                                            turn_seq,
+                                            args,
+                                            gate,
+                                            tx,
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                    } else {
+                                        let ctx = self.make_tool_context(
+                                            params, &call.id, turn_seq, gate, tx, &cancel,
+                                        );
+                                        self.tools.execute(&ctx, &call.name, args).await
+                                    }
                                 }
                             }
                         }
@@ -1230,6 +1261,83 @@ impl NativeEngine {
         }
 
         results.into_iter().flatten().collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_code_exec(
+        &self,
+        config: &Config,
+        params: &NativeTurnParams,
+        runtime: &Arc<crate::code_mode::CodeModeRuntime>,
+        catalog_specs: &Arc<Vec<crate::ir::ToolSpec>>,
+        call_id: &str,
+        turn_seq: i64,
+        args: &JsonValue,
+        gate: &Arc<ApprovalGate>,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> ToolOutput {
+        let code = args
+            .get("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        if code.trim().is_empty() {
+            return ToolOutput::err("missing required string argument `code`");
+        }
+        let description = args
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let timeout_ms = args.get("timeout_ms").and_then(JsonValue::as_u64);
+
+        let host = crate::code_mode::build_code_mode_host(crate::code_mode::CodeModeHostConfig {
+            cwd: params.cwd.clone(),
+            blirp_home: self.paths.home().to_path_buf(),
+            session_id: params.session_id.clone(),
+            project_id: params.project_id.clone(),
+            turn_id: params.turn_id.clone(),
+            turn_seq,
+            permission_mode: params.permission_mode,
+            allow_rules: config.harness.allow_rules.clone(),
+            deny_rules: config.harness.deny_rules.clone(),
+            hooks: collect_effective_hooks(&params.cwd, self.paths.home(), config),
+            allowed_tools: params.allowed_tools.clone(),
+            specs: catalog_specs.clone(),
+            registry: self.tools.clone(),
+            policy: self.policy.clone(),
+            store: self.store.clone(),
+            http: self.http.clone(),
+            gate: gate.clone(),
+            tx: tx.clone(),
+            cancel: cancel.clone(),
+            subagent_spawner: params.subagent_spawner.clone(),
+            external_shell: params.external_shell.clone(),
+            register_bg_shell_cancel: params.register_bg_shell_cancel.clone(),
+        });
+
+        let outcome = runtime
+            .eval(&code, description.as_deref(), timeout_ms, host, cancel)
+            .await;
+
+        if !outcome.text.is_empty() {
+            let _ = tx.send(HarnessEvent::ToolOutputDelta {
+                turn_id: params.turn_id.clone(),
+                call_id: call_id.to_string(),
+                stream: if outcome.ok {
+                    blirp_core::model::OutputStream::Stdout
+                } else {
+                    blirp_core::model::OutputStream::Stderr
+                },
+                chunk: outcome.text.clone(),
+            });
+        }
+
+        ToolOutput {
+            content: outcome.text,
+            is_error: !outcome.ok,
+            summary: outcome.summary,
+        }
     }
 
     fn make_tool_context(
@@ -1271,6 +1379,24 @@ impl NativeEngine {
         tx: &mpsc::UnboundedSender<HarnessEvent>,
         cancel: &CancellationToken,
     ) -> Result<(), ToolOutput> {
+        // `code_exec` executes inside a sandboxed VM with zero direct OS/FS access;
+        // every side-effecting inner op (`edit`, `write`, `$`, `tools.*`) is
+        // authorized individually by `PolicyEngine` + `ApprovalGate` inside
+        // `build_code_mode_host`. Honor explicit user deny rules targeting `code_exec`.
+        if call.name == "code_exec" && params.code_mode && params.code_mode_runtime.is_some() {
+            if config
+                .harness
+                .deny_rules
+                .iter()
+                .any(|r| crate::policy::matches_rule(r, "code_exec", None))
+            {
+                return Err(ToolOutput::err(
+                    "code_exec is blocked by harness deny_rules",
+                ));
+            }
+            return Ok(());
+        }
+
         let target_path = ToolRegistry::target_path(&call.name, &call.arguments);
         let command_str = if call.name == "run_shell" {
             call.arguments.get("command").and_then(JsonValue::as_str)
@@ -1560,6 +1686,9 @@ fn is_spawn_agent_tool(name: &str) -> bool {
 }
 
 fn check_tool_allowed(params: &NativeTurnParams, name: &str) -> Result<(), String> {
+    if name == "code_exec" && params.code_mode && params.code_mode_runtime.is_some() {
+        return Ok(());
+    }
     if params.subagent_spawner.is_none() && is_spawn_agent_tool(name) {
         return Err("subagent spawning is disabled at this nesting depth".into());
     }
@@ -1726,6 +1855,7 @@ mod tests {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         };
         store.insert_session(&session).unwrap();
 
@@ -1772,6 +1902,8 @@ mod tests {
                     register_bg_shell_cancel: None,
                     allowed_tools: None,
                     system_prompt_override: None,
+                    code_mode: false,
+                    code_mode_runtime: None,
                 },
                 gate,
                 tx,
@@ -1947,6 +2079,7 @@ mod tests {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         };
         store.insert_session(&session).unwrap();
 
@@ -1993,6 +2126,8 @@ mod tests {
                     register_bg_shell_cancel: None,
                     allowed_tools: None,
                     system_prompt_override: None,
+                    code_mode: false,
+                    code_mode_runtime: None,
                 },
                 gate,
                 tx,

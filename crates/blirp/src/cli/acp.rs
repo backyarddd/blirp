@@ -277,6 +277,7 @@ pub async fn run(paths: &Paths, args: AcpArgs) -> anyhow::Result<ExitCode> {
                     cache_write_tokens: 0,
                     spawned_by_tool_call_id: None,
                     agent_type: None,
+                    code_mode: config.harness.code_mode,
                 };
                 if let Err(e) = store.insert_session(&session) {
                     write_frame(

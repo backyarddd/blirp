@@ -45,15 +45,14 @@
   import { formatTime } from '../time';
   import FileEditorTab, { type OpenFileTarget } from './FileEditorTab.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
+  import SubagentMiniSession from './SubagentMiniSession.svelte';
   import {
     engineBadgeLabel,
     findModelSpec,
     formatCost,
     formatDurationMs,
-    formatMinSec,
     formatTokens,
     permissionLabel,
-    shortModelLabel,
     type HarnessStreamStore,
   } from './stream.svelte';
   import {
@@ -520,26 +519,31 @@
 
   const hasLiveSubagent = $derived(stream.runningSubagentsCount > 0);
 
-  let agentsNow = $state(Date.now());
+  const expandedAgents = new SvelteSet<string>();
+  const collapsedAgents = new SvelteSet<string>();
+
+  function isAgentExpanded(subId: string, running: boolean, isLatest: boolean): boolean {
+    if (expandedAgents.has(subId)) return true;
+    if (collapsedAgents.has(subId)) return false;
+    return running || (!hasLiveSubagent && isLatest);
+  }
+
+  function toggleAgentBubble(subId: string, currentlyExpanded: boolean): void {
+    if (currentlyExpanded) {
+      expandedAgents.delete(subId);
+      collapsedAgents.add(subId);
+    } else {
+      collapsedAgents.delete(subId);
+      expandedAgents.add(subId);
+    }
+  }
+
   $effect(() => {
-    if (tab !== 'agents' || !hasLiveSubagent) return;
-    agentsNow = Date.now();
-    const id = setInterval(() => {
-      agentsNow = Date.now();
-    }, 1000);
-    return () => clearInterval(id);
+    void session.id;
+    expandedAgents.clear();
+    collapsedAgents.clear();
   });
 
-  function subagentDuration(
-    startedAt: number,
-    endedAt: number | null,
-    status: SessionStatus,
-  ): string {
-    if (!startedAt) return '';
-    if (isLive(status)) return formatMinSec(Math.max(0, agentsNow - startedAt));
-    if (endedAt !== null) return formatMinSec(Math.max(0, endedAt - startedAt));
-    return '';
-  }
   const doneBoardCount = $derived(stream.board.filter((b) => b.status === 'done').length);
   const effectiveCtxLimit = $derived(stream.contextLimit || activeModelSpec?.context_limit || 0);
   const ctxPct = $derived(
@@ -1140,43 +1144,54 @@
         <div class="agents-panel-head">
           <span class="agents-panel-title">Agents</span>
           <span class="agents-panel-count mono num">{stream.subagents.length}</span>
+          {#if stream.subagents.length > 1}
+            <span class="spacer"></span>
+            <button
+              type="button"
+              class="agents-bulk-btn mono"
+              onclick={() => {
+                const anyCollapsed = stream.subagents.some((s, idx) =>
+                  !isAgentExpanded(
+                    s.id,
+                    s.status === 'working' || s.status === 'starting',
+                    idx === stream.subagents.length - 1,
+                  ),
+                );
+                expandedAgents.clear();
+                collapsedAgents.clear();
+                for (const s of stream.subagents) {
+                  if (anyCollapsed) expandedAgents.add(s.id);
+                  else collapsedAgents.add(s.id);
+                }
+              }}
+            >
+              Toggle all
+            </button>
+          {/if}
         </div>
 
         {#if stream.subagents.length === 0}
           <p class="muted small agents-empty">No subagents spawned yet.</p>
         {:else}
-          <ul class="agents-list">
-            {#each stream.subagents as sub (sub.id)}
-              {@const running = sub.status === 'working' || sub.status === 'starting'}
-              {@const failed = sub.status === 'failed'}
-              {@const stopped =
-                !running && !failed && (sub.status === 'detached' || Boolean(sub.stoppedByUser))}
-              {@const modelLabel = shortModelLabel(sub.model)}
-              <li>
-                <button
-                  type="button"
-                  class="agent-row"
-                  title={sub.description}
-                  onclick={() => onopensubagent?.(sub.id)}
-                >
-                  {#if running}
-                    <span class="ag-dot pulse" aria-hidden="true"></span>
-                  {:else if failed}
-                    <span class="ag-glyph failed" aria-hidden="true">×</span>
-                  {:else if stopped}
-                    <span class="ag-glyph stopped" aria-hidden="true"></span>
-                  {:else}
-                    <span class="ag-glyph done" aria-hidden="true">✓</span>
-                  {/if}
-                  <span class="ag-desc ellipsis">{sub.description}</span>
-                  {#if modelLabel}
-                    <span class="ag-model mono ellipsis" title={sub.model}>{modelLabel}</span>
-                  {/if}
-                  <span class="ag-dur mono num">{subagentDuration(sub.startedAt, sub.endedAt, sub.status)}</span>
-                </button>
-              </li>
+          <div class="agents-bubbles">
+            {#each stream.subagents as sub, idx (sub.id)}
+              {@const isRunning = sub.status === 'working' || sub.status === 'starting'}
+              {@const isOpen = isAgentExpanded(
+                sub.id,
+                isRunning,
+                idx === stream.subagents.length - 1,
+              )}
+              <SubagentMiniSession
+                subagent={sub}
+                expanded={isOpen}
+                canControl={app.control && !stream.readonly}
+                ontoggle={() => toggleAgentBubble(sub.id, isOpen)}
+                onopen={(id) => onopensubagent?.(id)}
+                oncancel={(id) => stream.cancelSubagent(id)}
+                onsendmessage={(id, text) => stream.sendSubagentMessage(id, text)}
+              />
             {/each}
-          </ul>
+          </div>
         {/if}
       </div>
     {:else if tab === 'audit'}
@@ -1429,6 +1444,7 @@
   }
   .drawer.resizing {
     transition: none;
+    contain: layout style;
   }
   .drawer.wide {
     width: var(--drawer-w, min(680px, 60vw));
@@ -1966,92 +1982,27 @@
     font-size: 11.5px;
     color: var(--text-3);
   }
+  .agents-bulk-btn {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    background: var(--bg);
+    color: var(--text-3);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    cursor: pointer;
+  }
+  .agents-bulk-btn:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
   .agents-empty {
     margin: 6px 8px;
   }
-  .agents-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  .agents-bubbles {
     display: flex;
     flex-direction: column;
-    gap: 1px;
-  }
-  .agent-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    text-align: left;
-    cursor: pointer;
-    min-width: 0;
-    transition: background-color 0.1s ease;
-  }
-  .agent-row:hover {
-    background: var(--selected);
-  }
-  .ag-dot {
-    width: 6px;
-    height: 6px;
-    margin: 0 3px;
-    border-radius: 50%;
-    background: var(--accent);
-    flex: none;
-  }
-  .ag-dot.pulse {
-    animation: pulse 1.6s ease-in-out infinite;
-  }
-  .ag-glyph {
-    width: 12px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: none;
-    line-height: 1;
-  }
-  .ag-glyph.done {
-    color: var(--completed);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .ag-glyph.failed {
-    color: var(--failed);
-    font-size: 14px;
-    font-weight: 600;
-  }
-  .ag-glyph.stopped {
-    width: 7px;
-    height: 7px;
-    margin: 0 2.5px;
-    border-radius: 1.5px;
-    background: var(--text-3);
-  }
-  .ag-desc {
-    flex: 1;
-    min-width: 0;
-    font-size: 12.5px;
-    color: var(--text);
-  }
-  .ag-model {
-    flex: 0 1 auto;
-    max-width: 110px;
-    font-size: 10.5px;
-    color: var(--text-3);
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-xs);
-    padding: 1px 5px;
-    line-height: 1.3;
-  }
-  .ag-dur {
-    flex: none;
-    font-size: 11.5px;
-    color: var(--text-3);
-    margin-left: 4px;
+    gap: 10px;
+    padding: 4px 2px 12px;
   }
 
   /* Details */

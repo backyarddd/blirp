@@ -500,6 +500,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub agent_type: Option<String>,
+    /// Whether Code Mode (JS REPL tool batching) is enabled for this session.
+    #[serde(default)]
+    pub code_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2083,7 +2086,13 @@ pub struct EngineCapabilities {
     pub supports_background_shells: bool,
     pub supports_subagent_control: bool,
     pub supports_native_compact: bool,
+    #[serde(default = "default_true_cap")]
+    pub supports_code_mode: bool,
     pub supported_permission_modes: Vec<PermissionMode>,
+}
+
+fn default_true_cap() -> bool {
+    true
 }
 
 impl Default for EngineCapabilities {
@@ -2097,6 +2106,7 @@ impl Default for EngineCapabilities {
             supports_background_shells: true,
             supports_subagent_control: true,
             supports_native_compact: true,
+            supports_code_mode: true,
             supported_permission_modes: PermissionMode::ALL.to_vec(),
         }
     }
@@ -2445,6 +2455,9 @@ pub enum HarnessEvent {
     EffortChanged {
         effort: EffortLevel,
     },
+    CodeModeChanged {
+        enabled: bool,
+    },
     Compacted {
         before_tokens: i64,
         after_tokens: i64,
@@ -2538,6 +2551,9 @@ pub enum HarnessClientMessage {
     },
     SetPermissionMode {
         mode: PermissionMode,
+    },
+    SetCodeMode {
+        enabled: bool,
     },
     Compact {
         #[serde(default)]

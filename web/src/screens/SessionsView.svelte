@@ -165,6 +165,7 @@
     readNumberPref('blirp.memory.width', MIN_MEMORY_W, MAX_MEMORY_W, DEFAULT_MEMORY_W),
   );
   let resizingPanel: 'sidebar' | 'memory' | null = $state(null);
+  let layoutEl: HTMLDivElement | undefined = $state();
   let stopActiveResize: (() => void) | null = null;
   $effect(() => () => stopActiveResize?.());
 
@@ -183,19 +184,33 @@
     }
     const startX = e.clientX;
     const startW = sidebarWidth;
+    // Cache viewport bounds once on pointerdown to avoid forced synchronous reflow on every pointermove.
+    const memW = session && app.memoryPanel ? memoryWidth : 0;
+    const maxW = Math.min(MAX_SIDEBAR_W, Math.max(MIN_SIDEBAR_W, window.innerWidth - memW - 360));
+    let pendingW = startW;
+    let rafId = 0;
     resizingPanel = 'sidebar';
     document.body.style.userSelect = 'none';
     document.body.style.cursor = 'col-resize';
+    const flush = (): void => {
+      rafId = 0;
+      layoutEl?.style.setProperty('--sidebar-w', `${pendingW}px`);
+    };
     const onMove = (ev: PointerEvent): void => {
-      const memW = session && app.memoryPanel ? memoryWidth : 0;
-      const maxW = Math.min(MAX_SIDEBAR_W, Math.max(MIN_SIDEBAR_W, window.innerWidth - memW - 360));
-      sidebarWidth = Math.round(Math.min(maxW, Math.max(MIN_SIDEBAR_W, startW + (ev.clientX - startX))));
+      const next = Math.round(Math.min(maxW, Math.max(MIN_SIDEBAR_W, startW + (ev.clientX - startX))));
+      if (next === pendingW) return;
+      pendingW = next;
+      if (!rafId) rafId = requestAnimationFrame(flush);
     };
     const finish = (): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       window.removeEventListener('blur', finish);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       if (handleEl) {
         try {
           if (handleEl.hasPointerCapture(pointerId)) {
@@ -207,12 +222,14 @@
       }
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+      sidebarWidth = pendingW;
+      layoutEl?.style.setProperty('--sidebar-w', `${pendingW}px`);
       resizingPanel = null;
       stopActiveResize = null;
-      writePref('blirp.sidebar.width', String(sidebarWidth));
+      writePref('blirp.sidebar.width', String(pendingW));
     };
     stopActiveResize = finish;
-    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);
     window.addEventListener('blur', finish);
@@ -233,19 +250,31 @@
     }
     const startX = e.clientX;
     const startW = memoryWidth;
+    const maxW = Math.min(MAX_MEMORY_W, Math.max(MIN_MEMORY_W, window.innerWidth - sidebarWidth - 320));
+    let pendingW = startW;
+    let rafId = 0;
     resizingPanel = 'memory';
     document.body.style.userSelect = 'none';
     document.body.style.cursor = 'col-resize';
+    const flush = (): void => {
+      rafId = 0;
+      layoutEl?.style.setProperty('--memory-w', `${pendingW}px`);
+    };
     const onMove = (ev: PointerEvent): void => {
-      const maxW = Math.min(MAX_MEMORY_W, Math.max(MIN_MEMORY_W, window.innerWidth - sidebarWidth - 320));
-      const delta = startX - ev.clientX;
-      memoryWidth = Math.round(Math.min(maxW, Math.max(MIN_MEMORY_W, startW + delta)));
+      const next = Math.round(Math.min(maxW, Math.max(MIN_MEMORY_W, startW + (startX - ev.clientX))));
+      if (next === pendingW) return;
+      pendingW = next;
+      if (!rafId) rafId = requestAnimationFrame(flush);
     };
     const finish = (): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       window.removeEventListener('blur', finish);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       if (handleEl) {
         try {
           if (handleEl.hasPointerCapture(pointerId)) {
@@ -257,12 +286,14 @@
       }
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+      memoryWidth = pendingW;
+      layoutEl?.style.setProperty('--memory-w', `${pendingW}px`);
       resizingPanel = null;
       stopActiveResize = null;
-      writePref('blirp.memory.width', String(memoryWidth));
+      writePref('blirp.memory.width', String(pendingW));
     };
     stopActiveResize = finish;
-    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);
     window.addEventListener('blur', finish);
@@ -270,18 +301,22 @@
 
   function resetSidebarWidth(): void {
     sidebarWidth = DEFAULT_SIDEBAR_W;
+    layoutEl?.style.setProperty('--sidebar-w', `${DEFAULT_SIDEBAR_W}px`);
     writePref('blirp.sidebar.width', String(DEFAULT_SIDEBAR_W));
   }
 
   function resetMemoryWidth(): void {
     memoryWidth = DEFAULT_MEMORY_W;
+    layoutEl?.style.setProperty('--memory-w', `${DEFAULT_MEMORY_W}px`);
     writePref('blirp.memory.width', String(DEFAULT_MEMORY_W));
   }
 </script>
 
 <div
+  bind:this={layoutEl}
   class="layout"
   class:with-memory={session && app.memoryPanel}
+  class:resizing={resizingPanel !== null}
   style:--sidebar-w="{sidebarWidth}px"
   style:--memory-w="{memoryWidth}px"
 >
@@ -471,6 +506,15 @@
   }
   .layout.with-memory {
     grid-template-columns: min(var(--sidebar-w, 300px), 35vw) minmax(0, 1fr) min(var(--memory-w, 340px), 42vw);
+  }
+  .layout.resizing .main,
+  .layout.resizing .sidebar > :not(.col-resize-handle),
+  .layout.resizing .memory > :not(.col-resize-handle) {
+    pointer-events: none;
+  }
+  .layout.resizing .sidebar,
+  .layout.resizing .memory {
+    contain: layout style;
   }
   .sidebar {
     position: relative;

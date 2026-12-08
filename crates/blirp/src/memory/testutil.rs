@@ -69,6 +69,7 @@ pub fn session(id: &str, project: &str, started_at: i64) -> Session {
         cache_write_tokens: 0,
         spawned_by_tool_call_id: None,
         agent_type: None,
+        code_mode: false,
     }
 }
 

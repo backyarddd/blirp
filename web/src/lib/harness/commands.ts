@@ -94,6 +94,13 @@ export const BUILTIN_COMMANDS: readonly SlashCommand[] = [
     group: 'controls',
     aliases: ['/permissions'],
   },
+  {
+    name: '/codemode',
+    usage: '/codemode [on|off]',
+    desc: 'Toggle Code Mode (JS REPL tool batching)',
+    group: 'controls',
+    aliases: ['/cm'],
+  },
   { name: '/plan', usage: '/plan [task]', desc: 'Toggle plan mode or plan a task', group: 'controls' },
   { name: '/compact', usage: '/compact [focus]', desc: 'Compact conversation context', group: 'controls' },
   {

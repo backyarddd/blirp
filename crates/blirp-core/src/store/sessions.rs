@@ -45,6 +45,7 @@ pub(super) fn session_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         cache_write_tokens: r.get("cache_write_tokens")?,
         spawned_by_tool_call_id: r.get("spawned_by_tool_call_id")?,
         agent_type: r.get("agent_type")?,
+        code_mode: r.get("code_mode")?,
     })
 }
 
@@ -848,6 +849,7 @@ pub(super) mod tests {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         }
     }
 

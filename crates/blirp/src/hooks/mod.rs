@@ -323,6 +323,7 @@ pub fn handle(
                 cache_write_tokens: 0,
                 spawned_by_tool_call_id: None,
                 agent_type: None,
+                code_mode: false,
             };
             // Ingest may have created it since the lookup: use that row.
             let (s, inserted) = store.insert_session_unless_known(&s)?;

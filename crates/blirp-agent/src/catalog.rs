@@ -29,6 +29,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
             supports_background_shells: true,
             supports_subagent_control: true,
             supports_native_compact: true,
+            supports_code_mode: true,
             supported_permission_modes: PermissionMode::ALL.to_vec(),
         },
         EngineKind::Runtime => match provider_id {
@@ -41,6 +42,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
                 supports_background_shells: true,
                 supports_subagent_control: false,
                 supports_native_compact: true,
+                supports_code_mode: true,
                 supported_permission_modes: PermissionMode::ALL.to_vec(),
             },
             "codex" => EngineCapabilities {
@@ -52,6 +54,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
                 supports_background_shells: true,
                 supports_subagent_control: false,
                 supports_native_compact: true,
+                supports_code_mode: true,
                 supported_permission_modes: PermissionMode::ALL.to_vec(),
             },
             "antigravity" => EngineCapabilities {
@@ -63,6 +66,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
                 supports_background_shells: true,
                 supports_subagent_control: false,
                 supports_native_compact: false,
+                supports_code_mode: true,
                 supported_permission_modes: PermissionMode::ALL.to_vec(),
             },
             _ => EngineCapabilities {
@@ -74,6 +78,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
                 supports_background_shells: true,
                 supports_subagent_control: false,
                 supports_native_compact: false,
+                supports_code_mode: true,
                 supported_permission_modes: PermissionMode::ALL.to_vec(),
             },
         },
@@ -86,6 +91,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
             supports_background_shells: false,
             supports_subagent_control: false,
             supports_native_compact: false,
+            supports_code_mode: false,
             supported_permission_modes: Vec::new(),
         },
     }

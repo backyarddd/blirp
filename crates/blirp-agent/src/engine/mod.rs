@@ -199,6 +199,7 @@ struct SessionRuntimeState {
     model_id: String,
     effort: EffortLevel,
     permission_mode: PermissionMode,
+    code_mode: bool,
     inject_memory: bool,
     pending_handoff: Option<String>,
     external_session_id: Option<String>,
@@ -302,6 +303,7 @@ pub struct LiveHarnessSession {
     state: Mutex<SessionRuntimeState>,
     steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     runtime_steer: crate::runtimes::RuntimeSteerQueue,
+    code_mode_runtime: Arc<crate::code_mode::CodeModeRuntime>,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
     closed_tx: tokio::sync::watch::Sender<bool>,
@@ -565,6 +567,7 @@ impl LiveHarnessSession {
                 model_id,
                 effort: session.effort.unwrap_or_default(),
                 permission_mode: session.permission_mode.unwrap_or_default(),
+                code_mode: session.code_mode,
                 inject_memory,
                 pending_handoff,
                 external_session_id: session.agent_session_id.clone(),
@@ -586,6 +589,7 @@ impl LiveHarnessSession {
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
+            code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
             closed_tx,
@@ -635,6 +639,7 @@ impl LiveHarnessSession {
                 model_id,
                 effort: session.effort.unwrap_or_default(),
                 permission_mode: session.permission_mode.unwrap_or_default(),
+                code_mode: session.code_mode,
                 inject_memory: false,
                 pending_handoff: None,
                 external_session_id: session.agent_session_id.clone(),
@@ -656,6 +661,7 @@ impl LiveHarnessSession {
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
+            code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate,
             events_tx,
             closed_tx,
@@ -1195,6 +1201,27 @@ impl LiveHarnessSession {
         Ok(())
     }
 
+    /// Enable or disable Code Mode (JS REPL tool batching) for subsequent turns
+    /// and emit `CodeModeChanged`.
+    pub fn set_code_mode(&self, store: &Store, enabled: bool) -> Result<(), AgentError> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.code_mode = enabled;
+        }
+        let _ = store.modify_session(&self.session_id, |s| {
+            s.code_mode = enabled;
+            s.last_activity_at = blirp_core::now_ms();
+        })?;
+        if !enabled {
+            let rt = self.code_mode_runtime.clone();
+            tokio::spawn(async move {
+                rt.reset().await;
+            });
+        }
+        self.emit(HarnessEvent::CodeModeChanged { enabled });
+        Ok(())
+    }
+
     fn stop(&self) {
         self.cancel_turn();
         {
@@ -1203,6 +1230,10 @@ impl LiveHarnessSession {
                 tok.cancel();
             }
         }
+        let rt = self.code_mode_runtime.clone();
+        tokio::spawn(async move {
+            rt.reset().await;
+        });
         self.session_cancel.cancel();
         self.wake.notify_waiters();
     }
@@ -1786,6 +1817,7 @@ impl HarnessManager {
                 HarnessClientMessage::SwitchModel { .. }
                     | HarnessClientMessage::SetEffort { .. }
                     | HarnessClientMessage::SetPermissionMode { .. }
+                    | HarnessClientMessage::SetCodeMode { .. }
                     | HarnessClientMessage::Compact { .. }
                     | HarnessClientMessage::CreateLoop { .. }
                     | HarnessClientMessage::CancelLoop { .. }
@@ -1880,6 +1912,13 @@ impl HarnessManager {
             }
             HarnessClientMessage::SetPermissionMode { mode } => {
                 live.set_permission_mode(&self.store, mode)?;
+                if let Ok(Some(s)) = self.store.get_session(session_id) {
+                    self.notify_session_updated(&s);
+                }
+                Ok(())
+            }
+            HarnessClientMessage::SetCodeMode { enabled } => {
+                live.set_code_mode(&self.store, enabled)?;
                 if let Ok(Some(s)) = self.store.get_session(session_id) {
                     self.notify_session_updated(&s);
                 }
@@ -2622,6 +2661,7 @@ impl HarnessManager {
                 cache_write_tokens: 0,
                 spawned_by_tool_call_id: None,
                 agent_type: None,
+                code_mode: session.code_mode,
             };
             self.store.insert_session(&forked)?;
             let _ = self.store.clone_harness_turns_through(
@@ -2907,6 +2947,7 @@ impl HarnessManager {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: Some("reviewer".into()),
+            code_mode: false,
         };
         self.store.insert_session(&child_session)?;
 
@@ -2947,6 +2988,8 @@ impl HarnessManager {
                             register_bg_shell_cancel: None,
                             allowed_tools: None,
                             system_prompt_override: None,
+                            code_mode: false,
+                            code_mode_runtime: None,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -3359,6 +3402,7 @@ impl HarnessManager {
                             st.model_id.clone(),
                             st.effort,
                             st.permission_mode,
+                            st.code_mode,
                             st.inject_memory,
                             st.pending_handoff.take(),
                             st.external_session_id.clone(),
@@ -3377,6 +3421,7 @@ impl HarnessManager {
                     model_id,
                     effort,
                     permission_mode,
+                    code_mode,
                     inject_memory,
                     handoff_prefix,
                     external_session_id,
@@ -3499,6 +3544,9 @@ impl HarnessManager {
                                     register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
                                     allowed_tools: None,
                                     system_prompt_override: None,
+                                    code_mode,
+                                    code_mode_runtime: code_mode
+                                        .then(|| live.code_mode_runtime.clone()),
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -3523,22 +3571,37 @@ impl HarnessManager {
                         let providers_hint = format_connected_providers_hint(
                             &mgr.connected_providers_catalog(&cfg).await,
                         );
-                        let blirp_mcp = match crate::runtimes::blirp_mcp::BlirpMcpServer::start(
-                            spawner,
-                            providers_hint.clone(),
-                            mcp_cancel,
-                        )
-                        .await
-                        {
-                            Ok(server) => Some(server),
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "failed to start blirp MCP server for runtime turn"
-                                );
-                                None
-                            }
+                        let code_mode_executor = if code_mode {
+                            Some(mgr.make_runtime_code_mode_executor(
+                                live.clone(),
+                                &cfg,
+                                turn_id.clone(),
+                                expected_turn_seq,
+                                permission_mode,
+                                tx.clone(),
+                                mcp_cancel.clone(),
+                            ))
+                        } else {
+                            None
                         };
+                        let blirp_mcp =
+                            match crate::runtimes::blirp_mcp::BlirpMcpServer::start_with_code_mode(
+                                spawner,
+                                providers_hint.clone(),
+                                code_mode_executor,
+                                mcp_cancel,
+                            )
+                            .await
+                            {
+                                Ok(server) => Some(server),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to start blirp MCP server for runtime turn"
+                                    );
+                                    None
+                                }
+                            };
                         let extra_mcp_servers = blirp_mcp
                             .as_ref()
                             .map(|server| vec![server.mcp_config()])
@@ -3554,6 +3617,7 @@ impl HarnessManager {
                             blirp_mcp.as_ref().and(
                                 (!providers_hint.is_empty()).then_some(providers_hint.as_str()),
                             ),
+                            code_mode && blirp_mcp.is_some(),
                         );
                         let extra_env = mgr.claude_proxy_extra_env(&provider_id, Vec::new()).await;
                         let runtime_provider = provider_id.clone();
@@ -3616,6 +3680,76 @@ impl HarnessManager {
                 }
             }
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_runtime_code_mode_executor(
+        &self,
+        live: Arc<LiveHarnessSession>,
+        cfg: &Config,
+        turn_id: String,
+        turn_seq: i64,
+        permission_mode: PermissionMode,
+        tx: mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+    ) -> crate::runtimes::blirp_mcp::CodeModeExecutor {
+        let mgr = self.clone();
+        let allow_rules = cfg.harness.allow_rules.clone();
+        let deny_rules = cfg.harness.deny_rules.clone();
+        let hooks = crate::hooks::collect_effective_hooks(&live.cwd, self.paths.home(), cfg);
+        let policy = crate::policy::PolicyEngine::new(&self.paths);
+        let registry = ToolRegistry::new(self.mcp.clone());
+
+        Arc::new(move |code, description, timeout_ms| {
+            let mgr = mgr.clone();
+            let live = live.clone();
+            let turn_id = turn_id.clone();
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            let allow_rules = allow_rules.clone();
+            let deny_rules = deny_rules.clone();
+            let hooks = hooks.clone();
+            let policy = policy.clone();
+            let registry = registry.clone();
+
+            Box::pin(async move {
+                let specs = Arc::new(registry.specs_for_cwd(Some(&live.cwd)).await);
+                let host =
+                    crate::code_mode::build_code_mode_host(crate::code_mode::CodeModeHostConfig {
+                        cwd: live.cwd.clone(),
+                        blirp_home: mgr.paths.home().to_path_buf(),
+                        session_id: live.session_id.clone(),
+                        project_id: live.project_id.clone(),
+                        turn_id,
+                        turn_seq,
+                        permission_mode,
+                        allow_rules,
+                        deny_rules,
+                        hooks,
+                        allowed_tools: None,
+                        specs,
+                        registry,
+                        policy,
+                        store: mgr.store.clone(),
+                        http: mgr.http.clone(),
+                        gate: live.gate.clone(),
+                        tx,
+                        cancel: cancel.clone(),
+                        subagent_spawner: None,
+                        external_shell: None,
+                        register_bg_shell_cancel: None,
+                    });
+                let outcome = live
+                    .code_mode_runtime
+                    .eval(&code, description.as_deref(), timeout_ms, host, cancel)
+                    .await;
+                if outcome.ok {
+                    Ok(outcome.text)
+                } else {
+                    Err(outcome.text)
+                }
+            })
+        })
     }
 
     fn make_subagent_spawner(
@@ -3807,6 +3941,7 @@ impl HarnessManager {
                     cache_write_tokens: 0,
                     spawned_by_tool_call_id: Some(call_id.clone()),
                     agent_type: Some(agent_type.clone()),
+                    code_mode: false,
                 };
                 mgr.store
                     .insert_session(&child_session)
@@ -4140,6 +4275,8 @@ impl HarnessManager {
                                             ),
                                             allowed_tools,
                                             system_prompt_override,
+                                            code_mode: false,
+                                            code_mode_runtime: None,
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -4457,6 +4594,7 @@ impl HarnessManager {
                             cache_write_tokens: 0,
                             spawned_by_tool_call_id: Some(call_id.clone()),
                             agent_type: Some(agent_type.clone()),
+                            code_mode: false,
                         };
                         if let Err(e) = mgr.store.insert_session(&child_session) {
                             tracing::warn!(error = %e, %call_id, "failed to insert external subagent child session");
@@ -5185,6 +5323,7 @@ fn build_runtime_system_prompt(
     blirp_home: &Path,
     inject_memory: bool,
     providers_hint: Option<&str>,
+    code_mode: bool,
 ) -> Option<String> {
     let mut sections = Vec::new();
     if let Some(rules) =
@@ -5212,6 +5351,13 @@ fn build_runtime_system_prompt(
              blirp exposes a `spawn_agent` tool via its `blirp` MCP server to spawn real child subagents on any connected provider or model, with live progress and transcripts shown in the user's Agents tab. \
              Use `blirp`'s `spawn_agent` whenever delegating subtasks to another provider or model. \
              Connected providers: {hint}"
+        ));
+    }
+    if code_mode {
+        sections.push(format!(
+            "## Code Mode (blirp MCP `code_exec`)\n\
+             Prefer `blirp`'s `code_exec` MCP tool over calling individual file/search/shell tools one by one.\n\n{}",
+            crate::code_mode::CODE_MODE_SYSTEM_RULES
         ));
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
@@ -5311,6 +5457,7 @@ mod tests {
             cache_write_tokens: 0,
             spawned_by_tool_call_id: None,
             agent_type: None,
+            code_mode: false,
         }
     }
 
@@ -7704,6 +7851,7 @@ mod tests {
             HarnessClientMessage::SetPermissionMode {
                 mode: PermissionMode::Bypass,
             },
+            HarnessClientMessage::SetCodeMode { enabled: true },
             HarnessClientMessage::Compact { focus: None },
             HarnessClientMessage::CreateLoop {
                 interval_secs: Some(60),
@@ -8087,5 +8235,53 @@ mod tests {
             ),
             ("codex".into(), "gpt-6-luna".into())
         );
+    }
+
+    #[tokio::test]
+    async fn set_code_mode_persists_to_store_and_emits_event() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::Ask);
+        store.insert_session(&session).unwrap();
+
+        mgr.start_session(StartHarnessSession {
+            session: session.clone(),
+            cwd: work.clone(),
+            initial_prompt: None,
+            inject_memory: false,
+            handoff_markdown: None,
+        })
+        .unwrap();
+
+        let live = mgr.get_live(&session.id).unwrap();
+        let mut rx = live.subscribe();
+
+        mgr.handle_client_message(
+            &session.id,
+            HarnessClientMessage::SetCodeMode { enabled: true },
+        )
+        .await
+        .unwrap();
+        assert!(store.get_session(&session.id).unwrap().unwrap().code_mode);
+        let ev1 = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev1.event,
+            HarnessEvent::CodeModeChanged { enabled: true }
+        ));
+
+        mgr.handle_client_message(
+            &session.id,
+            HarnessClientMessage::SetCodeMode { enabled: false },
+        )
+        .await
+        .unwrap();
+        assert!(!store.get_session(&session.id).unwrap().unwrap().code_mode);
+        let ev2 = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev2.event,
+            HarnessEvent::CodeModeChanged { enabled: false }
+        ));
+
+        mgr.stop_session(&session.id).unwrap();
     }
 }

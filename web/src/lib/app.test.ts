@@ -76,6 +76,7 @@ const mk = (id: string, last: number): Session => ({
   context_limit: 0,
   cache_read_tokens: 0,
   cache_write_tokens: 0,
+  code_mode: false,
 });
 
 function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {

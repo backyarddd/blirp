@@ -2,6 +2,8 @@
 //! cross-model `spawn_agent` tool to every connected CLI / ACP runtime.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -16,11 +18,24 @@ use crate::tools::SubagentSpawner;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Async callback executing a `code_exec` JavaScript snippet inside the
+/// parent session's persistent [`crate::code_mode::CodeModeRuntime`].
+pub type CodeModeExecutor = Arc<
+    dyn Fn(
+            String,
+            Option<String>,
+            Option<u64>,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 struct BlirpMcpState {
     secret: String,
     session_id: String,
     spawner: SubagentSpawner,
     providers_hint: String,
+    code_mode_executor: Option<CodeModeExecutor>,
     shutdown: CancellationToken,
 }
 
@@ -48,6 +63,17 @@ impl BlirpMcpServer {
         providers_hint: String,
         shutdown: CancellationToken,
     ) -> Result<Self, String> {
+        Self::start_with_code_mode(spawner, providers_hint, None, shutdown).await
+    }
+
+    /// Start an ephemeral loopback Streamable HTTP MCP server exposing
+    /// `spawn_agent` and, when `code_mode_executor` is `Some`, `code_exec`.
+    pub async fn start_with_code_mode(
+        spawner: SubagentSpawner,
+        providers_hint: String,
+        code_mode_executor: Option<CodeModeExecutor>,
+        shutdown: CancellationToken,
+    ) -> Result<Self, String> {
         let secret = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -68,6 +94,7 @@ impl BlirpMcpServer {
             session_id,
             spawner,
             providers_hint,
+            code_mode_executor,
             shutdown: shutdown.clone(),
         });
         let app = axum::Router::new()
@@ -237,16 +264,24 @@ async fn handle_mcp_post(
         "tools/list" => {
             let description = crate::tools::spawn_agent_description(Some(&state.providers_hint));
             let schema = crate::tools::spawn_agent_input_schema();
+            let mut tools = vec![json!({
+                "name": "spawn_agent",
+                "description": description,
+                "inputSchema": schema,
+            })];
+            if state.code_mode_executor.is_some() {
+                tools.push(json!({
+                    "name": "code_exec",
+                    "description": crate::code_mode::code_exec_description(),
+                    "inputSchema": crate::code_mode::code_exec_input_schema(),
+                }));
+            }
             json_rpc_response(
                 &json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "tools": [{
-                            "name": "spawn_agent",
-                            "description": description,
-                            "inputSchema": schema,
-                        }]
+                        "tools": tools
                     }
                 }),
                 None,
@@ -257,6 +292,67 @@ async fn handle_mcp_post(
                 .get("name")
                 .and_then(JsonValue::as_str)
                 .unwrap_or_default();
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if name == "code_exec" {
+                let Some(exec) = state.code_mode_executor.as_ref() else {
+                    return json_rpc_response(
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": "code_exec is disabled on this session",
+                            }
+                        }),
+                        None,
+                    );
+                };
+                let code = args
+                    .get("code")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let description = args
+                    .get("description")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                let timeout_ms = args.get("timeout_ms").and_then(JsonValue::as_u64);
+                let result = if code.trim().is_empty() {
+                    json!({
+                        "content": [{ "type": "text", "text": "missing required string argument `code`" }],
+                        "isError": true,
+                    })
+                } else {
+                    let call_res = tokio::select! {
+                        biased;
+                        () = state.shutdown.cancelled() => {
+                            Err("parent turn cancelled before code_exec completed".to_string())
+                        }
+                        res = (exec)(code, description, timeout_ms) => res,
+                    };
+                    match call_res {
+                        Ok(out_text) => json!({
+                            "content": [{ "type": "text", "text": out_text }],
+                            "isError": false,
+                        }),
+                        Err(err_msg) => json!({
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true,
+                        }),
+                    }
+                };
+                return json_rpc_response(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }),
+                    None,
+                );
+            }
             if name != "spawn_agent" {
                 return json_rpc_response(
                     &json!({
@@ -270,10 +366,6 @@ async fn handle_mcp_post(
                     None,
                 );
             }
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
             let call_id = format!("blirp-mcp-{}", blirp_core::new_id());
             let result = match crate::tools::parse_spawn_agent_args(&args, call_id) {
                 Err(msg) => json!({
@@ -607,5 +699,90 @@ mod tests {
                     .contains("parent turn ended")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_exposes_and_executes_code_exec_when_enabled() {
+        let spawner: SubagentSpawner =
+            Arc::new(|_req| Box::pin(async { Ok("unused".to_string()) }));
+        let exec: CodeModeExecutor = Arc::new(|code, desc, _timeout| {
+            Box::pin(async move {
+                if code.contains("THROW") {
+                    Err("script error".to_string())
+                } else {
+                    Ok(format!("ran:{}:{code}", desc.unwrap_or_default()))
+                }
+            })
+        });
+        let server = BlirpMcpServer::start_with_code_mode(
+            spawner,
+            String::new(),
+            Some(exec),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let url = server.url().to_string();
+        let client = reqwest::Client::new();
+
+        // tools/list includes both spawn_agent and code_exec
+        let list: JsonValue = client
+            .post(&url)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["spawn_agent", "code_exec"]);
+
+        // tools/call code_exec succeeds
+        let ok_res: JsonValue = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_exec",
+                    "arguments": { "code": "1 + 1", "description": "math" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_res["result"]["isError"], false);
+        assert_eq!(ok_res["result"]["content"][0]["text"], "ran:math:1 + 1");
+
+        // tools/call code_exec error returns isError: true
+        let err_res: JsonValue = client
+            .post(&url)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "code_exec",
+                    "arguments": { "code": "THROW" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(err_res["result"]["isError"], true);
+        assert_eq!(err_res["result"]["content"][0]["text"], "script error");
     }
 }

@@ -708,14 +708,14 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                stopped_by_user, title_updated_at, project_updated_at, compacted_at,
                context_near_full_at, engine_kind, provider_id, model_id, effort, permission_mode,
                context_used, context_limit, cache_read_tokens, cache_write_tokens,
-               spawned_by_tool_call_id, agent_type)
+               spawned_by_tool_call_id, agent_type, code_mode)
              -- A Windows shutdown exit (0x40010004) is an interruption, not
              -- a failure (V20): rows written as failed before that rule, still
              -- in the hub log or sent by an older peer, are stored detached.
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,
                CASE WHEN ?9 = 'failed' AND ?16 = 1073807364 THEN 'detached' ELSE ?9 END,
                ?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,
-               ?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38)
+               ?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39)
              ON CONFLICT(id) DO UPDATE SET
                -- Title and project: each keeps its newest edit by its own
                -- time (ties by value), whatever the rest of the row is (§10).
@@ -743,7 +743,8 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                context_limit=excluded.context_limit, cache_read_tokens=excluded.cache_read_tokens,
                cache_write_tokens=excluded.cache_write_tokens,
                spawned_by_tool_call_id=excluded.spawned_by_tool_call_id,
-               agent_type=excluded.agent_type",
+               agent_type=excluded.agent_type,
+               code_mode=excluded.code_mode",
             params![
                 s.id, s.project_id, s.machine_id, s.agent, s.agent_session_id, s.origin, s.cwd, s.title,
                 s.status, s.branch, s.worktree, s.transcript_path, s.started_at, s.ended_at,
@@ -752,7 +753,7 @@ fn write_row(tx: &Transaction<'_>, change: &Change) -> Result<usize> {
                 s.title_updated_at, s.project_updated_at, s.compacted_at, s.context_near_full_at,
                 s.engine_kind, s.provider_id, s.model_id, s.effort, s.permission_mode,
                 s.context_used, s.context_limit, s.cache_read_tokens, s.cache_write_tokens,
-                s.spawned_by_tool_call_id, s.agent_type
+                s.spawned_by_tool_call_id, s.agent_type, s.code_mode
             ],
         )?,
         Change::DeleteSession { id } => {

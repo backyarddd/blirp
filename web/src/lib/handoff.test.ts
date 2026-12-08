@@ -39,6 +39,7 @@ const base: Session = {
   context_limit: 0,
   cache_read_tokens: 0,
   cache_write_tokens: 0,
+  code_mode: false,
 };
 
 describe('handoff pending label', () => {

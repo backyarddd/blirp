@@ -3,6 +3,7 @@
 //! runtime adapters (Codex app-server, Claude Code stream-json, ACP).
 
 pub mod catalog;
+pub mod code_mode;
 pub mod compact;
 pub mod context;
 pub mod diff;

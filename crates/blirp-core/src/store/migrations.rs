@@ -6,7 +6,7 @@ use rusqlite::Connection;
 /// Index `i` holds the migration that moves the schema from version `i` to `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22,
+    V22, V23,
 ];
 
 /// Schema of §5. Note on the FTS tables: they are external-content tables keyed
@@ -620,6 +620,11 @@ const V22_SESSION_COLS: &[(&str, &str)] = &[
     ("agent_type", "TEXT NULL"),
 ];
 
+/// Per-session Code Mode flag on `sessions`.
+const V23: &str = "";
+
+const V23_SESSION_COLS: &[(&str, &str)] = &[("code_mode", "INTEGER NOT NULL DEFAULT 0")];
+
 fn add_missing_columns(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
@@ -677,6 +682,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<i64, MigrationError> {
         }
         if version == 22 {
             add_missing_columns(&tx, "sessions", V22_SESSION_COLS).map_err(fail)?;
+        }
+        if version == 23 {
+            add_missing_columns(&tx, "sessions", V23_SESSION_COLS).map_err(fail)?;
         }
         tx.execute_batch(sql).map_err(fail)?;
         tx.pragma_update(None, "user_version", version)

@@ -960,6 +960,26 @@
               />
               <span>Use blirp's built-in harness rules (clear, concise, natural human tone &amp; engineering bar)</span>
             </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                disabled={!app.admin || savingDefaults}
+                checked={settings.config.harness.code_mode ?? false}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const on = el.checked;
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, code_mode: on } }),
+                      'Default Code Mode preference saved',
+                    ))
+                  ) {
+                    el.checked = settings.config.harness.code_mode ?? false;
+                  }
+                }}
+              />
+              <span>Enable Code Mode by default for new sessions (persistent JS REPL tool batching)</span>
+            </label>
           </div>
 
           <div class="rules-box">

@@ -87,7 +87,12 @@ describe('harness slash commands registry', () => {
     const merged = mergeCommands([]);
     expect(matchCommands(merged, '/USAGE').map((c) => c.name)).toEqual(['/cost']);
     expect(matchCommands(merged, 'perm').map((c) => c.name)).toEqual(['/mode']);
-    expect(matchCommands(merged, '/mo').map((c) => c.name)).toEqual(['/model', '/mode', '/memory']);
+    expect(matchCommands(merged, '/mo').map((c) => c.name)).toEqual([
+      '/model',
+      '/mode',
+      '/codemode',
+      '/memory',
+    ]);
   });
 
   it('prioritizes exact name and exact alias matches before prefix matches', () => {
@@ -197,6 +202,7 @@ describe('harness slash commands registry', () => {
       ['/exit', '/stop'],
       ['/settings', '/config'],
       ['/side', '/btw'],
+      ['/cm', '/codemode'],
     ];
     for (const [alias, canonical] of expectedAliases) {
       expect(matchCommands(merged, alias)[0]?.name).toBe(canonical);
