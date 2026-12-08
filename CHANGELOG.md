@@ -10,6 +10,26 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Added
+
+- **Togglable Code Mode (`code_exec` persistent JS REPL)**: added a sandboxed per-session JavaScript REPL worker (`node:vm` with zero direct `fs`/`child_process`/`process`/`require` access) across both `NativeEngine` and external CLI/ACP runtimes (exposed via `BlirpMcpServer`), routing all workspace, shell, and `tools.*` operations through blirp's real `PolicyEngine`, `ApprovalGate`, lifecycle hooks, and rewind checkpoints. Persisted per session in SQLite (migration `V23`), togglable live via the composer `Code` pill or `/codemode [on|off]` (`/cm`), and configurable as a default under Settings > Providers (`harness.code_mode`).
+- **Inline Code Mode script viewer**: added dedicated `code_exec` cards in the harness stream displaying the script description, line count, inner-op summary, status/duration badge, one-click copy button, expandable JavaScript syntax highlighting, and collapsible output/logs.
+- **Subagents drawer mini-session bubbles**: replaced single-line rows in the Agents drawer tab with expandable `SubagentMiniSession` bubble cards showing each subagent as its own live or historical mini-session with orchestrator task/follow-up messages, expandable tool work (including Code Mode script previews), file diff chips, assistant Markdown replies, live timers/token counts, Stop button, "Open full view" action, and inline follow-up messaging.
+
+### Changed
+
+- **Sync protocol upgraded to v6** (`SYNC_VERSIONS = &[6]`): added `sessions.code_mode` to the replicated schema; paired machines must update to 0.6.2 for replication and remote harness tunneling.
+
+### Fixed
+
+- **Smooth left & right panel resizing**: removed per-pixel forced reflows and reactive `$state` churn when dragging the left sidebar, right memory panel, and right harness drawer handles by caching bounds on `pointerdown`, batching CSS custom property updates with `requestAnimationFrame`, disabling child pointer events during drag, and committing state/`localStorage` once on `pointerup`.
+
+### Notes
+
+- Update every paired machine to 0.6.2 for sync protocol v6.
+
 ## [0.6.1] - 2026-12-08
 
 ### Added
@@ -643,7 +663,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/backyarddd/blirp/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.1
 [0.5.6]: https://github.com/backyarddd/blirp/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/backyarddd/blirp/compare/v0.5.3...v0.5.5
