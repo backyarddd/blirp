@@ -10,6 +10,13 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-09
+
+### Fixed
+
+- **Antigravity `invoke_subagent` live transcript discovery**: `agy acp --stdio` omits `content` and `rawOutput` from `invoke_subagent` `tool_call_update` completion frames, causing subagents to still complete in ~35ms (`0:00`, `0` tokens). Added `ExternalSubagentTranscriptSource::ParentDiscovery` to watch the parent Antigravity session's `transcript.jsonl` (filtering strictly to `GENERIC` subagent creation envelopes, scanning the 2 MiB tail window on long turns, matching child prompt prefixes with 3-state `Match`/`Mismatch`/`Unreadable` claiming so parallel subagents never swap or double-claim, and hardening `session_id` path sanitization against Windows drive prefixes). Antigravity `invoke_subagent` children now stay `Working` while tailing their real transcript, reporting accurate duration, tool uses, token usage, and final summaries.
+- **ACP structured `rawOutput` extraction**: serialized non-empty structured JSON `rawOutput` objects while preserving empty `stdout`/`output`/`text` -> `stderr`/`None` behavior for shell and workspace tools.
+
 ## [0.6.3] - 2026-12-09
 
 ### Added
@@ -682,7 +689,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/backyarddd/blirp/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/backyarddd/blirp/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/backyarddd/blirp/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.1
