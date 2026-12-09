@@ -10,6 +10,17 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-09
+
+### Fixed
+
+- **Eliminated subagent card flashing and WebSocket reconnect storms**: extracted memoized `$derived` IDs in `SubagentBlock`, `SubagentMiniSession`, `HarnessDrawer`, `HarnessComposer`, `McpPopup`, `HooksPopup`, and `CommandsPopup` so per-tool/token `subagent_spawned` and `session_updated` ticks no longer dispose and recreate child WebSockets (~60ms `.sub-body` height jumps), collapse open Agents drawer cards, wipe in-progress Review comments/staged state, or cancel/refetch composer commands and mentions.
+- **Composer toolbar overflow**: fixed `.prompt-frame` / `.composer-bar` wrapping and shrinking on narrow widths when multiple subagents are running so action pills no longer spill past the right border.
+- **Eliminated Windows console window flashes**: removed `DETACHED_PROCESS` alongside `CREATE_NO_WINDOW` in daemon `CreateProcessW` launches and injected `AGY_CLI_DISABLE_AUTO_UPDATE=true` + `DISABLE_AUTOUPDATER=1` on headless CLI spawns and probes to stop background updater console windows from popping up.
+- **Code Mode worker recovery & ACP auto-compaction re-announcement**: added synchronous worker teardown on dropped/timed-out MCP `code_exec` calls (`ActiveEvalGuard`, strict `eval_id` matching, `timed_out` worker reset, `CancelOnDrop`, 150s cap), wired background shell registration and `/shells` tracking into CLI-runtime `code_exec`, and detected large external context drops on ACP turns so Code Mode instructions re-announce cleanly after internal compaction.
+- **Codex MCP timeout, Windows stdio MCP servers, and WS exit lag recovery**: increased Codex's `blirp` MCP `tool_timeout_sec` to 3600s so foreground `spawn_agent` and `code_exec` calls aren't killed at 60s; wrapped Windows stdio MCP servers with `wrap_for_platform` + `current_dir` + `ProcessTree` teardown and cached broken project `.mcp.json` server errors until config changes; marked failed Antigravity subagent transcript discovery as `Failed` instead of `Completed`; and resynced lagged harness WebSocket frames via `LagReset` + `Snapshot` before sending `Exit`.
+- **Harness stream & store state reliability**: preserved authoritative `idle`/`waiting` status across snapshot replays, treated `'waiting'` subagents as active across cards/headers/drawers/counts, preserved cached subagent sessions and newer WS rows across `app.refreshSessions()`, refreshed Review diffs on repeat edits to the same file with a request-generation guard, clamped `clearedBeforeIndex` on shorter snapshots, reconciled rapid double-sends on `queue_updated`, and hydrated inline subagent items for `subagent_ids` without matching events.
+
 ## [0.6.5] - 2026-12-09
 
 ### Added
