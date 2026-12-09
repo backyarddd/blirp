@@ -77,6 +77,17 @@ pub enum RuntimeError {
     Cancelled,
 }
 
+/// Source of an external subagent transcript to tail after launch.
+#[derive(Debug, Clone)]
+pub enum ExternalSubagentTranscriptSource {
+    Direct(PathBuf),
+    ParentDiscovery {
+        parent_transcript_path: PathBuf,
+        start_offset: u64,
+        prompt_hint: String,
+    },
+}
+
 /// Lifecycle action routed from an external CLI runtime (such as Claude Code
 /// `parent_tool_use_id` subagent streams) into a real child `Session` +
 /// `LiveHarnessSession`.
@@ -101,7 +112,7 @@ pub enum ExternalSubagentAction {
     },
     AttachTranscript {
         call_id: String,
-        transcript_path: PathBuf,
+        source: ExternalSubagentTranscriptSource,
     },
     Finish {
         call_id: String,

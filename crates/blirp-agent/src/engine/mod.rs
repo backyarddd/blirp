@@ -320,6 +320,7 @@ pub struct LiveHarnessSession {
     steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     runtime_steer: crate::runtimes::RuntimeSteerQueue,
     active_attached_subagents: Arc<AtomicUsize>,
+    claimed_agy_transcripts: Arc<Mutex<HashSet<PathBuf>>>,
     code_mode_runtime: Arc<crate::code_mode::CodeModeRuntime>,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
@@ -609,6 +610,7 @@ impl LiveHarnessSession {
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             active_attached_subagents: Arc::new(AtomicUsize::new(0)),
+            claimed_agy_transcripts: Arc::new(Mutex::new(HashSet::new())),
             code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
@@ -683,6 +685,7 @@ impl LiveHarnessSession {
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             active_attached_subagents: Arc::new(AtomicUsize::new(0)),
+            claimed_agy_transcripts: Arc::new(Mutex::new(HashSet::new())),
             code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate,
             events_tx,
@@ -5186,10 +5189,7 @@ impl HarnessManager {
                             ended_at: None,
                         });
                     }
-                    ExternalSubagentAction::AttachTranscript {
-                        call_id,
-                        transcript_path,
-                    } => {
+                    ExternalSubagentAction::AttachTranscript { call_id, source } => {
                         let Some(track) = tracked.remove(&call_id) else {
                             continue;
                         };
@@ -5203,7 +5203,7 @@ impl HarnessManager {
                             parent_live.clone(),
                             call_id,
                             track,
-                            transcript_path,
+                            source,
                             attached_guard,
                         ));
                     }
@@ -5913,12 +5913,256 @@ impl Drop for AttachedSubagentGuard {
     }
 }
 
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptMatch {
+    Match,
+    Mismatch,
+    Unreadable,
+}
+
+async fn child_transcript_matches_prompt(path: &Path, prompt_needle: &str) -> PromptMatch {
+    use tokio::io::AsyncReadExt;
+
+    const MAX_INSPECT_BYTES: u64 = 64 * 1024;
+
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return PromptMatch::Unreadable;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_INSPECT_BYTES)
+        .read_to_end(&mut buf)
+        .await
+        .is_err()
+        || buf.is_empty()
+    {
+        return PromptMatch::Unreadable;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut saw_parsed_content = false;
+    let mut saw_any_line = false;
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+    {
+        saw_any_line = true;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(content) = val.get("content").and_then(serde_json::Value::as_str)
+        {
+            saw_parsed_content = true;
+            if collapse_whitespace(content).contains(prompt_needle) {
+                return PromptMatch::Match;
+            }
+        } else if collapse_whitespace(line).contains(prompt_needle) {
+            return PromptMatch::Match;
+        }
+    }
+    if !saw_any_line {
+        return PromptMatch::Unreadable;
+    }
+    if saw_parsed_content {
+        return PromptMatch::Mismatch;
+    }
+    if buf.len() == MAX_INSPECT_BYTES as usize {
+        return PromptMatch::Unreadable;
+    }
+    PromptMatch::Mismatch
+}
+
+fn extract_parent_subagent_transcript_path(
+    trimmed: &str,
+    parent_transcript_path: &Path,
+) -> Option<PathBuf> {
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if val.get("type").and_then(serde_json::Value::as_str) != Some("GENERIC") {
+        return None;
+    }
+    let content = val.get("content").and_then(serde_json::Value::as_str)?;
+    let has_subagent_envelope = content
+        .trim_start()
+        .starts_with("Created the following subagent:")
+        || content
+            .find('{')
+            .zip(content.rfind('}'))
+            .filter(|(s, e)| s < e)
+            .and_then(|(s, e)| serde_json::from_str::<serde_json::Value>(&content[s..=e]).ok())
+            .and_then(|v| v.as_object().cloned())
+            .is_some_and(|obj| {
+                obj.get("conversationId")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|v| !v.is_empty())
+                    && obj
+                        .get("logAbsoluteUri")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|v| !v.is_empty())
+            });
+    if !has_subagent_envelope {
+        return None;
+    }
+    let path = crate::runtimes::acp::extract_acp_subagent_transcript_path(content)?;
+    if path == parent_transcript_path {
+        return None;
+    }
+    Some(path)
+}
+
+async fn discover_agy_subagent_transcript(
+    parent_transcript_path: &Path,
+    start_offset: u64,
+    prompt_hint: &str,
+    claimed: &Arc<Mutex<HashSet<PathBuf>>>,
+    cancel: &CancellationToken,
+) -> Option<PathBuf> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    const SINGLE_FALLBACK_AFTER: Duration = Duration::from_millis(800);
+    const MULTI_FALLBACK_AFTER: Duration = Duration::from_millis(2000);
+    const MAX_PARENT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+    let prompt_needle: String = collapse_whitespace(prompt_hint).chars().take(60).collect();
+    let started = Instant::now();
+
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+
+        let mut raw_candidates: Vec<PathBuf> = Vec::new();
+        let mut seen_in_scan: HashSet<PathBuf> = HashSet::new();
+        if let Ok(mut file) = tokio::fs::File::open(parent_transcript_path).await {
+            let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+            let base_from = if meta_len < start_offset {
+                0
+            } else {
+                start_offset
+            };
+            let tail_floor = meta_len.saturating_sub(MAX_PARENT_SCAN_BYTES);
+            let read_from = base_from.max(tail_floor);
+            let clamped_mid_file = read_from > base_from && read_from > 0;
+            if meta_len > read_from && file.seek(std::io::SeekFrom::Start(read_from)).await.is_ok()
+            {
+                let mut buf = Vec::new();
+                if (&mut file)
+                    .take(MAX_PARENT_SCAN_BYTES)
+                    .read_to_end(&mut buf)
+                    .await
+                    .is_ok()
+                {
+                    let text = String::from_utf8_lossy(&buf);
+                    let scan_text = if clamped_mid_file {
+                        text.split_once('\n').map_or("", |(_, rest)| rest)
+                    } else {
+                        text.as_ref()
+                    };
+                    for line in scan_text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Some(path) =
+                            extract_parent_subagent_transcript_path(trimmed, parent_transcript_path)
+                            && seen_in_scan.insert(path.clone())
+                        {
+                            raw_candidates.push(path);
+                        }
+                    }
+                }
+            }
+        }
+
+        let candidates: Vec<PathBuf> = {
+            let guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+            raw_candidates
+                .into_iter()
+                .filter(|p| !guard.contains(p))
+                .collect()
+        };
+
+        if !candidates.is_empty() {
+            if !prompt_needle.is_empty() {
+                let mut unreadable_candidates: Vec<PathBuf> = Vec::new();
+                for cand in &candidates {
+                    match child_transcript_matches_prompt(cand, &prompt_needle).await {
+                        PromptMatch::Match => {
+                            let mut guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.insert(cand.clone()) {
+                                return Some(cand.clone());
+                            }
+                        }
+                        PromptMatch::Unreadable => {
+                            unreadable_candidates.push(cand.clone());
+                        }
+                        PromptMatch::Mismatch => {}
+                    }
+                }
+
+                let elapsed = started.elapsed();
+                if unreadable_candidates.len() == 1
+                    && candidates.len() == 1
+                    && elapsed >= SINGLE_FALLBACK_AFTER
+                {
+                    let cand = unreadable_candidates[0].clone();
+                    let mut guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.insert(cand.clone()) {
+                        return Some(cand);
+                    }
+                }
+
+                if elapsed >= MULTI_FALLBACK_AFTER {
+                    let mut guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+                    for cand in unreadable_candidates {
+                        if guard.insert(cand.clone()) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            } else {
+                let elapsed = started.elapsed();
+                if candidates.len() == 1 && elapsed >= SINGLE_FALLBACK_AFTER {
+                    let cand = candidates[0].clone();
+                    let mut guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.insert(cand.clone()) {
+                        return Some(cand);
+                    }
+                }
+
+                if elapsed >= MULTI_FALLBACK_AFTER {
+                    let mut guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+                    for cand in candidates {
+                        if guard.insert(cand.clone()) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+
+        if started.elapsed() >= DISCOVERY_TIMEOUT {
+            return None;
+        }
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    }
+}
+
 async fn tail_acp_subagent_transcript(
     mgr: HarnessManager,
     parent_live: Arc<LiveHarnessSession>,
     call_id: String,
     mut track: ExternalChildTrack,
-    transcript_path: PathBuf,
+    source: crate::runtimes::ExternalSubagentTranscriptSource,
     attached_guard: AttachedSubagentGuard,
 ) {
     let _attached_guard = attached_guard;
@@ -5941,6 +6185,31 @@ async fn tail_acp_subagent_transcript(
     let mut last_planner_text: Option<String> = None;
     let mut seq_counter: u64 = 0;
 
+    let resolved_path = match source {
+        crate::runtimes::ExternalSubagentTranscriptSource::Direct(p) => {
+            parent_live
+                .claimed_agy_transcripts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(p.clone());
+            Some(p)
+        }
+        crate::runtimes::ExternalSubagentTranscriptSource::ParentDiscovery {
+            parent_transcript_path,
+            start_offset,
+            prompt_hint,
+        } => {
+            discover_agy_subagent_transcript(
+                &parent_transcript_path,
+                start_offset,
+                &prompt_hint,
+                &parent_live.claimed_agy_transcripts,
+                &parent_live.session_cancel,
+            )
+            .await
+        }
+    };
+
     let mut offset: u64 = 0;
     let mut partial_line: Vec<u8> = Vec::new();
     let mut discarding_oversized_line = false;
@@ -5948,292 +6217,310 @@ async fn tail_acp_subagent_transcript(
     let started_wait = Instant::now();
     let mut last_progress = Instant::now();
 
-    let final_status = 'tail: loop {
-        match tokio::fs::File::open(&transcript_path).await {
-            Ok(mut file) => {
-                file_seen = true;
-                let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-                if meta_len > offset && file.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
-                    let mut chunk = Vec::new();
-                    if let Ok(n) = (&mut file)
-                        .take(MAX_READ_CHUNK_BYTES)
-                        .read_to_end(&mut chunk)
-                        .await
-                        && n > 0
+    let final_status = if let Some(transcript_path) = resolved_path {
+        'tail: loop {
+            match tokio::fs::File::open(&transcript_path).await {
+                Ok(mut file) => {
+                    file_seen = true;
+                    let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                    if meta_len > offset
+                        && file.seek(std::io::SeekFrom::Start(offset)).await.is_ok()
                     {
-                        offset = offset.saturating_add(u64::try_from(n).unwrap_or(0));
-                        last_progress = Instant::now();
-                        partial_line.extend_from_slice(&chunk);
-                        let mut pos = 0usize;
-                        while let Some(rel) = partial_line[pos..].iter().position(|&b| b == b'\n') {
-                            let end = pos + rel;
-                            let line_slice = &partial_line[pos..end];
-                            pos = end + 1;
-                            if discarding_oversized_line {
-                                discarding_oversized_line = false;
-                                continue;
-                            }
-                            let line_str = String::from_utf8_lossy(line_slice);
-                            let trimmed = line_str.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                                continue;
-                            };
-                            match val.get("type").and_then(serde_json::Value::as_str) {
-                                Some("PLANNER_RESPONSE") => {
-                                    let step_in = val
-                                        .get("input_tokens")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or(0);
-                                    let step_out = val
-                                        .get("output_tokens")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or(0);
-                                    let step_cr = val
-                                        .get("cache_read_tokens")
-                                        .and_then(serde_json::Value::as_i64)
-                                        .unwrap_or(0);
-                                    if step_in > 0 || step_out > 0 || step_cr > 0 {
-                                        total_in = total_in.saturating_add(step_in);
-                                        total_out = total_out.saturating_add(step_out);
-                                        total_cache_read = total_cache_read.saturating_add(step_cr);
-                                        let total = total_in
-                                            .saturating_add(total_out)
-                                            .saturating_add(total_cache_read);
-                                        track.tokens_used = track.tokens_used.max(total);
-                                        track.child_live.emit(HarnessEvent::UsageUpdated {
-                                            turn_id: sub_turn_id.clone(),
-                                            tokens_in: total_in,
-                                            tokens_out: total_out,
-                                            cache_read: total_cache_read,
-                                            cache_write: 0,
-                                            context_used: step_in.saturating_add(step_cr),
-                                            context_limit: 0,
-                                            cost_usd: 0.0,
-                                        });
-                                        let _ = mgr.store.modify_session(&track.child_id, |s| {
-                                            s.tokens_in = total_in;
-                                            s.tokens_out = total_out;
-                                            s.cache_read_tokens = total_cache_read;
-                                            s.last_activity_at = blirp_core::now_ms();
-                                        });
-                                    }
-
-                                    if let Some(thinking) = val
-                                        .get("thinking")
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        track.child_live.emit(HarnessEvent::ThinkingDelta {
-                                            turn_id: sub_turn_id.clone(),
-                                            text: thinking.to_string(),
-                                        });
-                                        track.child_live.emit(HarnessEvent::ThinkingDone {
-                                            turn_id: sub_turn_id.clone(),
-                                            duration_ms: 0,
-                                        });
-                                    }
-
-                                    let tool_calls =
-                                        val.get("tool_calls").and_then(serde_json::Value::as_array);
-                                    let has_tool_calls =
-                                        tool_calls.is_some_and(|arr| !arr.is_empty());
-                                    if let Some(tcs) = tool_calls {
-                                        for tc in tcs {
-                                            let raw_name = tc
-                                                .get("name")
-                                                .and_then(serde_json::Value::as_str)
-                                                .unwrap_or("tool");
-                                            let clean_args =
-                                                unwrap_acp_transcript_args(tc.get("args"));
-                                            if raw_name.eq_ignore_ascii_case("send_message")
-                                                && let Some(msg) = clean_args
-                                                    .get("Message")
-                                                    .or_else(|| clean_args.get("message"))
-                                                    .and_then(serde_json::Value::as_str)
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                            {
-                                                last_send_message = Some(msg.to_string());
-                                            }
-                                            let (canon_name, cat, norm_input) =
-                                                crate::runtimes::normalize_tool_call(
-                                                    raw_name, None, clean_args,
-                                                );
-                                            seq_counter = seq_counter.saturating_add(1);
-                                            let sub_call_id =
-                                                format!("acp-tr-{call_id}-{seq_counter}");
-                                            track.child_live.emit(HarnessEvent::ToolCallStarted {
-                                                turn_id: sub_turn_id.clone(),
-                                                call_id: sub_call_id.clone(),
-                                                name: canon_name,
-                                                category: cat,
-                                                input_preview: norm_input,
-                                            });
-                                            pending_tool_calls.push_back((
-                                                sub_call_id,
-                                                raw_name.to_string(),
-                                                cat,
-                                                Instant::now(),
-                                            ));
-                                            track.tool_uses = track.tool_uses.saturating_add(1);
-                                        }
-                                    }
-
-                                    parent_live.emit(HarnessEvent::SubagentSpawned {
-                                        child_session_id: track.child_id.clone(),
-                                        role: track.role_label.clone(),
-                                        status: SessionStatus::Working,
-                                        call_id: Some(call_id.clone()),
-                                        description: Some(track.description.clone()),
-                                        agent_type: Some(track.agent_type.clone()),
-                                        model_id: track.model_id.clone(),
-                                        tokens_used: Some(track.tokens_used),
-                                        tool_uses: Some(track.tool_uses),
-                                        summary: None,
-                                        started_at: Some(track.started_at),
-                                        ended_at: None,
-                                    });
-
-                                    let status = val
-                                        .get("status")
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or_default();
-                                    if matches!(status, "FAILED" | "ERROR") {
-                                        if let Some(content) = val
-                                            .get("content")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            last_planner_text = Some(content.to_string());
-                                        }
-                                        break 'tail SessionStatus::Failed;
-                                    }
-                                    if matches!(status, "CANCELLED" | "CANCELED") {
-                                        break 'tail SessionStatus::Detached;
-                                    }
-                                    if status == "DONE" && !has_tool_calls {
-                                        if let Some(content) = val
-                                            .get("content")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            last_planner_text = Some(content.to_string());
-                                        }
-                                        if sent_message_to_parent
-                                            || last_send_message.is_some()
-                                            || last_planner_text.is_some()
-                                        {
-                                            break 'tail SessionStatus::Completed;
-                                        }
-                                    }
+                        let mut chunk = Vec::new();
+                        if let Ok(n) = (&mut file)
+                            .take(MAX_READ_CHUNK_BYTES)
+                            .read_to_end(&mut chunk)
+                            .await
+                            && n > 0
+                        {
+                            offset = offset.saturating_add(u64::try_from(n).unwrap_or(0));
+                            last_progress = Instant::now();
+                            partial_line.extend_from_slice(&chunk);
+                            let mut pos = 0usize;
+                            while let Some(rel) =
+                                partial_line[pos..].iter().position(|&b| b == b'\n')
+                            {
+                                let end = pos + rel;
+                                let line_slice = &partial_line[pos..end];
+                                pos = end + 1;
+                                if discarding_oversized_line {
+                                    discarding_oversized_line = false;
+                                    continue;
                                 }
-                                Some("GENERIC") => {
-                                    if let Some((tc_id, tc_name, tc_cat, tc_started)) =
-                                        pending_tool_calls.pop_front()
-                                    {
-                                        let content = val
-                                            .get("content")
+                                let line_str = String::from_utf8_lossy(line_slice);
+                                let trimmed = line_str.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                                else {
+                                    continue;
+                                };
+                                match val.get("type").and_then(serde_json::Value::as_str) {
+                                    Some("PLANNER_RESPONSE") => {
+                                        let step_in = val
+                                            .get("input_tokens")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0);
+                                        let step_out = val
+                                            .get("output_tokens")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0);
+                                        let step_cr = val
+                                            .get("cache_read_tokens")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0);
+                                        if step_in > 0 || step_out > 0 || step_cr > 0 {
+                                            total_in = total_in.saturating_add(step_in);
+                                            total_out = total_out.saturating_add(step_out);
+                                            total_cache_read =
+                                                total_cache_read.saturating_add(step_cr);
+                                            let total = total_in
+                                                .saturating_add(total_out)
+                                                .saturating_add(total_cache_read);
+                                            track.tokens_used = track.tokens_used.max(total);
+                                            track.child_live.emit(HarnessEvent::UsageUpdated {
+                                                turn_id: sub_turn_id.clone(),
+                                                tokens_in: total_in,
+                                                tokens_out: total_out,
+                                                cache_read: total_cache_read,
+                                                cache_write: 0,
+                                                context_used: step_in.saturating_add(step_cr),
+                                                context_limit: 0,
+                                                cost_usd: 0.0,
+                                            });
+                                            let _ =
+                                                mgr.store.modify_session(&track.child_id, |s| {
+                                                    s.tokens_in = total_in;
+                                                    s.tokens_out = total_out;
+                                                    s.cache_read_tokens = total_cache_read;
+                                                    s.last_activity_at = blirp_core::now_ms();
+                                                });
+                                        }
+
+                                        if let Some(thinking) = val
+                                            .get("thinking")
+                                            .and_then(serde_json::Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            track.child_live.emit(HarnessEvent::ThinkingDelta {
+                                                turn_id: sub_turn_id.clone(),
+                                                text: thinking.to_string(),
+                                            });
+                                            track.child_live.emit(HarnessEvent::ThinkingDone {
+                                                turn_id: sub_turn_id.clone(),
+                                                duration_ms: 0,
+                                            });
+                                        }
+
+                                        let tool_calls = val
+                                            .get("tool_calls")
+                                            .and_then(serde_json::Value::as_array);
+                                        let has_tool_calls =
+                                            tool_calls.is_some_and(|arr| !arr.is_empty());
+                                        if let Some(tcs) = tool_calls {
+                                            for tc in tcs {
+                                                let raw_name = tc
+                                                    .get("name")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .unwrap_or("tool");
+                                                let clean_args =
+                                                    unwrap_acp_transcript_args(tc.get("args"));
+                                                if raw_name.eq_ignore_ascii_case("send_message")
+                                                    && let Some(msg) = clean_args
+                                                        .get("Message")
+                                                        .or_else(|| clean_args.get("message"))
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                {
+                                                    last_send_message = Some(msg.to_string());
+                                                }
+                                                let (canon_name, cat, norm_input) =
+                                                    crate::runtimes::normalize_tool_call(
+                                                        raw_name, None, clean_args,
+                                                    );
+                                                seq_counter = seq_counter.saturating_add(1);
+                                                let sub_call_id =
+                                                    format!("acp-tr-{call_id}-{seq_counter}");
+                                                track.child_live.emit(
+                                                    HarnessEvent::ToolCallStarted {
+                                                        turn_id: sub_turn_id.clone(),
+                                                        call_id: sub_call_id.clone(),
+                                                        name: canon_name,
+                                                        category: cat,
+                                                        input_preview: norm_input,
+                                                    },
+                                                );
+                                                pending_tool_calls.push_back((
+                                                    sub_call_id,
+                                                    raw_name.to_string(),
+                                                    cat,
+                                                    Instant::now(),
+                                                ));
+                                                track.tool_uses = track.tool_uses.saturating_add(1);
+                                            }
+                                        }
+
+                                        parent_live.emit(HarnessEvent::SubagentSpawned {
+                                            child_session_id: track.child_id.clone(),
+                                            role: track.role_label.clone(),
+                                            status: SessionStatus::Working,
+                                            call_id: Some(call_id.clone()),
+                                            description: Some(track.description.clone()),
+                                            agent_type: Some(track.agent_type.clone()),
+                                            model_id: track.model_id.clone(),
+                                            tokens_used: Some(track.tokens_used),
+                                            tool_uses: Some(track.tool_uses),
+                                            summary: None,
+                                            started_at: Some(track.started_at),
+                                            ended_at: None,
+                                        });
+
+                                        let status = val
+                                            .get("status")
                                             .and_then(serde_json::Value::as_str)
                                             .unwrap_or_default();
-                                        if tc_name.eq_ignore_ascii_case("send_message")
-                                            || content.starts_with("Message sent to ")
-                                            || content.contains("Message sent to")
-                                        {
-                                            sent_message_to_parent = true;
+                                        if matches!(status, "FAILED" | "ERROR") {
+                                            if let Some(content) = val
+                                                .get("content")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                last_planner_text = Some(content.to_string());
+                                            }
+                                            break 'tail SessionStatus::Failed;
                                         }
-                                        if !content.is_empty() {
-                                            let clipped: String =
-                                                content.chars().take(8192).collect();
-                                            track.child_live.emit(HarnessEvent::ToolOutputDelta {
+                                        if matches!(status, "CANCELLED" | "CANCELED") {
+                                            break 'tail SessionStatus::Detached;
+                                        }
+                                        if status == "DONE" && !has_tool_calls {
+                                            if let Some(content) = val
+                                                .get("content")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                last_planner_text = Some(content.to_string());
+                                            }
+                                            if sent_message_to_parent
+                                                || last_send_message.is_some()
+                                                || last_planner_text.is_some()
+                                            {
+                                                break 'tail SessionStatus::Completed;
+                                            }
+                                        }
+                                    }
+                                    Some("GENERIC") => {
+                                        if let Some((tc_id, tc_name, tc_cat, tc_started)) =
+                                            pending_tool_calls.pop_front()
+                                        {
+                                            let content = val
+                                                .get("content")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or_default();
+                                            if tc_name.eq_ignore_ascii_case("send_message")
+                                                || content.starts_with("Message sent to ")
+                                                || content.contains("Message sent to")
+                                            {
+                                                sent_message_to_parent = true;
+                                            }
+                                            if !content.is_empty() {
+                                                let clipped: String =
+                                                    content.chars().take(8192).collect();
+                                                track.child_live.emit(
+                                                    HarnessEvent::ToolOutputDelta {
+                                                        turn_id: sub_turn_id.clone(),
+                                                        call_id: tc_id.clone(),
+                                                        stream: OutputStream::Stdout,
+                                                        chunk: clipped,
+                                                    },
+                                                );
+                                            }
+                                            let duration_ms =
+                                                i64::try_from(tc_started.elapsed().as_millis())
+                                                    .unwrap_or(0);
+                                            let summary = crate::runtimes::compact_tool_summary(
+                                                tc_cat,
+                                                true,
+                                                (!content.is_empty()).then_some(content),
+                                                "ok",
+                                            );
+                                            track.child_live.emit(HarnessEvent::ToolCallFinished {
                                                 turn_id: sub_turn_id.clone(),
-                                                call_id: tc_id.clone(),
-                                                stream: OutputStream::Stdout,
-                                                chunk: clipped,
+                                                call_id: tc_id,
+                                                ok: true,
+                                                duration_ms,
+                                                summary,
                                             });
                                         }
-                                        let duration_ms =
-                                            i64::try_from(tc_started.elapsed().as_millis())
-                                                .unwrap_or(0);
-                                        let summary = crate::runtimes::compact_tool_summary(
-                                            tc_cat,
-                                            true,
-                                            (!content.is_empty()).then_some(content),
-                                            "ok",
-                                        );
-                                        track.child_live.emit(HarnessEvent::ToolCallFinished {
-                                            turn_id: sub_turn_id.clone(),
-                                            call_id: tc_id,
-                                            ok: true,
-                                            duration_ms,
-                                            summary,
-                                        });
                                     }
-                                }
-                                _ => {
-                                    let status = val
-                                        .get("status")
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or_default();
-                                    if matches!(status, "FAILED" | "ERROR") {
-                                        if let Some(content) = val
-                                            .get("content")
+                                    _ => {
+                                        let status = val
+                                            .get("status")
                                             .and_then(serde_json::Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            last_planner_text = Some(content.to_string());
+                                            .unwrap_or_default();
+                                        if matches!(status, "FAILED" | "ERROR") {
+                                            if let Some(content) = val
+                                                .get("content")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                last_planner_text = Some(content.to_string());
+                                            }
+                                            break 'tail SessionStatus::Failed;
                                         }
-                                        break 'tail SessionStatus::Failed;
-                                    }
-                                    if matches!(status, "CANCELLED" | "CANCELED") {
-                                        break 'tail SessionStatus::Detached;
+                                        if matches!(status, "CANCELLED" | "CANCELED") {
+                                            break 'tail SessionStatus::Detached;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if pos > 0 {
-                            partial_line.drain(..pos);
-                        }
-                        if partial_line.len() > MAX_PARTIAL_LINE_BYTES {
-                            partial_line.clear();
-                            discarding_oversized_line = true;
+                            if pos > 0 {
+                                partial_line.drain(..pos);
+                            }
+                            if partial_line.len() > MAX_PARTIAL_LINE_BYTES {
+                                partial_line.clear();
+                                discarding_oversized_line = true;
+                            }
                         }
                     }
                 }
+                Err(_) => {
+                    if !file_seen && started_wait.elapsed() >= MISSING_FILE_TIMEOUT {
+                        break 'tail SessionStatus::Detached;
+                    }
+                    if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
+                        break 'tail SessionStatus::Detached;
+                    }
+                }
             }
-            Err(_) => {
-                if !file_seen && started_wait.elapsed() >= MISSING_FILE_TIMEOUT {
+
+            if sent_message_to_parent && last_progress.elapsed() >= POST_SEND_IDLE_GRACE {
+                break 'tail SessionStatus::Completed;
+            }
+            if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
+                break 'tail if last_send_message.is_some() || last_planner_text.is_some() {
+                    SessionStatus::Completed
+                } else {
+                    SessionStatus::Detached
+                };
+            }
+
+            tokio::select! {
+                biased;
+                () = parent_live.session_cancel.cancelled() => {
                     break 'tail SessionStatus::Detached;
                 }
-                if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
-                    break 'tail SessionStatus::Detached;
-                }
+                () = tokio::time::sleep(POLL_INTERVAL) => {}
             }
         }
-
-        if sent_message_to_parent && last_progress.elapsed() >= POST_SEND_IDLE_GRACE {
-            break 'tail SessionStatus::Completed;
-        }
-        if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
-            break 'tail if last_send_message.is_some() || last_planner_text.is_some() {
-                SessionStatus::Completed
-            } else {
-                SessionStatus::Detached
-            };
-        }
-
-        tokio::select! {
-            biased;
-            () = parent_live.session_cancel.cancelled() => {
-                break 'tail SessionStatus::Detached;
-            }
-            () = tokio::time::sleep(POLL_INTERVAL) => {}
-        }
+    } else if parent_live.session_cancel.is_cancelled() {
+        SessionStatus::Detached
+    } else {
+        SessionStatus::Completed
     };
 
     track.finished = true;
@@ -9663,7 +9950,9 @@ mod tests {
         });
         cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
             call_id: "call_agy_tail_1".into(),
-            transcript_path: transcript_path.clone(),
+            source: crate::runtimes::ExternalSubagentTranscriptSource::Direct(
+                transcript_path.clone(),
+            ),
         });
         // Fix #1: counter must increment synchronously inside the callback before
         // the async router task even polls `rx.recv()`.
@@ -9946,7 +10235,7 @@ mod tests {
         });
         cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
             call_id: "call_failed".into(),
-            transcript_path: failed_path,
+            source: crate::runtimes::ExternalSubagentTranscriptSource::Direct(failed_path),
         });
         cb(crate::runtimes::ExternalSubagentAction::Start {
             call_id: "call_cancelled".into(),
@@ -9958,7 +10247,7 @@ mod tests {
         });
         cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
             call_id: "call_cancelled".into(),
-            transcript_path: cancelled_path,
+            source: crate::runtimes::ExternalSubagentTranscriptSource::Direct(cancelled_path),
         });
         assert_eq!(
             parent_live
@@ -9992,6 +10281,712 @@ mod tests {
         })
         .await
         .expect("expected Failed and Detached terminal SubagentSpawned events");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire)
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected active_attached_subagents counter to return to 0");
+    }
+
+    #[tokio::test]
+    async fn parent_discovery_claims_parallel_subagent_transcripts_by_prompt_and_completes() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.engine_kind = EngineKind::Runtime;
+        parent.provider_id = Some("antigravity".into());
+        parent.model_id = Some("gemini-3.1-pro".into());
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        let root = tempfile::tempdir().unwrap();
+        let parent_transcript = root.path().join("parent_transcript.jsonl");
+        let dir_old = root.path().join("child_old");
+        let dir_a = root.path().join("child_a");
+        let dir_b = root.path().join("child_b");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let path_old = dir_old.join("transcript.jsonl");
+        let path_a = dir_a.join("transcript.jsonl");
+        let path_b = dir_b.join("transcript.jsonl");
+
+        let to_file_uri = |p: &Path| -> String {
+            let s = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+
+        // Pre-existing turn line before `start_offset` must be ignored.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&parent_transcript).unwrap();
+            let old_inner = serde_json::json!({
+                "conversationId": "conv-old",
+                "logAbsoluteUri": to_file_uri(&path_old),
+            });
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {old_inner}")
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+        let start_offset = std::fs::metadata(&parent_transcript).unwrap().len();
+
+        let prompt_a = "Inspect crates/blirp-agent/src/runtimes/acp.rs\n  for   parser bugs";
+        let prompt_b = "Audit crates/blirp-agent/src/engine/mod.rs for session cleanup";
+
+        // Write both child transcripts with distinct L0 prompts, tools, tokens, and summaries.
+        {
+            use std::io::Write;
+            let mut fa = std::fs::File::create(&path_a).unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": "Context:\nInspect crates/blirp-agent/src/runtimes/acp.rs for parser bugs\nPlease report back."
+                })
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "input_tokens": 500,
+                    "output_tokens": 100,
+                    "cache_read_tokens": 50,
+                    "tool_calls": [{
+                        "name": "read_file",
+                        "args": { "Path": "\"crates/blirp-agent/src/runtimes/acp.rs\"" }
+                    }]
+                })
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": "acp.rs contents"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "input_tokens": 200,
+                    "output_tokens": 50,
+                    "tool_calls": [{
+                        "name": "send_message",
+                        "args": {
+                            "Recipient": "\"parent\"",
+                            "Message": "\"Result A: acp.rs parser verified.\""
+                        }
+                    }]
+                })
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": "Message sent to parent"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Done"
+                })
+            )
+            .unwrap();
+            fa.flush().unwrap();
+
+            let mut fb = std::fs::File::create(&path_b).unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": "Audit crates/blirp-agent/src/engine/mod.rs for session cleanup"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "input_tokens": 1100,
+                    "output_tokens": 200,
+                    "tool_calls": [{
+                        "name": "send_message",
+                        "args": {
+                            "Recipient": "\"parent\"",
+                            "Message": "\"Result B: engine cleanup verified.\""
+                        }
+                    }]
+                })
+            )
+            .unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": "Message sent to parent"
+                })
+            )
+            .unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Done"
+                })
+            )
+            .unwrap();
+            fb.flush().unwrap();
+        }
+
+        // Launch both subagents concurrently via ParentDiscovery before parent transcript flushes.
+        let (cb, router_task) = mgr.spawn_external_subagent_router(parent_live.clone());
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_par_a".into(),
+            description: "Agent A".into(),
+            agent_type: "research".into(),
+            prompt: prompt_a.into(),
+            model_id: None,
+            started_at: Some(blirp_core::now_ms()),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_par_a".into(),
+            source: crate::runtimes::ExternalSubagentTranscriptSource::ParentDiscovery {
+                parent_transcript_path: parent_transcript.clone(),
+                start_offset,
+                prompt_hint: prompt_a.into(),
+            },
+        });
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_par_b".into(),
+            description: "Agent B".into(),
+            agent_type: "research".into(),
+            prompt: prompt_b.into(),
+            model_id: None,
+            started_at: Some(blirp_core::now_ms()),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_par_b".into(),
+            source: crate::runtimes::ExternalSubagentTranscriptSource::ParentDiscovery {
+                parent_transcript_path: parent_transcript.clone(),
+                start_offset,
+                prompt_hint: prompt_b.into(),
+            },
+        });
+        assert_eq!(
+            parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire),
+            2
+        );
+        drop(cb);
+        router_task.await.unwrap();
+
+        // Append BOTH subagents to `parent_transcript.jsonl` in REVERSE order (`child_b` first,
+        // then `child_a`) to prove L0 prompt matching claims the right transcript rather than FIFO.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&parent_transcript)
+                .unwrap();
+            let inner_b = serde_json::json!({
+                "conversationId": "conv-b",
+                "logAbsoluteUri": to_file_uri(&path_b),
+            });
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {inner_b}")
+                })
+            )
+            .unwrap();
+            let inner_a = serde_json::json!({
+                "conversationId": "conv-a",
+                "logAbsoluteUri": to_file_uri(&path_a),
+            });
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {inner_a}")
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+
+        struct DoneSubagent {
+            child_id: String,
+            summary: Option<String>,
+            tokens_used: Option<i64>,
+            tool_uses: Option<u32>,
+        }
+        let mut done_a: Option<DoneSubagent> = None;
+        let mut done_b: Option<DoneSubagent> = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while done_a.is_none() || done_b.is_none() {
+                let seq_ev = parent_rx.recv().await.unwrap();
+                if let HarnessEvent::SubagentSpawned {
+                    child_session_id,
+                    status: SessionStatus::Completed,
+                    call_id: Some(ref cid),
+                    summary,
+                    tokens_used,
+                    tool_uses,
+                    ..
+                } = seq_ev.event
+                {
+                    let info = DoneSubagent {
+                        child_id: child_session_id,
+                        summary,
+                        tokens_used,
+                        tool_uses,
+                    };
+                    if cid == "call_par_a" {
+                        done_a = Some(info);
+                    } else if cid == "call_par_b" {
+                        done_b = Some(info);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected both parallel subagents to discover, tail, and complete");
+
+        let done_a = done_a.unwrap();
+        let done_b = done_b.unwrap();
+        assert_ne!(done_a.child_id, done_b.child_id);
+        assert_eq!(
+            done_a.summary.as_deref(),
+            Some("Result A: acp.rs parser verified.")
+        );
+        assert_eq!(done_a.tokens_used, Some(900));
+        assert_eq!(done_a.tool_uses, Some(2));
+        assert_eq!(
+            done_b.summary.as_deref(),
+            Some("Result B: engine cleanup verified.")
+        );
+        assert_eq!(done_b.tokens_used, Some(1300));
+        assert_eq!(done_b.tool_uses, Some(1));
+
+        let claimed_count = parent_live
+            .claimed_agy_transcripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(claimed_count, 2);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire)
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected active_attached_subagents counter to return to 0");
+    }
+
+    #[tokio::test]
+    async fn parent_discovery_ignores_non_subagent_uris_and_scans_tail_past_2mib() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent_transcript = root.path().join("parent_transcript.jsonl");
+        let fake_dir = root.path().join("fake_child");
+        let real_dir = root.path().join("real_child");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let fake_path = fake_dir.join("transcript.jsonl");
+        let real_path = real_dir.join("transcript.jsonl");
+
+        let to_file_uri = |p: &Path| -> String {
+            let s = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+
+        let prompt = "Inspect tail window discovery behavior";
+        {
+            let mut f_fake = std::fs::File::create(&fake_path).unwrap();
+            writeln!(
+                f_fake,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": prompt
+                })
+            )
+            .unwrap();
+            f_fake.flush().unwrap();
+
+            let mut f_real = std::fs::File::create(&real_path).unwrap();
+            writeln!(
+                f_real,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": prompt
+                })
+            )
+            .unwrap();
+            f_real.flush().unwrap();
+        }
+
+        {
+            let mut f = std::fs::File::create(&parent_transcript).unwrap();
+            let fake_uri = to_file_uri(&fake_path);
+
+            // Non-subagent lines before filler.
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": format!("Here is a fake logAbsoluteUri: {{\"conversationId\":\"fake-1\",\"logAbsoluteUri\":\"{fake_uri}\"}}")
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": format!("Created the following subagent: {{\"conversationId\":\"fake-2\",\"logAbsoluteUri\":\"{fake_uri}\"}}")
+                })
+            )
+            .unwrap();
+
+            // >2 MiB of filler GENERIC lines without a subagent envelope.
+            let filler_payload = "x".repeat(4000);
+            let filler_line = serde_json::json!({
+                "type": "GENERIC",
+                "content": filler_payload
+            })
+            .to_string();
+            let mut written: usize = 0;
+            while written < 2 * 1024 * 1024 + 64 * 1024 {
+                writeln!(f, "{filler_line}").unwrap();
+                written += filler_line.len() + 1;
+            }
+
+            // Also place fake non-subagent lines inside the 2 MiB tail window to prove
+            // the parser actively ignores them even when scanned.
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": format!("Created the following subagent: {{\"conversationId\":\"fake-3\",\"logAbsoluteUri\":\"{fake_uri}\"}}")
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "content": format!("Created the following subagent: {{\"conversationId\":\"fake-4\",\"logAbsoluteUri\":\"{fake_uri}\"}}")
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Unrelated logAbsoluteUri without envelope: {fake_uri}")
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!(
+                        "Created the following subagent: {}",
+                        serde_json::json!({
+                            "conversationId": "self-ref",
+                            "logAbsoluteUri": to_file_uri(&parent_transcript),
+                        })
+                    )
+                })
+            )
+            .unwrap();
+
+            // Real subagent entry past 2 MiB.
+            let real_inner = serde_json::json!({
+                "conversationId": "conv-real",
+                "logAbsoluteUri": to_file_uri(&real_path),
+            });
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {real_inner}")
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+
+        assert!(
+            std::fs::metadata(&parent_transcript).unwrap().len() > 2 * 1024 * 1024,
+            "parent transcript must exceed 2 MiB"
+        );
+
+        let claimed = Arc::new(Mutex::new(HashSet::new()));
+        let cancel = CancellationToken::new();
+        let found =
+            discover_agy_subagent_transcript(&parent_transcript, 0, prompt, &claimed, &cancel)
+                .await;
+        assert_eq!(found.as_deref(), Some(real_path.as_path()));
+        let guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(guard.contains(&real_path));
+        assert!(!guard.contains(&fake_path));
+        assert!(!guard.contains(&parent_transcript));
+    }
+
+    #[tokio::test]
+    async fn parent_discovery_does_not_steal_mismatched_sibling_after_single_fallback_window() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent_transcript = root.path().join("parent_transcript.jsonl");
+        let dir_a = root.path().join("child_a");
+        let dir_b = root.path().join("child_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let path_a = dir_a.join("transcript.jsonl");
+        let path_b = dir_b.join("transcript.jsonl");
+
+        let to_file_uri = |p: &Path| -> String {
+            let s = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+
+        let prompt_a = "Subagent A prompt: check Cargo.toml dependencies";
+        let prompt_b = "Subagent B prompt: inspect websocket reconnection";
+
+        // Write sibling B's child transcript and parent entry immediately.
+        {
+            let mut fb = std::fs::File::create(&path_b).unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": prompt_b
+                })
+            )
+            .unwrap();
+            fb.flush().unwrap();
+
+            let mut fp = std::fs::File::create(&parent_transcript).unwrap();
+            let inner_b = serde_json::json!({
+                "conversationId": "conv-b",
+                "logAbsoluteUri": to_file_uri(&path_b),
+            });
+            writeln!(
+                fp,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {inner_b}")
+                })
+            )
+            .unwrap();
+            fp.flush().unwrap();
+        }
+
+        let claimed = Arc::new(Mutex::new(HashSet::new()));
+        let cancel = CancellationToken::new();
+
+        let parent_clone = parent_transcript.clone();
+        let claimed_clone = claimed.clone();
+        let cancel_clone = cancel.clone();
+        let discovery_a = tokio::spawn(async move {
+            discover_agy_subagent_transcript(
+                &parent_clone,
+                0,
+                prompt_a,
+                &claimed_clone,
+                &cancel_clone,
+            )
+            .await
+        });
+
+        // Wait past SINGLE_FALLBACK_AFTER (800ms) while only sibling B exists.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(
+            !discovery_a.is_finished(),
+            "caller A must not steal mismatched sibling B after SINGLE_FALLBACK_AFTER"
+        );
+        assert!(
+            !claimed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&path_b)
+        );
+
+        // Now write A's child transcript and append A's entry to the parent log.
+        {
+            let mut fa = std::fs::File::create(&path_a).unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": prompt_a
+                })
+            )
+            .unwrap();
+            fa.flush().unwrap();
+
+            let mut fp = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&parent_transcript)
+                .unwrap();
+            let inner_a = serde_json::json!({
+                "conversationId": "conv-a",
+                "logAbsoluteUri": to_file_uri(&path_a),
+            });
+            writeln!(
+                fp,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": format!("Created the following subagent: {inner_a}")
+                })
+            )
+            .unwrap();
+            fp.flush().unwrap();
+        }
+
+        let found_a = tokio::time::timeout(Duration::from_secs(3), discovery_a)
+            .await
+            .expect("discovery A timed out")
+            .unwrap();
+        assert_eq!(found_a.as_deref(), Some(path_a.as_path()));
+        let guard = claimed.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(guard.contains(&path_a));
+        assert!(!guard.contains(&path_b));
+    }
+
+    #[tokio::test]
+    async fn parent_discovery_cancellation_returns_detached_and_clears_counter() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.engine_kind = EngineKind::Runtime;
+        parent.provider_id = Some("antigravity".into());
+        parent.model_id = Some("gemini-3.1-pro".into());
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        let root = tempfile::tempdir().unwrap();
+        let missing_parent_transcript = root.path().join("nonexistent_parent.jsonl");
+
+        let (cb, router_task) = mgr.spawn_external_subagent_router(parent_live.clone());
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_cancel_1".into(),
+            description: "Cancelled agent".into(),
+            agent_type: "research".into(),
+            prompt: "Never arrives".into(),
+            model_id: None,
+            started_at: Some(blirp_core::now_ms()),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_cancel_1".into(),
+            source: crate::runtimes::ExternalSubagentTranscriptSource::ParentDiscovery {
+                parent_transcript_path: missing_parent_transcript,
+                start_offset: 0,
+                prompt_hint: "Never arrives".into(),
+            },
+        });
+        assert_eq!(
+            parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire),
+            1
+        );
+        drop(cb);
+        router_task.await.unwrap();
+
+        parent_live.session_cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let seq_ev = parent_rx.recv().await.unwrap();
+                if let HarnessEvent::SubagentSpawned {
+                    status: SessionStatus::Detached,
+                    call_id: Some(ref cid),
+                    ..
+                } = seq_ev.event
+                    && cid == "call_cancel_1"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expected SubagentSpawned with SessionStatus::Detached after cancellation");
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while parent_live

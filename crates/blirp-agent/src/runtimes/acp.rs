@@ -23,11 +23,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ApprovalResponder, ExternalShellAction, ExternalShellCallback, ExternalSubagentAction,
-    ExternalSubagentCallback, RuntimeChild, RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue,
-    RuntimeTurnRequest, RuntimeTurnResult, classify_risk, classify_tool_category,
-    compact_tool_summary, format_prompt_with_attachments, load_runtime_image_attachment,
-    normalize_tool_call, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
-    write_json_line,
+    ExternalSubagentCallback, ExternalSubagentTranscriptSource, RuntimeChild, RuntimeError,
+    RuntimeSteerMessage, RuntimeSteerQueue, RuntimeTurnRequest, RuntimeTurnResult, classify_risk,
+    classify_tool_category, compact_tool_summary, format_prompt_with_attachments,
+    load_runtime_image_attachment, normalize_tool_call, spawn_runtime_stdio, spawn_stderr_drain,
+    truncate_summary, write_json_line,
 };
 
 /// Mutable per-turn parser state for ACP `session/update` notifications.
@@ -49,6 +49,10 @@ pub struct AcpStreamState {
     pub subagent_calls: HashSet<String>,
     pub active_subagents: HashSet<String>,
     pub attached_subagents: Arc<AtomicUsize>,
+    pub parent_transcript_path: Option<PathBuf>,
+    pub parent_transcript_offset: u64,
+    pub invoke_subagent_calls: HashSet<String>,
+    pub subagent_prompts: HashMap<String, String>,
     pub has_blirp_mcp: bool,
     pub blirp_mcp_calls: HashSet<String>,
     pub active_blirp_mcp_calls: HashSet<String>,
@@ -285,6 +289,55 @@ fn is_acp_blirp_mcp_spawn(name: &str, input_preview: &JsonValue, has_blirp_mcp: 
             .is_some_and(|t| t.eq_ignore_ascii_case("spawn_agent"))
 }
 
+fn antigravity_parent_transcript_path(session_id: &str) -> Option<PathBuf> {
+    let sid = session_id.trim();
+    if sid.is_empty()
+        || sid == "."
+        || sid.contains('/')
+        || sid.contains('\\')
+        || sid.contains("..")
+        || sid.contains('\0')
+        || sid.contains(':')
+    {
+        return None;
+    }
+    let mut comps = Path::new(sid).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+    let home = blirp_core::paths::user_home()?;
+    Some(
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+fn is_invoke_subagent_name(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim();
+    let stripped = trimmed
+        .strip_prefix("Run ")
+        .or_else(|| trimmed.strip_prefix("run "))
+        .unwrap_or(trimmed)
+        .trim();
+    stripped.eq_ignore_ascii_case("invoke_subagent")
+}
+
+fn update_is_invoke_subagent(update: &JsonValue, raw_name: &str) -> bool {
+    is_invoke_subagent_name(raw_name)
+        || update
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .is_some_and(is_invoke_subagent_name)
+}
+
 fn is_acp_subagent_tool(kind: Option<&str>, name: &str, input_preview: &JsonValue) -> bool {
     if super::is_blirp_mcp_spawn_tool(name) {
         return false;
@@ -357,6 +410,9 @@ pub fn parse_acp_session_update(
                 .or_else(|| update.get("kind"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("tool");
+            if update_is_invoke_subagent(update, raw_name) {
+                state.invoke_subagent_calls.insert(call_id.clone());
+            }
             let raw_input = update
                 .get("rawInput")
                 .or_else(|| update.get("input"))
@@ -497,6 +553,33 @@ pub fn parse_acp_session_update(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("acp-tool")
                 .to_string();
+
+            let update_raw_name = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .or_else(|| update.get("kind"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            if update_is_invoke_subagent(update, update_raw_name) {
+                state.invoke_subagent_calls.insert(call_id.clone());
+            }
+            if state.invoke_subagent_calls.contains(&call_id)
+                && state
+                    .subagent_prompts
+                    .get(&call_id)
+                    .is_none_or(String::is_empty)
+                && let Some(p) = update
+                    .get("rawInput")
+                    .or_else(|| update.get("input"))
+                    .and_then(|i| i.get("prompt").or_else(|| i.get("Prompt")))
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                state
+                    .subagent_prompts
+                    .insert(call_id.clone(), p.to_string());
+            }
 
             // If an update arrives before `tool_call`, synthesize ToolCallStarted.
             if state.started_tools.insert(call_id.clone()) {
@@ -1504,6 +1587,9 @@ fn queue_acp_subagent_start(call_id: &str, input: &JsonValue, state: &mut AcpStr
         .copied()
         .or_else(|| Some(blirp_core::now_ms()));
     state
+        .subagent_prompts
+        .insert(call_id.to_string(), prompt.clone());
+    state
         .pending_subagent_actions
         .push(ExternalSubagentAction::Start {
             call_id: call_id.to_string(),
@@ -1526,16 +1612,36 @@ fn queue_acp_subagent_finish(
         "cancelled" | "canceled" => SessionStatus::Detached,
         _ => SessionStatus::Completed,
     };
-    if sess_status == SessionStatus::Completed
-        && let Some(transcript_path) = raw_output.and_then(extract_acp_subagent_transcript_path)
-    {
-        state
-            .pending_subagent_actions
-            .push(ExternalSubagentAction::AttachTranscript {
-                call_id: call_id.to_string(),
-                transcript_path,
-            });
-        return;
+    if sess_status == SessionStatus::Completed {
+        if let Some(transcript_path) = raw_output.and_then(extract_acp_subagent_transcript_path) {
+            state
+                .pending_subagent_actions
+                .push(ExternalSubagentAction::AttachTranscript {
+                    call_id: call_id.to_string(),
+                    source: ExternalSubagentTranscriptSource::Direct(transcript_path),
+                });
+            return;
+        }
+        if state.invoke_subagent_calls.contains(call_id)
+            && let Some(parent_transcript_path) = state.parent_transcript_path.clone()
+        {
+            let prompt_hint = state
+                .subagent_prompts
+                .get(call_id)
+                .cloned()
+                .unwrap_or_default();
+            state
+                .pending_subagent_actions
+                .push(ExternalSubagentAction::AttachTranscript {
+                    call_id: call_id.to_string(),
+                    source: ExternalSubagentTranscriptSource::ParentDiscovery {
+                        parent_transcript_path,
+                        start_offset: state.parent_transcript_offset,
+                        prompt_hint,
+                    },
+                });
+            return;
+        }
     }
     let summary = raw_output
         .map(str::trim)
@@ -1744,9 +1850,23 @@ fn extract_acp_tool_output(update: &JsonValue) -> Option<String> {
             .or_else(|| raw.get("output"))
             .or_else(|| raw.get("text"))
             .and_then(JsonValue::as_str)
-            && !s.is_empty()
         {
-            return Some(s.to_string());
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+            if let Some(err) = raw
+                .get("stderr")
+                .and_then(JsonValue::as_str)
+                .filter(|e| !e.is_empty())
+            {
+                return Some(err.to_string());
+            }
+            return None;
+        }
+        if let Some(map) = raw.as_object()
+            && !map.is_empty()
+        {
+            return serde_json::to_string_pretty(raw).ok();
         }
     }
     None
@@ -2744,6 +2864,16 @@ pub async fn run_turn(
             }
             Err(e) => return Err(e),
         }
+    }
+
+    if provider_id == "antigravity" {
+        state.parent_transcript_path = antigravity_parent_transcript_path(&session_id);
+        state.parent_transcript_offset = state
+            .parent_transcript_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
     }
 
     // 4. session/prompt (steer-aware loop on the same live ACP process & session)
@@ -4836,10 +4966,157 @@ mod tests {
             a,
             ExternalSubagentAction::AttachTranscript {
                 call_id,
-                transcript_path,
+                source: ExternalSubagentTranscriptSource::Direct(transcript_path),
             } if call_id == "tc_agy_sub"
                 && transcript_path == Path::new("C:/Users/david/brain/sub-1/transcript.jsonl")
         )));
+    }
+
+    #[test]
+    fn acp_invoke_subagent_without_raw_output_attaches_via_parent_transcript_discovery() {
+        // Validate session_id sanitization in antigravity_parent_transcript_path.
+        assert!(antigravity_parent_transcript_path("").is_none());
+        assert!(antigravity_parent_transcript_path(".").is_none());
+        assert!(antigravity_parent_transcript_path("../escape").is_none());
+        assert!(antigravity_parent_transcript_path("foo/bar").is_none());
+        assert!(antigravity_parent_transcript_path("foo\\bar").is_none());
+        assert!(antigravity_parent_transcript_path("foo\0bar").is_none());
+        assert!(antigravity_parent_transcript_path("C:evil").is_none());
+        assert!(antigravity_parent_transcript_path("D:").is_none());
+        assert!(antigravity_parent_transcript_path("C:foo").is_none());
+        if let Some(p) = antigravity_parent_transcript_path("5a8926ac-2420-49ee-a193-477cbba4cfd8")
+        {
+            assert!(
+                p.ends_with(
+                    Path::new(".gemini")
+                        .join("antigravity-cli")
+                        .join("brain")
+                        .join("5a8926ac-2420-49ee-a193-477cbba4cfd8")
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl")
+                )
+            );
+        }
+
+        let parent_path = PathBuf::from(
+            "C:/Users/david/.gemini/antigravity-cli/brain/parent-1/.system_generated/logs/transcript.jsonl",
+        );
+        let mut state = AcpStreamState {
+            parent_transcript_path: Some(parent_path.clone()),
+            parent_transcript_offset: 1024,
+            ..AcpStreamState::default()
+        };
+
+        // Exact `agy acp --stdio` wire frames: `tool_call` followed by `tool_call_update`
+        // with `status: "completed"` and NO `rawOutput` and NO `content`.
+        let _ = parse_acp_session_update(
+            "t_agy",
+            &json!({
+                "sessionId": "parent-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_agy_wire_1",
+                    "title": "Run invoke_subagent",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "Role": "Explorer",
+                        "TypeName": "research",
+                        "Prompt": "Audit Cargo.toml and summarize workspace crates."
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.invoke_subagent_calls.contains("call_agy_wire_1"));
+        assert!(state.active_subagents.contains("call_agy_wire_1"));
+        assert_eq!(
+            state
+                .subagent_prompts
+                .get("call_agy_wire_1")
+                .map(String::as_str),
+            Some("Audit Cargo.toml and summarize workspace crates.")
+        );
+
+        state.pending_subagent_actions.clear();
+        let _ = parse_acp_session_update(
+            "t_agy",
+            &json!({
+                "sessionId": "parent-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_agy_wire_1",
+                    "status": "completed"
+                }
+            }),
+            &mut state,
+        );
+        assert!(!state.active_subagents.contains("call_agy_wire_1"));
+        assert!(
+            !state
+                .pending_subagent_actions
+                .iter()
+                .any(|a| matches!(a, ExternalSubagentAction::Finish { .. })),
+            "invoke_subagent completion without rawOutput must attach via ParentDiscovery, not Finish"
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::AttachTranscript {
+                call_id,
+                source: ExternalSubagentTranscriptSource::ParentDiscovery {
+                    parent_transcript_path,
+                    start_offset,
+                    prompt_hint,
+                },
+            } if call_id == "call_agy_wire_1"
+                && parent_transcript_path == &parent_path
+                && *start_offset == 1024
+                && prompt_hint == "Audit Cargo.toml and summarize workspace crates."
+        )));
+    }
+
+    #[test]
+    fn extract_acp_tool_output_serializes_structured_json_object() {
+        let update = json!({
+            "rawOutput": {
+                "conversationId": "conv-42",
+                "logAbsoluteUri": "file:///C:/Users/david/brain/conv-42/transcript.jsonl",
+                "count": 3
+            }
+        });
+        let extracted = extract_acp_tool_output(&update)
+            .expect("expected pretty JSON for structured rawOutput");
+        let parsed: JsonValue =
+            serde_json::from_str(&extracted).expect("expected valid JSON output");
+        assert_eq!(parsed["conversationId"], "conv-42");
+        assert_eq!(parsed["count"], 3);
+        assert!(extracted.contains('\n'), "expected pretty-printed JSON");
+
+        // Empty JSON object should still return None.
+        let empty = json!({ "rawOutput": {} });
+        assert!(extract_acp_tool_output(&empty).is_none());
+
+        // Known string fields (`stdout`/`output`/`text`) still take precedence.
+        let with_stdout = json!({ "rawOutput": { "stdout": "hello world", "exitCode": 0 } });
+        assert_eq!(
+            extract_acp_tool_output(&with_stdout).as_deref(),
+            Some("hello world")
+        );
+
+        // Explicit empty stdout/output/text should return non-empty stderr or None, not pretty JSON.
+        let empty_stdout = json!({ "rawOutput": { "stdout": "", "exitCode": 0 } });
+        assert!(extract_acp_tool_output(&empty_stdout).is_none());
+
+        let empty_stdout_with_stderr =
+            json!({ "rawOutput": { "stdout": "", "stderr": "boom", "exitCode": 1 } });
+        assert_eq!(
+            extract_acp_tool_output(&empty_stdout_with_stderr).as_deref(),
+            Some("boom")
+        );
+
+        let empty_output = json!({ "rawOutput": { "output": "", "exitCode": 0 } });
+        assert!(extract_acp_tool_output(&empty_output).is_none());
     }
 
     #[test]
