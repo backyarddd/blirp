@@ -10,6 +10,20 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-09
+
+### Added
+
+- **Sticky plan / checklist dock above the chat composer (`PlanDock.svelte`)**: pins the agent's active task checklist directly above `HarnessComposer` so plans stay visible while scrolling. Reads live `stream.board` updates (`update_steps`, `TodoWrite`, `update_plan`, `update_board`), falls back to the latest plan tool call (including `update_plan` / `plan` arrays and `write_todos` / `task_list`), and falls back to markdown checkbox task lists (`- [ ]` / `- [x]`) in the latest turn, with a progress bar, active-step preview, auto-collapse on completion, and hide-until-updated toggle.
+
+### Changed
+
+- **Expanded interactive question menus (`QuestionPopup.svelte`, `questions.ts`)**: `extractAssistantQuestions()` now detects numbered option lists (`1. / 2.`) and bulleted option lists (`- **Option 1**: ...`, `- **Fast** - ...`) under questions ending in `?` (while ignoring markdown `- [ ]` task checklists), keeps menus visible when trailing tool/plan cards follow the assistant's reply in the same turn, and adds quick `1`-`9` / `A`-`Z` + `Enter` keyboard selection.
+
+### Fixed
+
+- **Standalone Chat mode session launch**: launching a session in Chat mode (`project_id = chats-<machine_id>`, no `cwd`) no longer fails with `project has no folder on this machine; pass cwd`. Standalone chats now resolve to this machine's Chats bucket, start in the user's home directory without creating a worktree, and allow launching inline `/terminal` auxiliary shells in the same Chats session.
+
 ## [0.6.4] - 2026-12-09
 
 ### Fixed
@@ -689,7 +703,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/backyarddd/blirp/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/backyarddd/blirp/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/backyarddd/blirp/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/backyarddd/blirp/compare/v0.6.1...v0.6.2
