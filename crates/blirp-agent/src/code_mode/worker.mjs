@@ -459,19 +459,26 @@ async function handleEval(req) {
   activeEvalLogs = logs;
 
   let ok = true;
+  let timedOut = false;
   let valueStr = '';
   let errMsg = null;
+  let timer = null;
 
   try {
     const wrapped = buildWrappedCode(String(req.code ?? ''));
     const script = new vm.Script(wrapped, { filename: `code_exec_${req.id}.js` });
     const promise = script.runInContext(vmContext, { timeout: 10_000 });
-    const timeoutCap = Math.min(Math.max(5_000, Number(req.timeout_ms) || 60_000), 180_000);
+    // Cap below external MCP client deadlines (e.g. Antigravity's 180s limit) so
+    // code_exec returns a clean timeout error before the client severs the HTTP stream.
+    const timeoutCap = Math.min(Math.max(5_000, Number(req.timeout_ms) || 60_000), 150_000);
     const result = await Promise.race([
       promise,
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`code_exec timed out after ${timeoutCap}ms`)), timeoutCap)
-      ),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`code_exec timed out after ${timeoutCap}ms`));
+        }, timeoutCap);
+      }),
     ]);
     if (result !== undefined) {
       valueStr = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
@@ -480,6 +487,10 @@ async function handleEval(req) {
     ok = false;
     errMsg = err && err.stack ? err.stack.split('\n').slice(0, 6).join('\n') : String(err);
   } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     activeEvalOps = null;
     activeEvalLogs = null;
   }
@@ -508,6 +519,7 @@ async function handleEval(req) {
     type: 'eval_result',
     id: req.id,
     ok,
+    timed_out: timedOut,
     text: finalOut,
     duration_ms: durationMs,
     inner_ops: ops,

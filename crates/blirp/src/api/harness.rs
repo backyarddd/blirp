@@ -1268,11 +1268,18 @@ async fn fetch_session_status(s: &SharedState, id: &str) -> SessionStatus {
     .unwrap_or(SessionStatus::Completed)
 }
 
+enum DrainOutcome {
+    Ok,
+    Lagged,
+    Disconnected,
+}
+
 async fn drain_buffered_events(
     rx: &mut tokio::sync::broadcast::Receiver<SequencedHarnessEvent>,
     socket: &mut WebSocket,
     last_sent_seq: &mut i64,
-) -> bool {
+) -> DrainOutcome {
+    let mut lagged = false;
     loop {
         match rx.try_recv() {
             Ok(entry) => {
@@ -1281,14 +1288,51 @@ async fn drain_buffered_events(
                 }
                 *last_sent_seq = entry.seq;
                 if !send_msg(socket, &HarnessServerMessage::Event { entry }).await {
-                    return false;
+                    return DrainOutcome::Disconnected;
                 }
             }
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                lagged = true;
+            }
             Err(
                 tokio::sync::broadcast::error::TryRecvError::Empty
                 | tokio::sync::broadcast::error::TryRecvError::Closed,
-            ) => return true,
+            ) => {
+                return if lagged {
+                    DrainOutcome::Lagged
+                } else {
+                    DrainOutcome::Ok
+                };
+            }
+        }
+    }
+}
+
+async fn drain_or_resync_before_exit(
+    s: &SharedState,
+    id: &str,
+    live: &Arc<LiveHarnessSession>,
+    rx: &mut tokio::sync::broadcast::Receiver<SequencedHarnessEvent>,
+    socket: &mut WebSocket,
+    last_sent_seq: &mut i64,
+) -> bool {
+    match drain_buffered_events(rx, socket, last_sent_seq).await {
+        DrainOutcome::Ok => true,
+        DrainOutcome::Disconnected => false,
+        DrainOutcome::Lagged => {
+            if !send_msg(socket, &HarnessServerMessage::LagReset).await {
+                return false;
+            }
+            match build_snapshot(s, live).await {
+                Ok((snap, snap_seq)) => {
+                    *last_sent_seq = snap_seq;
+                    send_msg(socket, &snap).await
+                }
+                Err(e) => {
+                    let _ = send_error(socket, id, &e).await;
+                    false
+                }
+            }
         }
     }
 }
@@ -1359,7 +1403,9 @@ async fn run_harness_ws(
     }
 
     if *closed_rx.borrow() {
-        if drain_buffered_events(&mut rx, &mut socket, &mut last_sent_seq).await {
+        if drain_or_resync_before_exit(&s, &id, &live, &mut rx, &mut socket, &mut last_sent_seq)
+            .await
+        {
             let status = fetch_session_status(&s, &id).await;
             let _ = send_msg(&mut socket, &HarnessServerMessage::Exit { status }).await;
             super::close_ws(&mut socket, Some(super::WS_DONE)).await;
@@ -1407,7 +1453,7 @@ async fn run_harness_ws(
                 }
             }
             _ = wait_closed(&mut closed_rx) => {
-                if !drain_buffered_events(&mut rx, &mut socket, &mut last_sent_seq).await {
+                if !drain_or_resync_before_exit(&s, &id, &live, &mut rx, &mut socket, &mut last_sent_seq).await {
                     break WsEnd::Client;
                 }
                 let status = fetch_session_status(&s, &id).await;

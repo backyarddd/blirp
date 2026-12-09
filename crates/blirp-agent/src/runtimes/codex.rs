@@ -134,7 +134,16 @@ pub fn build_codex_mcp_override(servers: &[McpServerConfig]) -> String {
                 let Some(url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
                     continue;
                 };
-                entries.push(format!("{key} = {{ url = {} }}", toml_basic_string(url)));
+                // Codex defaults MCP tool calls to 60s, which prematurely kills
+                // foreground `spawn_agent` runs and long `code_exec` scripts.
+                if srv.name == "blirp" {
+                    entries.push(format!(
+                        "{key} = {{ url = {}, tool_timeout_sec = 3600 }}",
+                        toml_basic_string(url)
+                    ));
+                } else {
+                    entries.push(format!("{key} = {{ url = {} }}", toml_basic_string(url)));
+                }
             }
         }
     }
@@ -3063,6 +3072,15 @@ mod tests {
                 url: Some("https://mcp.example.com/http".into()),
                 env: std::collections::BTreeMap::new(),
             },
+            McpServerConfig {
+                name: "blirp".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("http://127.0.0.1:47799/mcp".into()),
+                env: std::collections::BTreeMap::new(),
+            },
         ];
 
         let encoded = build_codex_mcp_override(&servers);
@@ -3094,6 +3112,11 @@ mod tests {
             docs["url"].as_str().unwrap(),
             "https://mcp.example.com/http"
         );
+        assert!(docs.get("tool_timeout_sec").is_none());
+
+        let blirp = tbl["blirp"].as_table().unwrap();
+        assert_eq!(blirp["url"].as_str().unwrap(), "http://127.0.0.1:47799/mcp");
+        assert_eq!(blirp["tool_timeout_sec"].as_integer().unwrap(), 3600);
     }
 
     #[test]

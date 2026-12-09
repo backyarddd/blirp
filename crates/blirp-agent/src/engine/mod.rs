@@ -44,7 +44,7 @@ use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use blirp_core::store::{SessionFilter, Store, StoreError, StoredTurn};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -208,6 +208,14 @@ struct ActiveSessionLoop {
     cancel: CancellationToken,
 }
 
+/// Detect an external runtime's internal auto-compaction from a sharp drop in
+/// reported `context_used` (e.g. Antigravity compacting 526k -> 45k tokens),
+/// which strips earlier injected Code Mode / harness reminders from the model's
+/// context.
+fn detect_external_compaction_drop(prev_context_used: i64, new_context_used: i64) -> bool {
+    prev_context_used >= 80_000 && new_context_used > 0 && new_context_used < prev_context_used / 2
+}
+
 struct SessionRuntimeState {
     engine_kind: EngineKind,
     provider_id: String,
@@ -216,6 +224,7 @@ struct SessionRuntimeState {
     permission_mode: PermissionMode,
     code_mode: bool,
     acp_code_mode_announced: Option<bool>,
+    last_context_used: i64,
     inject_memory: bool,
     pending_handoff: Option<String>,
     external_session_id: Option<String>,
@@ -588,6 +597,7 @@ impl LiveHarnessSession {
                 permission_mode: session.permission_mode.unwrap_or_default(),
                 code_mode: session.code_mode,
                 acp_code_mode_announced: None,
+                last_context_used: session.context_used,
                 inject_memory,
                 pending_handoff,
                 external_session_id: session.agent_session_id.clone(),
@@ -663,6 +673,7 @@ impl LiveHarnessSession {
                 permission_mode: session.permission_mode.unwrap_or_default(),
                 code_mode: session.code_mode,
                 acp_code_mode_announced: None,
+                last_context_used: session.context_used,
                 inject_memory: false,
                 pending_handoff: None,
                 external_session_id: session.agent_session_id.clone(),
@@ -2501,6 +2512,7 @@ impl HarnessManager {
             if mode == SwitchMode::HandoffBridge {
                 st.external_session_id = None;
                 st.acp_code_mode_announced = None;
+                st.last_context_used = 0;
                 st.pending_handoff = handoff;
             }
         }
@@ -2662,6 +2674,7 @@ impl HarnessManager {
                         let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
                         st.external_session_id = None;
                         st.acp_code_mode_announced = None;
+                        st.last_context_used = 0;
                         st.pending_handoff = Some(format!(
                             "[Compacted earlier conversation summary]\n\n{}",
                             res.summary
@@ -3039,6 +3052,7 @@ impl HarnessManager {
                 if req.restore_chat && st.engine_kind == EngineKind::Runtime {
                     st.external_session_id = None;
                     st.acp_code_mode_announced = None;
+                    st.last_context_used = 0;
                     st.pending_handoff = rewind_handoff;
                 }
             }
@@ -3755,6 +3769,8 @@ impl HarnessManager {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let live_fwd = live.clone();
                 let mgr_fwd = mgr.clone();
+                let compacted_mid_turn = Arc::new(AtomicBool::new(false));
+                let compacted_fwd = compacted_mid_turn.clone();
                 let fwd_task = tokio::spawn(async move {
                     while let Some(ev) = rx.recv().await {
                         match &ev {
@@ -3782,6 +3798,28 @@ impl HarnessManager {
                                 {
                                     mgr_fwd.notify_session_updated(&updated);
                                 }
+                            }
+                            HarnessEvent::UsageUpdated { context_used, .. }
+                                if *context_used > 0 =>
+                            {
+                                let mut st = live_fwd
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if detect_external_compaction_drop(
+                                    st.last_context_used,
+                                    *context_used,
+                                ) {
+                                    tracing::info!(
+                                        session_id = %live_fwd.session_id,
+                                        prev_context_used = st.last_context_used,
+                                        new_context_used = *context_used,
+                                        "detected external runtime compaction; will re-announce ACP code mode on next turn"
+                                    );
+                                    compacted_fwd.store(true, Ordering::Relaxed);
+                                    st.acp_code_mode_announced = None;
+                                }
+                                st.last_context_used = *context_used;
                             }
                             _ => {}
                         }
@@ -3988,6 +4026,10 @@ impl HarnessManager {
                 }
 
                 let _ = fwd_task.await;
+                if compacted_mid_turn.load(Ordering::Relaxed) {
+                    let mut st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.acp_code_mode_announced = None;
+                }
 
                 live.finish_turn();
 
@@ -4052,6 +4094,17 @@ impl HarnessManager {
             let subagent_spawner = subagent_spawner.clone();
 
             Box::pin(async move {
+                // Cancel any lingering inner shell/tool calls if this MCP request
+                // is dropped early (client timeout) or after eval returns.
+                struct CancelOnDrop(CancellationToken);
+                impl Drop for CancelOnDrop {
+                    fn drop(&mut self) {
+                        self.0.cancel();
+                    }
+                }
+                let eval_cancel = cancel.child_token();
+                let _cancel_guard = CancelOnDrop(eval_cancel.clone());
+
                 mgr.mcp.sync_project_mcp_json(&live.cwd, &cfg).await;
                 let specs = Arc::new(registry.specs_for_cwd(Some(&live.cwd)).await);
                 let host =
@@ -4074,14 +4127,14 @@ impl HarnessManager {
                         http: mgr.http.clone(),
                         gate: live.gate.clone(),
                         tx,
-                        cancel: cancel.clone(),
+                        cancel: eval_cancel.clone(),
                         subagent_spawner: Some(subagent_spawner),
-                        external_shell: None,
-                        register_bg_shell_cancel: None,
+                        external_shell: Some(live.make_external_shell_callback()),
+                        register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
                     });
                 let outcome = live
                     .code_mode_runtime
-                    .eval(&code, description.as_deref(), timeout_ms, host, cancel)
+                    .eval(&code, description.as_deref(), timeout_ms, host, eval_cancel)
                     .await;
                 if outcome.ok {
                     Ok(outcome.text)
@@ -6217,6 +6270,7 @@ async fn tail_acp_subagent_transcript(
     let started_wait = Instant::now();
     let mut last_progress = Instant::now();
 
+    let mut discovery_failed = false;
     let final_status = if let Some(transcript_path) = resolved_path {
         'tail: loop {
             match tokio::fs::File::open(&transcript_path).await {
@@ -6520,7 +6574,8 @@ async fn tail_acp_subagent_transcript(
     } else if parent_live.session_cancel.is_cancelled() {
         SessionStatus::Detached
     } else {
-        SessionStatus::Completed
+        discovery_failed = true;
+        SessionStatus::Failed
     };
 
     track.finished = true;
@@ -6549,7 +6604,11 @@ async fn tail_acp_subagent_transcript(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| crate::runtimes::truncate_summary(s, 16_000));
+        .map(|s| crate::runtimes::truncate_summary(s, 16_000))
+        .or_else(|| {
+            discovery_failed
+                .then(|| "Could not locate Antigravity subagent transcript.".to_string())
+        });
 
     let end_now = blirp_core::now_ms();
     let stop_reason = match final_status {
@@ -9502,6 +9561,18 @@ mod tests {
         ));
 
         mgr.stop_session(&session.id).unwrap();
+    }
+
+    #[test]
+    fn detect_external_compaction_drop_flags_large_context_reductions() {
+        // Real observed Antigravity auto-compaction drop (526k -> 45k).
+        assert!(detect_external_compaction_drop(526_100, 45_941));
+        assert!(detect_external_compaction_drop(100_000, 40_000));
+        // Small sessions or normal minor fluctuations must not trigger.
+        assert!(!detect_external_compaction_drop(50_000, 20_000));
+        assert!(!detect_external_compaction_drop(200_000, 150_000));
+        assert!(!detect_external_compaction_drop(200_000, 0));
+        assert!(!detect_external_compaction_drop(0, 45_000));
     }
 
     #[tokio::test]

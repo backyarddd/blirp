@@ -8,13 +8,15 @@ use crate::tools::ToolOutput;
 use blirp_core::config::{Config, McpConfig, McpServerConfig, McpTransport};
 use blirp_core::model::{McpServerStatus, McpToolInfo, SessionMcpOverview, SessionMcpServer};
 use blirp_core::paths::path_key;
+use blirp_core::proc_tree::ProcessTree;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::StreamableHttpClientTransport;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,10 +26,44 @@ use tokio::sync::RwLock;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+struct StdioChildGuard {
+    child: tokio::process::Child,
+    tree: ProcessTree,
+}
+
+impl Drop for StdioChildGuard {
+    fn drop(&mut self) {
+        self.tree.force_kill();
+        let _ = self.child.start_kill();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerFingerprint {
+    transport: McpTransport,
+    command: Option<String>,
+    args: Vec<String>,
+    url: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+impl ServerFingerprint {
+    fn from_config(cfg: &McpServerConfig) -> Self {
+        Self {
+            transport: cfg.transport,
+            command: cfg.command.clone(),
+            args: cfg.args.clone(),
+            url: cfg.url.clone(),
+            env: cfg.env.clone(),
+        }
+    }
+}
+
 struct ConnectedServer {
     client: RunningService<RoleClient, ()>,
     tools: Vec<ToolSpec>,
     project_scope: Option<String>,
+    _stdio_child: Option<StdioChildGuard>,
 }
 
 #[derive(Default)]
@@ -36,6 +72,7 @@ struct McpState {
     global_statuses: Vec<McpServerStatus>,
     project_statuses: BTreeMap<(String, String), McpServerStatus>,
     errors: HashMap<(Option<String>, String), String>,
+    failed_fingerprints: HashMap<(Option<String>, String), ServerFingerprint>,
 }
 
 /// Manages outbound MCP client connections configured in `[mcp]`.
@@ -95,8 +132,11 @@ impl McpManager {
                 continue;
             }
 
-            match tokio::time::timeout(CONNECT_TIMEOUT, connect_server(srv, &clean_name, None))
-                .await
+            match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                connect_server(srv, &clean_name, None, None),
+            )
+            .await
             {
                 Ok(Ok(conn)) => {
                     let tool_count = u32::try_from(conn.tools.len()).unwrap_or(u32::MAX);
@@ -188,22 +228,24 @@ impl McpManager {
             let guard = self.inner.read().await;
             for srv in candidates {
                 let clean_name = sanitize_server_name(&srv.name);
+                let scoped_key = (Some(scope.clone()), clean_name.clone());
+                let fp = ServerFingerprint::from_config(&srv);
                 if enabled_global_names.contains(&clean_name)
                     || guard.servers.contains_key(&(None, clean_name.clone()))
-                    || guard
-                        .servers
-                        .contains_key(&(Some(scope.clone()), clean_name.clone()))
+                    || guard.servers.contains_key(&scoped_key)
+                    || (guard.errors.contains_key(&scoped_key)
+                        && guard.failed_fingerprints.get(&scoped_key) == Some(&fp))
                 {
                     continue;
                 }
-                to_connect.push((clean_name, srv));
+                to_connect.push((clean_name, fp, srv));
             }
         }
 
-        for (clean_name, srv) in to_connect {
+        for (clean_name, fp, srv) in to_connect {
             let outcome = tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                connect_server(&srv, &clean_name, Some(scope.clone())),
+                connect_server(&srv, &clean_name, Some(scope.clone()), Some(cwd)),
             )
             .await;
 
@@ -224,6 +266,7 @@ impl McpManager {
                         Ok(Ok(conn)) => {
                             let tool_count = u32::try_from(conn.tools.len()).unwrap_or(u32::MAX);
                             guard.errors.remove(&scoped_key);
+                            guard.failed_fingerprints.remove(&scoped_key);
                             guard.project_statuses.insert(
                                 status_key,
                                 McpServerStatus {
@@ -239,7 +282,8 @@ impl McpManager {
                         }
                         Ok(Err(err)) => {
                             tracing::warn!(server = %srv.name, error = %err, "project MCP server connect failed");
-                            guard.errors.insert(scoped_key, err.clone());
+                            guard.errors.insert(scoped_key.clone(), err.clone());
+                            guard.failed_fingerprints.insert(scoped_key, fp);
                             guard.project_statuses.insert(
                                 status_key,
                                 McpServerStatus {
@@ -256,7 +300,8 @@ impl McpManager {
                             tracing::warn!(server = %srv.name, "project MCP server connect timed out");
                             let err_msg =
                                 format!("connect timed out after {}s", CONNECT_TIMEOUT.as_secs());
-                            guard.errors.insert(scoped_key, err_msg.clone());
+                            guard.errors.insert(scoped_key.clone(), err_msg.clone());
+                            guard.failed_fingerprints.insert(scoped_key, fp);
                             guard.project_statuses.insert(
                                 status_key,
                                 McpServerStatus {
@@ -380,6 +425,9 @@ impl McpManager {
             let mut guard = self.inner.write().await;
             guard
                 .errors
+                .retain(|(s, _), _| s.is_some() && s.as_deref() != Some(scope.as_str()));
+            guard
+                .failed_fingerprints
                 .retain(|(s, _), _| s.is_some() && s.as_deref() != Some(scope.as_str()));
             guard.global_statuses.clear();
             guard.project_statuses.retain(|(s, _), _| s != &scope);
@@ -662,11 +710,38 @@ fn sanitize_server_name(raw: &str) -> String {
     }
 }
 
+fn build_stdio_mcp_command(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    project_root: Option<&Path>,
+) -> Result<std::process::Command, String> {
+    let resolved = blirp_core::process::which(program).unwrap_or_else(|| PathBuf::from(program));
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let wrapped = crate::runtimes::wrap_for_platform(&resolved, os_args)
+        .map_err(|e| format!("failed to prepare stdio MCP server `{program}`: {e}"))?;
+    let mut std_cmd = wrapped.std_command();
+    if let Some(root) = project_root {
+        std_cmd.current_dir(root);
+    }
+    for (k, v) in env {
+        std_cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        std_cmd.process_group(0);
+    }
+    Ok(std_cmd)
+}
+
 async fn connect_server(
     cfg: &McpServerConfig,
     clean_name: &str,
     project_scope: Option<String>,
+    project_root: Option<&Path>,
 ) -> Result<ConnectedServer, String> {
+    let mut stdio_child: Option<StdioChildGuard> = None;
     let client: RunningService<RoleClient, ()> = match cfg.transport {
         McpTransport::Stdio => {
             let program = cfg
@@ -674,20 +749,43 @@ async fn connect_server(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "stdio MCP server requires `command`".to_string())?;
-            let resolved = blirp_core::process::which(program)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| program.to_string());
-            let mut std_cmd = blirp_core::process::command(resolved);
-            std_cmd.args(&cfg.args);
-            for (k, v) in &cfg.env {
-                std_cmd.env(k, v);
-            }
-            let tokio_cmd = tokio::process::Command::from(std_cmd);
-            let (transport, _stderr) = TokioChildProcess::builder(tokio_cmd)
+            let std_cmd = build_stdio_mcp_command(program, &cfg.args, &cfg.env, project_root)?;
+            let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+            tokio_cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = tokio_cmd
                 .spawn()
                 .map_err(|e| format!("failed to spawn stdio MCP server `{program}`: {e}"))?;
-            ().serve(transport)
+            #[cfg(windows)]
+            let tree = match child.raw_handle() {
+                Some(handle) => ProcessTree::for_process_handle(handle),
+                None => ProcessTree::none(),
+            };
+            #[cfg(unix)]
+            let tree = match child.id() {
+                Some(pid) => ProcessTree::for_process_group(pid),
+                None => ProcessTree::none(),
+            };
+            #[cfg(not(any(windows, unix)))]
+            let tree = ProcessTree::none();
+
+            let Some(stdin) = child.stdin.take() else {
+                tree.force_kill();
+                let _ = child.start_kill();
+                return Err(format!("stdio MCP server `{program}` missing stdin"));
+            };
+            let Some(stdout) = child.stdout.take() else {
+                tree.force_kill();
+                let _ = child.start_kill();
+                return Err(format!("stdio MCP server `{program}` missing stdout"));
+            };
+            // Keep the child + process tree guarded across handshake and list_tools
+            // so connect timeouts or cancellations tear down the entire tree.
+            stdio_child = Some(StdioChildGuard { child, tree });
+            ().serve((stdout, stdin))
                 .await
                 .map_err(|e| format!("MCP stdio handshake failed: {e}"))?
         }
@@ -730,6 +828,7 @@ async fn connect_server(
         client,
         tools,
         project_scope,
+        _stdio_child: stdio_child,
     })
 }
 
@@ -1188,5 +1287,107 @@ mod tests {
                 .error
                 .is_some()
         );
+    }
+
+    #[test]
+    fn build_stdio_mcp_command_sets_project_cwd_and_wraps_ps1_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([("FOO".to_string(), "bar".to_string())]);
+        let cmd =
+            build_stdio_mcp_command("demo-tool", &["--flag".to_string()], &env, Some(dir.path()))
+                .unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+
+        #[cfg(windows)]
+        {
+            let ps1 = dir.path().join("shim.ps1");
+            std::fs::write(&ps1, "Write-Output ok").unwrap();
+            let ps_cmd = build_stdio_mcp_command(
+                ps1.to_str().unwrap(),
+                &["--hello".to_string()],
+                &BTreeMap::new(),
+                Some(dir.path()),
+            )
+            .unwrap();
+            let prog = ps_cmd.get_program().to_string_lossy().to_ascii_lowercase();
+            assert!(
+                prog.contains("pwsh") || prog.contains("powershell"),
+                "expected PowerShell wrapper for .ps1 shim, got {prog}"
+            );
+            let args: Vec<String> = ps_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.iter().any(|a| a.eq_ignore_ascii_case("-File")));
+            assert!(args.iter().any(|a| a == ps1.to_str().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_project_mcp_server_is_not_retried_until_config_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_path = dir.path().join(".mcp.json");
+        std::fs::write(
+            &mcp_path,
+            r#"{
+                "mcpServers": {
+                    "broken": {
+                        "command": "blirp_nonexistent_mcp_binary_cache_test",
+                        "args": ["--v1"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mgr = McpManager::new();
+        let mut cfg = Config::default();
+        cfg.harness
+            .trusted_mcp_projects
+            .push(dir.path().to_string_lossy().into_owned());
+
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+        let scope = project_scope_key(dir.path());
+        let key = (Some(scope.clone()), "broken".to_string());
+        {
+            let mut guard = mgr.inner.write().await;
+            assert!(guard.errors.contains_key(&key));
+            assert!(guard.failed_fingerprints.contains_key(&key));
+            // Replace the stored error string with a sentinel so we can detect
+            // whether the next sync re-attempted connection.
+            guard.errors.insert(key.clone(), "sentinel-cached".into());
+        }
+
+        // Unchanged config must skip re-connecting and keep our sentinel error.
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+        {
+            let guard = mgr.inner.read().await;
+            assert_eq!(
+                guard.errors.get(&key).map(String::as_str),
+                Some("sentinel-cached")
+            );
+        }
+
+        // Changing args in .mcp.json invalidates the fingerprint and retries.
+        std::fs::write(
+            &mcp_path,
+            r#"{
+                "mcpServers": {
+                    "broken": {
+                        "command": "blirp_nonexistent_mcp_binary_cache_test",
+                        "args": ["--v2"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        mgr.sync_project_mcp_json(dir.path(), &cfg).await;
+        {
+            let guard = mgr.inner.read().await;
+            assert_ne!(
+                guard.errors.get(&key).map(String::as_str),
+                Some("sentinel-cached")
+            );
+        }
     }
 }

@@ -161,7 +161,7 @@ pub fn code_exec_input_schema() -> JsonValue {
             },
             "timeout_ms": {
                 "type": "integer",
-                "description": "Optional timeout in milliseconds (default 60000, max 180000)."
+                "description": "Optional timeout in milliseconds (default 60000, max 150000)."
             }
         },
         "required": ["code"]
@@ -406,7 +406,36 @@ impl CodeModeRuntime {
             }
         }
 
-        let Some(proc) = guard.as_mut() else {
+        // Drop guard: if this future is dropped mid-eval (e.g. an MCP client
+        // times out and closes the HTTP stream), kill the worker synchronously
+        // so its pending eval_result can never poison the next code_exec call.
+        struct ActiveEvalGuard<'a> {
+            guard: tokio::sync::MutexGuard<'a, Option<WorkerProcess>>,
+            writer_abort: Option<tokio::task::AbortHandle>,
+            completed: bool,
+        }
+        impl Drop for ActiveEvalGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(handle) = self.writer_abort.take() {
+                    handle.abort();
+                }
+                if !self.completed
+                    && let Some(mut dead) = self.guard.take()
+                {
+                    let _ = dead.child.start_kill();
+                    drop(dead);
+                }
+            }
+        }
+
+        let mut active = ActiveEvalGuard {
+            guard,
+            writer_abort: None,
+            completed: false,
+        };
+
+        let Some(proc) = active.guard.as_mut() else {
+            active.completed = true;
             let msg = "Code Mode worker handle missing after spawn".to_string();
             return CodeModeEvalOutcome {
                 ok: false,
@@ -435,7 +464,7 @@ impl CodeModeRuntime {
                 .and(stdin.flush().await)
         };
         if let Err(e) = write_err {
-            if let Some(mut dead) = guard.take() {
+            if let Some(mut dead) = active.guard.take() {
                 dead.kill().await;
             }
             let msg = format!("failed to send eval to Code Mode worker: {e}");
@@ -462,33 +491,47 @@ impl CodeModeRuntime {
                 }
             }
         });
+        active.writer_abort = Some(writer_task.abort_handle());
 
         let mut line = String::new();
         let outcome = loop {
             line.clear();
-            let read_step = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    // Kill the worker so any runaway JS or pending inner awaits stop immediately.
-                    if let Some(mut dead) = guard.take() {
-                        dead.kill().await;
-                    }
+            let read_step = {
+                let Some(proc) = active.guard.as_mut() else {
                     break CodeModeEvalOutcome {
                         ok: false,
-                        text: "Code Mode script cancelled.".to_string(),
-                        summary: "cancelled".to_string(),
+                        text: "Code Mode worker handle missing during evaluation".to_string(),
+                        summary: "worker missing".to_string(),
                         duration_ms: started.elapsed().as_millis() as u64,
                         inner_ops: Vec::new(),
                         raw_inner_bytes: 0,
                         returned_bytes: 0,
                     };
+                };
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        // Kill the worker so any runaway JS or pending inner awaits stop immediately.
+                        if let Some(mut dead) = active.guard.take() {
+                            dead.kill().await;
+                        }
+                        break CodeModeEvalOutcome {
+                            ok: false,
+                            text: "Code Mode script cancelled.".to_string(),
+                            summary: "cancelled".to_string(),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            inner_ops: Vec::new(),
+                            raw_inner_bytes: 0,
+                            returned_bytes: 0,
+                        };
+                    }
+                    res = proc.stdout.read_line(&mut line) => res,
                 }
-                res = proc.stdout.read_line(&mut line) => res,
             };
 
             match read_step {
                 Ok(0) => {
-                    if let Some(mut dead) = guard.take() {
+                    if let Some(mut dead) = active.guard.take() {
                         dead.kill().await;
                     }
                     let msg = "Code Mode worker exited unexpectedly during evaluation".to_string();
@@ -532,7 +575,15 @@ impl CodeModeRuntime {
                             });
                         }
                         Some("eval_result") => {
+                            // Never accept a stale eval_result from an earlier eval.
+                            if msg.get("id").and_then(JsonValue::as_u64) != Some(eval_id) {
+                                continue;
+                            }
                             let ok = msg.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
+                            let timed_out = msg
+                                .get("timed_out")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false);
                             let text = msg
                                 .get("text")
                                 .and_then(JsonValue::as_str)
@@ -562,6 +613,15 @@ impl CodeModeRuntime {
                                 returned_bytes,
                                 &inner_ops,
                             );
+                            if timed_out {
+                                // A timed-out JS promise can keep running in the worker
+                                // with orphaned host awaits; restart a clean worker next call.
+                                if let Some(mut dead) = active.guard.take() {
+                                    dead.kill().await;
+                                }
+                            } else {
+                                active.completed = true;
+                            }
                             break CodeModeEvalOutcome {
                                 ok,
                                 text,
@@ -576,7 +636,7 @@ impl CodeModeRuntime {
                     }
                 }
                 Err(e) => {
-                    if let Some(mut dead) = guard.take() {
+                    if let Some(mut dead) = active.guard.take() {
                         dead.kill().await;
                     }
                     let msg = format!("Code Mode worker read error: {e}");
@@ -594,7 +654,7 @@ impl CodeModeRuntime {
         };
 
         drop(reply_tx);
-        writer_task.abort();
+        drop(active);
         outcome
     }
 }
@@ -1465,6 +1525,78 @@ const metaEcho = (await $`echo ${metaArg}`.text()).trim();
         assert_eq!(v["echoed"], json!("hello world $literal"));
         assert_eq!(v["pathEcho"], json!("dir with spaces/my file.txt"));
         assert_eq!(v["metaEcho"], json!("a,b%c@d"));
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_eval_kills_worker_and_next_eval_succeeds_cleanly() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let runtime = Arc::new(CodeModeRuntime::new());
+        let host: CodeModeHost =
+            Arc::new(|tool, _| Box::pin(async move { HostToolReply::err(tool, 0) }));
+        let cancel = CancellationToken::new();
+
+        // Simulate an MCP client timing out and dropping the eval future mid-flight.
+        let rt1 = runtime.clone();
+        let host1 = host.clone();
+        let cancel1 = cancel.clone();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            rt1.eval(
+                "await sleep(4000); 'late'",
+                Some("slow"),
+                Some(5_000),
+                host1,
+                cancel1,
+            ),
+        )
+        .await;
+        assert!(res.is_err(), "first eval should be dropped by timeout");
+
+        // The next eval must spawn a clean worker and not read the dropped eval's stale result.
+        let out = runtime
+            .eval("1 + 1", Some("fast"), Some(10_000), host, cancel)
+            .await;
+        assert!(out.ok, "follow-up eval failed: {}", out.text);
+        assert_eq!(out.text.trim(), "2");
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_eval_resets_worker_so_next_eval_is_clean() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let runtime = CodeModeRuntime::new();
+        let host: CodeModeHost =
+            Arc::new(|tool, _| Box::pin(async move { HostToolReply::err(tool, 0) }));
+        let cancel = CancellationToken::new();
+
+        let timed = runtime
+            .eval(
+                "await sleep(15000); 'never'",
+                Some("hang"),
+                Some(5_000),
+                host.clone(),
+                cancel.clone(),
+            )
+            .await;
+        assert!(!timed.ok);
+        assert!(
+            timed.text.contains("timed out"),
+            "expected timeout error, got: {}",
+            timed.text
+        );
+
+        let next = runtime
+            .eval("2 + 3", Some("after-timeout"), Some(10_000), host, cancel)
+            .await;
+        assert!(next.ok, "eval after timeout failed: {}", next.text);
+        assert_eq!(next.text.trim(), "5");
 
         runtime.reset().await;
     }
