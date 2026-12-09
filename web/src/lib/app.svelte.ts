@@ -353,7 +353,29 @@ class AppState {
   async refreshSessions(): Promise<void> {
     try {
       const page = await api.sessions.list({ limit: SIDEBAR_LIMIT });
-      this.sessions = [...page.items].sort(sessionOrder(this.liveContext()));
+      const fetchedById = new Map<string, Session>();
+      for (const s of page.items) {
+        fetchedById.set(s.id, s);
+      }
+      const merged: Session[] = [];
+      for (const s of page.items) {
+        const prev = this.sessionById.get(s.id);
+        // Preserve a newer live WS `session_updated` copy that arrived while the fetch was in flight.
+        if (prev && prev.last_activity_at > s.last_activity_at) {
+          merged.push(prev);
+        } else {
+          merged.push(s);
+        }
+      }
+      // `GET /api/sessions` hides child subagents (`hide_children=true`); keep cached
+      // subagent rows whose parent still exists (or whose parent wasn't explicitly removed)
+      // so reconnect/resync does not unmount open child sessions or drop SubagentBlock metadata.
+      for (const prev of this.sessions) {
+        if (!fetchedById.has(prev.id) && isSubagent(prev)) {
+          merged.push(prev);
+        }
+      }
+      this.sessions = merged.sort(sessionOrder(this.liveContext()));
       this.sessionsCursor = page.next_cursor;
       this.sessionsError = null;
     } catch (e) {

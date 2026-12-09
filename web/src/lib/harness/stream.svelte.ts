@@ -733,7 +733,7 @@ export class HarnessStreamStore {
   get runningSubagentsCount(): number {
     let count = 0;
     for (const s of this.subagents) {
-      if (s.status === 'working' || s.status === 'starting') count++;
+      if (s.status === 'working' || s.status === 'starting' || s.status === 'waiting') count++;
     }
     return count;
   }
@@ -1105,6 +1105,18 @@ export class HarnessStreamStore {
               ...(error !== undefined ? { error } : {}),
               ...(stoppedByUser ? { stoppedByUser: true } : {}),
             });
+            if (!this.#subagentItemIndexBySession.has(cid)) {
+              this.#subagentItemIndexBySession.set(cid, patchedItems.length);
+              patchedItems.push({
+                kind: 'subagent',
+                id: `sub-${cid}`,
+                ts: startedAt,
+                childSessionId: cid,
+                role: description,
+                status,
+              });
+              itemsPatched = true;
+            }
           } else {
             const matchedTool = !existing.toolCallId
               ? takeSpawnTool(
@@ -1188,6 +1200,12 @@ export class HarnessStreamStore {
         }
         if (itemsPatched) {
           this.items = patchedItems;
+        }
+        // Authoritative snapshot status must win over replayed historical events.
+        this.status = parsed.session.status;
+        if (parsed.session.status !== 'working' && parsed.session.status !== 'waiting') {
+          this.activeTurnId = null;
+          this.turnStartedAt = null;
         }
         if (!sessionLive) {
           this.activeTurnId = null;
@@ -1296,6 +1314,9 @@ export class HarnessStreamStore {
       }
     }
     this.items = items;
+    if (this.clearedBeforeIndex > items.length) {
+      this.clearedBeforeIndex = 0;
+    }
     this.auditLog = audit;
     this.liveDiffs = [...this.#diffByPath.values()];
     this.subagents = [...this.#subagentById.values()];
@@ -1315,6 +1336,9 @@ export class HarnessStreamStore {
     }
 
     this.items = items;
+    if (this.clearedBeforeIndex > items.length) {
+      this.clearedBeforeIndex = 0;
+    }
     this.auditLog = audit;
     if (diffsChanged) this.liveDiffs = [...this.#diffByPath.values()];
     if (subagentsChanged) this.subagents = [...this.#subagentById.values()];
@@ -1384,7 +1408,9 @@ export class HarnessStreamStore {
         this.#turnSeqFor(ev.turn_id);
         this.activeTurnId = ev.turn_id;
         this.turnStartedAt = ts;
-        this.status = 'working';
+        if (!replayingSnapshot) {
+          this.status = 'working';
+        }
         this.providerId = ev.provider_id;
         this.modelId = ev.model_id;
         this.effort = ev.effort;
@@ -1676,6 +1702,22 @@ export class HarnessStreamStore {
         if (!replayingSnapshot) {
           this.#sawQueueUpdated = true;
           this.queuedPrompts = ev.queued_prompts;
+          // If a prompt sent while idle was actually queued on the server, drop its
+          // optimistic pending bubble so it isn't duplicated or stranded if removed.
+          if (ev.queued_prompts.length > 0) {
+            for (const label of ev.queued_prompts) {
+              const pIdx = items.findIndex((it) => {
+                if (it.kind !== 'user' || it.pending !== true) return false;
+                const itemLabel =
+                  it.text.trim() ||
+                  (it.attachments.length > 0 ? `[${it.attachments.length} attachment(s)]` : '');
+                return itemLabel === label;
+              });
+              if (pIdx !== -1) {
+                items.splice(pIdx, 1);
+              }
+            }
+          }
         }
         break;
       }
@@ -1974,7 +2016,7 @@ export class HarnessStreamStore {
         this.#finalizeOpenThinking(items, ts);
         this.activeTurnId = null;
         this.turnStartedAt = null;
-        if (isSubagent(this.session)) {
+        if (!replayingSnapshot && isSubagent(this.session)) {
           if (isLive(this.status)) {
             if (ev.stop_reason === 'error') {
               this.status = 'failed';

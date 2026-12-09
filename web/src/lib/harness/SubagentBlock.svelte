@@ -21,7 +21,8 @@
 
   const STOPPED_SENTINEL = 'Subagent was stopped by user.';
 
-  const knownSession = $derived(app.sessionById.get(subagent.id) ?? null);
+  const subagentId = $derived(subagent.id);
+  const knownSession = $derived(app.sessionById.get(subagentId) ?? null);
 
   let childStream = $state.raw<HarnessStreamStore | null>(null);
   let now = $state(Date.now());
@@ -46,7 +47,7 @@
   });
 
   $effect(() => {
-    const sid = subagent.id;
+    const sid = subagentId;
     if (untrack(() => latched.id) !== sid) {
       latched = {
         id: sid,
@@ -65,13 +66,15 @@
     if (childStream?.hasSnapshot || childStream?.conn === 'exited') return childStream.status;
     if (!isLive(subagent.status)) return subagent.status;
     if (knownSession && !isLive(knownSession.status)) return knownSession.status;
-    if (latched.id === subagent.id && latched.status && !isLive(latched.status)) {
+    if (latched.id === subagentId && latched.status && !isLive(latched.status)) {
       return latched.status;
     }
     return knownSession?.status ?? subagent.status;
   });
 
-  const running = $derived(effectiveStatus === 'working' || effectiveStatus === 'starting');
+  const running = $derived(
+    effectiveStatus === 'working' || effectiveStatus === 'starting' || effectiveStatus === 'waiting',
+  );
   const failed = $derived(!running && effectiveStatus === 'failed');
   const stoppedByUser = $derived(
     Boolean(
@@ -93,7 +96,7 @@
   });
 
   $effect(() => {
-    const sid = subagent.id;
+    const sid = subagentId;
     const active = running;
     if (!sid || !active) {
       childStream = null;

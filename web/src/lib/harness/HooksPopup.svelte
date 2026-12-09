@@ -96,8 +96,10 @@
     }
   }
 
+  const sessionId = $derived(session.id);
+
   $effect(() => {
-    void session.id;
+    void sessionId;
     void refresh();
   });
 

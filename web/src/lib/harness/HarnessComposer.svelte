@@ -209,9 +209,11 @@
   let listening = $state(false);
   let recognition: SpeechRecognitionLike | null = null;
 
+  const sessionId = $derived(session.id);
+
   // Hydrate persisted draft whenever the active session changes.
   $effect(() => {
-    const sid = session.id;
+    const sid = sessionId;
     if (sid !== loadedSessionId) {
       const loaded = draftStore.load(sid);
       loadedSessionId = sid;
@@ -225,7 +227,7 @@
   // Persist draft text changes for the currently hydrated session.
   $effect(() => {
     const currentDraft = draft;
-    const sid = session.id;
+    const sid = sessionId;
     if (loadedSessionId === sid) {
       draftStore.saveText(sid, currentDraft);
     }
@@ -261,7 +263,7 @@
 
   // Load custom slash commands / skills for the active session and whenever the provider changes.
   $effect(() => {
-    const sid = session.id;
+    const sid = sessionId;
     void stream.providerId;
     const seq = ++commandsReqSeq;
     let cancelled = false;
@@ -287,7 +289,7 @@
   let prevWorking = untrack(() => stream.isWorking);
   let refreshedAfterTurn = false;
   $effect(() => {
-    const key = `${session.id}::${stream.providerId}`;
+    const key = `${sessionId}::${stream.providerId}`;
     const working = stream.isWorking;
     if (key !== prevCommandsKey) {
       prevCommandsKey = key;
@@ -433,7 +435,7 @@
 
   $effect(() => {
     const match = mentionMatch;
-    const sid = session.id;
+    const sid = sessionId;
     if (!match || disabled) {
       mentionItems = [];
       return;
@@ -2164,8 +2166,11 @@
             </button>
 
             {#if stream.runningSubagentsCount > 0}
-              <span class="agents-running-note">
-                {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'} running
+              <span
+                class="agents-running-note"
+                title="{stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'} running"
+              >
+                {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'}<span class="agents-running-suffix"> running</span>
               </span>
             {/if}
 
@@ -2459,6 +2464,7 @@
     border-radius: var(--radius-lg);
     padding: 10px 12px 8px;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     background: var(--panel);
     box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
@@ -2664,7 +2670,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     min-width: 0;
     padding-top: 6px;
     border-top: 1px solid var(--hairline-soft);
@@ -2674,25 +2680,27 @@
     align-items: center;
     gap: 4px;
     flex: 1 1 auto;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     min-width: 0;
-    overflow: hidden;
   }
   .bar-right {
     display: flex;
     align-items: center;
-    gap: 5px;
+    justify-content: flex-end;
+    gap: 4px;
     flex: 0 1 auto;
     min-width: 0;
-    flex-wrap: nowrap;
+    max-width: 100%;
+    flex-wrap: wrap;
+    margin-left: auto;
   }
   .ctrl-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     flex: none;
     height: 26px;
-    padding: 0 8px;
+    padding: 0 7px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -2720,7 +2728,7 @@
   .model-pill {
     flex: 0 1 auto;
     min-width: 60px;
-    max-width: 185px;
+    max-width: 165px;
     background: var(--panel-2);
     border-color: var(--border);
     color: var(--text);
@@ -2752,12 +2760,19 @@
     color: var(--accent);
   }
 
-  .ctx-anchor,
-  .quota-anchor {
+  .ctx-anchor {
     position: relative;
     display: inline-flex;
     align-items: center;
     flex: none;
+  }
+  .quota-anchor {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
   }
   .ctx-pill {
     display: inline-flex;
@@ -2765,7 +2780,7 @@
     gap: 5px;
     flex: none;
     height: 28px;
-    padding: 0 8px;
+    padding: 0 7px;
     border-radius: var(--radius-sm);
     background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
@@ -2780,7 +2795,7 @@
     background: var(--panel-3);
   }
   .ctx-track {
-    width: 44px;
+    width: 30px;
     height: 5px;
     border-radius: 999px;
     background: var(--panel-3);
@@ -2977,7 +2992,7 @@
     align-items: center;
     gap: 5px;
     height: 28px;
-    padding: 0 8px;
+    padding: 0 7px;
     border-radius: var(--radius-sm);
     background: var(--panel-2);
     border: 1px solid var(--hairline-soft);
@@ -2987,7 +3002,7 @@
     white-space: nowrap;
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 175px;
+    max-width: 155px;
     overflow: hidden;
     cursor: pointer;
     transition:
@@ -3001,7 +3016,7 @@
     color: var(--text);
   }
   .quota-mini-track {
-    width: 26px;
+    width: 20px;
     height: 5px;
     border-radius: 999px;
     background: var(--panel-3);
@@ -3174,7 +3189,7 @@
   .stop-btn {
     flex: none;
     height: 28px;
-    padding: 0 11px;
+    padding: 0 9px;
     border-radius: var(--radius-sm);
     font-size: 12px;
   }
@@ -3252,13 +3267,22 @@
     font-size: 11.5px;
   }
 
-  @container composer (max-width: 680px) {
+  @container composer (max-width: 860px) {
+    .agents-running-suffix {
+      display: none;
+    }
+  }
+
+  @container composer (max-width: 740px) {
     .ctx-track {
-      width: 28px;
+      width: 24px;
     }
     .quota-mini-track {
       display: none;
     }
+  }
+
+  @container composer (max-width: 680px) {
     .ctrl-pill {
       padding: 0 6px;
       font-size: 11.5px;

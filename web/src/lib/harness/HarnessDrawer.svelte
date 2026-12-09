@@ -178,18 +178,30 @@
   let reviewResult: CrossModelReviewResponse | null = $state.raw(null);
   let reviewError: string | null = $state(null);
 
+  const sessionId = $derived(session.id);
+
   let auditFilter: 'all' | 'tool' | 'approval' | 'error' = $state('all');
   let auditQuery = $state('');
+  let diffReqGen = 0;
 
   async function loadDiff(): Promise<void> {
+    const sid = sessionId;
+    const gen = ++diffReqGen;
     diffLoading = true;
     diffError = null;
     try {
-      fetchedDiff = await api.sessions.diff(session.id);
+      const res = await api.sessions.diff(sid);
+      if (gen === diffReqGen && sessionId === sid) {
+        fetchedDiff = res;
+      }
     } catch (e) {
-      diffError = errorMessage(e);
+      if (gen === diffReqGen && sessionId === sid) {
+        diffError = errorMessage(e);
+      }
     } finally {
-      diffLoading = false;
+      if (gen === diffReqGen) {
+        diffLoading = false;
+      }
     }
   }
 
@@ -215,8 +227,9 @@
   }
 
   $effect(() => {
+    void sessionId;
     void diffTick;
-    void stream.changedFilesCount;
+    void stream.liveDiffs;
     if (tab === 'review') {
       void loadDiff();
     }
@@ -230,7 +243,10 @@
 
   // Reset per-session transient review state when session changes.
   $effect(() => {
-    void session.id;
+    void sessionId;
+    diffReqGen++;
+    fetchedDiff = null;
+    diffError = null;
     reviewComments = [];
     commentTarget = null;
     commentDraft = '';
@@ -540,7 +556,7 @@
   }
 
   $effect(() => {
-    void session.id;
+    void sessionId;
     expandedAgents.clear();
     collapsedAgents.clear();
   });
@@ -1178,7 +1194,8 @@
         {:else}
           <div class="agents-bubbles">
             {#each stream.subagents as sub, idx (sub.id)}
-              {@const isRunning = sub.status === 'working' || sub.status === 'starting'}
+              {@const isRunning =
+                sub.status === 'working' || sub.status === 'starting' || sub.status === 'waiting'}
               {@const isOpen = isAgentExpanded(
                 sub.id,
                 isRunning,

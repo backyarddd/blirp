@@ -180,7 +180,9 @@
   }
 
   const childStatus = $derived.by((): 'running' | 'done' | 'failed' | 'stopped' => {
-    if (stream.status === 'working' || stream.status === 'starting') return 'running';
+    if (stream.status === 'working' || stream.status === 'starting' || stream.status === 'waiting') {
+      return 'running';
+    }
     if (stream.status === 'failed') return 'failed';
     if (stream.status === 'detached' || session.stopped_by_user) return 'stopped';
     return 'done';

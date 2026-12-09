@@ -57,12 +57,14 @@
   const canMutateGlobal = $derived(app.admin && isLocalMachine);
   const canReconnect = $derived(app.control && !readonly);
 
+  const sessionId = $derived(session.id);
+
   $effect(() => {
     inputEl?.focus();
   });
 
   $effect(() => {
-    const sid = session.id;
+    const sid = sessionId;
     let cancelled = false;
     loading = true;
     loadError = null;

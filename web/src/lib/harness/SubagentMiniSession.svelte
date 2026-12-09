@@ -44,7 +44,8 @@
     onsendmessage,
   }: Props = $props();
 
-  const knownSession = $derived(app.sessionById.get(subagent.id) ?? null);
+  const subagentId = $derived(subagent.id);
+  const knownSession = $derived(app.sessionById.get(subagentId) ?? null);
   let childStream = $state.raw<HarnessStreamStore | null>(null);
   let latchedEndedAt = $state<number | null>(null);
   let lastLatchedId = untrack(() => subagent.id);
@@ -60,7 +61,9 @@
     return knownSession?.status ?? subagent.status;
   });
 
-  const running = $derived(effectiveStatus === 'working' || effectiveStatus === 'starting');
+  const running = $derived(
+    effectiveStatus === 'working' || effectiveStatus === 'starting' || effectiveStatus === 'waiting',
+  );
   const failed = $derived(!running && effectiveStatus === 'failed');
   const stopped = $derived(
     !running &&
@@ -83,7 +86,7 @@
 
   // Connect a live/historical mini-session stream whenever this bubble is expanded.
   $effect(() => {
-    const sid = subagent.id;
+    const sid = subagentId;
     const isOpen = expanded;
     if (!sid || !isOpen) {
       childStream = null;
@@ -142,7 +145,7 @@
   });
 
   $effect(() => {
-    const sid = subagent.id;
+    const sid = subagentId;
     if (sid !== lastLatchedId) {
       lastLatchedId = sid;
       latchedEndedAt = null;

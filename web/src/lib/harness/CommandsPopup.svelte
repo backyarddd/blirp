@@ -28,12 +28,14 @@
   let localOverride: CustomCommandItem[] | null = $state.raw(null);
   let inputEl: HTMLInputElement | undefined = $state();
 
+  const sessionId = $derived(session.id);
+
   $effect(() => {
     inputEl?.focus();
   });
 
   $effect(() => {
-    void session.id;
+    void sessionId;
     void customCommands;
     localOverride = null;
   });

@@ -2786,4 +2786,150 @@ describe('usage quota helpers', () => {
 
     store.dispose();
   });
+
+  it('preserves authoritative idle/waiting snapshot status across replayed historical turns', async () => {
+    const idleSession = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(idleSession);
+
+    ws.receive({
+      type: 'snapshot',
+      session: idleSession,
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'hello',
+          attachments: [],
+          source: 'user',
+        }),
+        seqEvent(2, 1010, {
+          type: 'turn_started',
+          turn_id: 't1',
+          provider_id: 'anthropic',
+          model_id: 'claude-sonnet-4-6',
+          effort: 'medium',
+        }),
+        seqEvent(3, 1020, { type: 'text_delta', turn_id: 't1', text: 'hi' }),
+        seqEvent(4, 1030, {
+          type: 'turn_finished',
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          duration_ms: 30,
+        }),
+      ],
+      board: [],
+      pending_approvals: [],
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+      last_seq: 4,
+    });
+
+    expect(store.status).toBe('idle');
+    expect(store.isWorking).toBe(false);
+    expect(store.activeTurnId).toBeNull();
+    store.dispose();
+
+    const waitingSession = makeSession({ id: 'sess-wait', status: 'waiting' });
+    const { store: waitStore, ws: waitWs } = await openStore(waitingSession);
+    waitWs.receive({
+      type: 'snapshot',
+      session: waitingSession,
+      events: [
+        seqEvent(1, 1000, {
+          type: 'turn_started',
+          turn_id: 't1',
+          provider_id: 'anthropic',
+          model_id: 'claude-sonnet-4-6',
+          effort: 'medium',
+        }),
+      ],
+      board: [],
+      pending_approvals: [],
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+      last_seq: 1,
+    });
+
+    expect(waitStore.status).toBe('waiting');
+    expect(waitStore.isWorking).toBe(true);
+    waitStore.dispose();
+  });
+
+  it('counts waiting subagents as running, hydrates subagent_ids without events, clamps clearedBeforeIndex, and queues rapid double-send', async () => {
+    const sess = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(sess);
+
+    ws.receive({
+      type: 'snapshot',
+      session: sess,
+      events: [
+        seqEvent(1, 1000, {
+          type: 'subagent_spawned',
+          child_session_id: 'child-wait',
+          role: 'research',
+          status: 'waiting',
+        }),
+      ],
+      board: [],
+      pending_approvals: [],
+      queued_prompts: [],
+      subagent_ids: ['child-wait', 'child-no-event'],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+      last_seq: 1,
+    });
+
+    // Both child-wait ('waiting') and child-no-event (default 'working' while parent live) count as running.
+    expect(store.runningSubagentsCount).toBe(2);
+    expect(store.items).toContainEqual(
+      expect.objectContaining({ kind: 'subagent', childSessionId: 'child-no-event' }),
+    );
+
+    // Clear local view, then receive a shorter snapshot after lag_reset: stream must not stay blank.
+    store.clearLocalView();
+    expect(store.visibleItems).toHaveLength(0);
+    ws.receive({ type: 'lag_reset' });
+    ws.receive({
+      type: 'snapshot',
+      session: sess,
+      events: [seqEvent(2, 2000, { type: 'text_delta', turn_id: 't2', text: 'fresh' })],
+      board: [],
+      pending_approvals: [],
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+      last_seq: 2,
+    });
+    expect(store.visibleItems).toHaveLength(1);
+
+    // Rapid double-send before turn_started: when server queues the 2nd prompt,
+    // queue_updated drops the duplicate pending bubble so removing it leaves no ghost item.
+    store.sendPrompt('first');
+    store.sendPrompt('second');
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 2100, {
+        type: 'queue_updated',
+        queued_prompts: ['second'],
+      }),
+    });
+    const pendingUsers = store.items.filter((it) => it.kind === 'user' && it.pending === true);
+    expect(pendingUsers).toHaveLength(1);
+    expect(pendingUsers[0]).toMatchObject({ kind: 'user', text: 'first' });
+    expect(store.queuedPrompts).toEqual(['second']);
+    store.removeQueuedPrompt(0);
+    expect(store.items.some((it) => it.kind === 'user' && it.text === 'second')).toBe(false);
+
+    store.dispose();
+  });
 });
