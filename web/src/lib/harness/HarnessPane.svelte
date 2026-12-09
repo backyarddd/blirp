@@ -20,6 +20,7 @@
   import HarnessHeader, { type DrawerTab, type UnifiedHeaderProps } from './HarnessHeader.svelte';
   import HarnessStream from './HarnessStream.svelte';
   import MediaLightbox, { type LightboxItem } from './MediaLightbox.svelte';
+  import PlanDock from './PlanDock.svelte';
   import { HarnessStreamStore, nextPermissionMode } from './stream.svelte';
 
   interface Props {
@@ -499,6 +500,10 @@
             {/if}
           </div>
         </section>
+      {/if}
+
+      {#if !isChildSession}
+        <PlanDock {stream} {compact} />
       {/if}
 
       <HarnessComposer

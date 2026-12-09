@@ -128,60 +128,7 @@ export function compactPermissionLabel(mode: PermissionMode): string {
   }
 }
 
-export interface PlanStepItem {
-  title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'blocked';
-}
-
-export function extractPlanSteps(name: string, inputPreview: JsonValue): PlanStepItem[] | null {
-  const lower = name.trim().toLowerCase().replace(/^run\s+/, '');
-  if (lower !== 'update_steps' && lower !== 'update_board' && lower !== 'todowrite' && lower !== 'plan') {
-    return null;
-  }
-  if (!inputPreview || typeof inputPreview !== 'object' || Array.isArray(inputPreview)) {
-    return null;
-  }
-  const obj = inputPreview as Record<string, JsonValue>;
-  const rawList = Array.isArray(obj.steps)
-    ? obj.steps
-    : Array.isArray(obj.Steps)
-      ? obj.Steps
-      : Array.isArray(obj.items)
-        ? obj.items
-        : Array.isArray(obj.Items)
-          ? obj.Items
-          : Array.isArray(obj.todos)
-            ? obj.todos
-            : Array.isArray(obj.Todos)
-              ? obj.Todos
-              : null;
-  if (!rawList || rawList.length === 0) return null;
-  const steps: PlanStepItem[] = [];
-  for (const entry of rawList) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const rec = entry as Record<string, JsonValue>;
-    const rawTitle =
-      rec.title ?? rec.Title ?? rec.content ?? rec.Content ?? rec.step ?? rec.Step ?? rec.activeForm;
-    const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
-    if (!title) continue;
-    const rawStatusVal = rec.status ?? rec.Status;
-    const rawStatus = typeof rawStatusVal === 'string' ? rawStatusVal.trim().toLowerCase() : '';
-    const status: PlanStepItem['status'] =
-      rawStatus === 'done' || rawStatus === 'completed'
-        ? 'done'
-        : rawStatus === 'in_progress' ||
-            rawStatus === 'inprogress' ||
-            rawStatus === 'in-progress' ||
-            rawStatus === 'active' ||
-            rawStatus === 'working'
-          ? 'in_progress'
-          : rawStatus === 'blocked' || rawStatus === 'failed' || rawStatus === 'skipped'
-            ? 'blocked'
-            : 'pending';
-    steps.push({ title, status });
-  }
-  return steps.length > 0 ? steps : null;
-}
+export { extractPlanSteps, type PlanStepItem } from './plan';
 
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) {

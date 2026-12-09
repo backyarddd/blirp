@@ -198,6 +198,53 @@ describe('extractAssistantQuestions', () => {
       { label: 'Short', description: 'concise detail' },
     ]);
   });
+
+  it('parses numbered options under an unnumbered question', () => {
+    const md = [
+      'Which approach should we take?',
+      '1. **Fast**: Apply the minimal patch right away',
+      '2. **Safe**: Run a full audit first',
+    ].join('\n');
+
+    expect(extractAssistantQuestions(md)).toEqual([
+      {
+        header: null,
+        question: 'Which approach should we take?',
+        options: [
+          { label: 'Fast', description: 'Apply the minimal patch right away' },
+          { label: 'Safe', description: 'Run a full audit first' },
+        ],
+        multi_select: false,
+      },
+    ]);
+  });
+
+  it('parses bulleted options under a question while ignoring markdown task checklists', () => {
+    const bulletOptions = [
+      '### Want me to apply these or catch the exact flash first?',
+      '- **Option 1**: Apply direct node.exe and StudioMCP.exe configs now',
+      '- **Option 2**: Run a 2-minute Win32 watcher before touching configs',
+    ].join('\n');
+
+    expect(extractAssistantQuestions(bulletOptions)).toEqual([
+      {
+        header: null,
+        question: 'Want me to apply these or catch the exact flash first?',
+        options: [
+          { label: 'Option 1', description: 'Apply direct node.exe and StudioMCP.exe configs now' },
+          { label: 'Option 2', description: 'Run a 2-minute Win32 watcher before touching configs' },
+        ],
+        multi_select: false,
+      },
+    ]);
+
+    const checklist = [
+      'Ready to track progress?',
+      '- [ ] Step one',
+      '- [x] Step two',
+    ].join('\n');
+    expect(extractAssistantQuestions(checklist)).toEqual([]);
+  });
 });
 
 describe('formatQuestionAnswers', () => {

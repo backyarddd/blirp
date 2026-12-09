@@ -171,8 +171,8 @@
   }
 
   function onCardKeydown(e: KeyboardEvent): void {
-    if (e.key !== 'Enter' || disabled) return;
-    if (e.metaKey || e.ctrlKey) {
+    if (disabled) return;
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       if (canSubmit) {
         e.preventDefault();
         handleSubmit();
@@ -182,8 +182,38 @@
     const target = e.target as HTMLElement | null;
     if (!target) return;
     const tag = target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
-    if (safeIdx === total - 1 && canSubmit) {
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && activeQuestion && activeQuestion.options.length > 0) {
+      if (/^[1-9]$/.test(e.key)) {
+        const idx = Number.parseInt(e.key, 10) - 1;
+        const opt = activeQuestion.options[idx];
+        if (opt) {
+          e.preventDefault();
+          toggleOption(opt.label);
+          return;
+        }
+      } else if (/^[a-z]$/i.test(e.key) && tag !== 'BUTTON') {
+        const idx = e.key.toLowerCase().charCodeAt(0) - 97;
+        const opt = activeQuestion.options[idx];
+        if (opt) {
+          e.preventDefault();
+          toggleOption(opt.label);
+          return;
+        }
+      }
+    }
+
+    if (e.key !== 'Enter' || tag === 'BUTTON') return;
+    if (total > 1 && safeIdx < total - 1) {
+      const nextUnanswered = findNextUnanswered(safeIdx);
+      if (nextUnanswered !== -1) {
+        e.preventDefault();
+        activeIdx = nextUnanswered;
+        return;
+      }
+    }
+    if (canSubmit) {
       e.preventDefault();
       handleSubmit();
     }

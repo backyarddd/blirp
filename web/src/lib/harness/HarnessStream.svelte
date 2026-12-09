@@ -646,20 +646,20 @@
     return map;
   });
 
-  const lastVisibleItem = $derived(
-    stream.visibleItems.length > 0
-      ? stream.visibleItems[stream.visibleItems.length - 1]
-      : undefined,
-  );
-  const lastAssistantForQuestions = $derived(
-    isLive(stream.status) &&
-      !stream.isWorking &&
-      app.control &&
-      !stream.readonly &&
-      lastVisibleItem?.kind === 'assistant'
-      ? lastVisibleItem
-      : null,
-  );
+  const lastAssistantForQuestions = $derived.by(() => {
+    if (!isLive(stream.status) || stream.isWorking || !app.control || stream.readonly) {
+      return null;
+    }
+    for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
+      const it = stream.visibleItems[i];
+      if (!it) continue;
+      if (it.kind === 'user') return null;
+      if (it.kind === 'assistant' && it.text.trim().length > 0) {
+        return it;
+      }
+    }
+    return null;
+  });
   const detectedQuestions = $derived(
     lastAssistantForQuestions ? extractAssistantQuestions(lastAssistantForQuestions.text) : [],
   );

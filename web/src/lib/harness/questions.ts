@@ -203,7 +203,13 @@ function parseOptionText(raw: string, unclosedEm: string | undefined): Interacti
 
 const NUMBERED_Q_RE = /^[ \t]*(?:#{1,6}[ \t]+)?(\*\*|__)?(\d+)[.)](\*\*|__)?[ \t]+(.+)$/;
 const OPTION_LINE_RE = /^[ \t]*(?:[-*+][ \t]+)?(\*\*|__)?([A-Za-z])([.)])(\*\*|__)?[ \t]+(.+)$/;
+const NUMBERED_OPT_RE = /^[ \t]*(?:[-*+][ \t]+)?(\*\*|__)?(\d+)([.)])(\*\*|__)?[ \t]+(.+)$/;
+const BULLET_OPT_RE = /^[ \t]*[-*+][ \t]+(?!\[[ xX~-]\][ \t])(.+)$/;
+const EXPLICIT_OPTION_PREFIX_RE = /^(?:\*\*|__)?(?:option|choice|approach|path|way)\s+[A-Za-z0-9]+/i;
+const STRUCTURED_BULLET_RE = /^(?:\*\*|__)[^*_\r\n]{1,60}(?:\*\*|__)(?:\s*[:—–-]\s+|\s*$)|^(?:\*\*|__)[^*_\r\n]{1,60}:(?:\*\*|__)\s+/;
 const MULTI_SELECT_HINT_RE = /(?:select|choose|pick)\s+(?:all|multiple|one or more)|multi[- ]?select/i;
+const MAX_OPTIONS_PER_Q = 8;
+const MAX_BULLET_OPT_LEN = 220;
 
 function cleanQuestionLine(raw: string, unclosedEm: string | undefined): string {
   let text = raw.trim();
@@ -223,7 +229,7 @@ function cleanSingleQuestionLine(line: string): string | null {
   return clean;
 }
 
-function collectOptions(
+function collectLetteredOptions(
   lines: readonly string[],
   startIdx: number,
 ): { options: InteractiveQuestionOption[]; endIdx: number } {
@@ -263,9 +269,113 @@ function collectOptions(
     options.push(parsed);
     prevCode = letterCode;
     lastOptionIdx = j;
+    if (options.length >= MAX_OPTIONS_PER_Q) break;
   }
 
   return { options, endIdx: lastOptionIdx };
+}
+
+function collectNumberedOptions(
+  lines: readonly string[],
+  startIdx: number,
+): { options: InteractiveQuestionOption[]; endIdx: number } {
+  const options: InteractiveQuestionOption[] = [];
+  let lastOptionIdx = startIdx - 1;
+  let expectedNum = 1;
+  let sawBlank = false;
+
+  for (let j = startIdx; j < lines.length; j++) {
+    const line = lines[j] ?? '';
+    if (!line.trim()) {
+      if (sawBlank) break;
+      sawBlank = true;
+      continue;
+    }
+    sawBlank = false;
+
+    const match = NUMBERED_OPT_RE.exec(line);
+    if (!match || !match[2] || !match[5]) break;
+
+    const num = Number.parseInt(match[2], 10);
+    if (num !== expectedNum) break;
+
+    // If this numbered line is actually a numbered sub-question with lettered options underneath, abort.
+    if (collectLetteredOptions(lines, j + 1).options.length >= 2) {
+      return { options: [], endIdx: startIdx - 1 };
+    }
+
+    const openEm = match[1];
+    const closeEm = match[4];
+    const unclosedEm = openEm && !closeEm ? openEm : undefined;
+    const parsed = parseOptionText(match[5], unclosedEm);
+    if (!parsed) break;
+
+    options.push(parsed);
+    expectedNum = num + 1;
+    lastOptionIdx = j;
+    if (options.length >= MAX_OPTIONS_PER_Q) break;
+  }
+
+  return { options, endIdx: lastOptionIdx };
+}
+
+function collectBulletedOptions(
+  lines: readonly string[],
+  startIdx: number,
+  questionText: string,
+): { options: InteractiveQuestionOption[]; endIdx: number } {
+  const rawItems: Array<{ raw: string; parsed: InteractiveQuestionOption; lineIdx: number }> = [];
+  let sawBlank = false;
+
+  for (let j = startIdx; j < lines.length; j++) {
+    const line = lines[j] ?? '';
+    if (!line.trim()) {
+      if (sawBlank || rawItems.length > 0) break;
+      sawBlank = true;
+      continue;
+    }
+    sawBlank = false;
+
+    // Skip indented nested sub-bullets; they indicate prose documentation rather than flat choices.
+    if (/^[ \t]{2,}[-*+][ \t]+/.test(line)) {
+      return { options: [], endIdx: startIdx - 1 };
+    }
+
+    const match = BULLET_OPT_RE.exec(line);
+    if (!match || !match[1]) break;
+    const raw = match[1].trim();
+    if (!raw || raw.length > MAX_BULLET_OPT_LEN) {
+      return { options: [], endIdx: startIdx - 1 };
+    }
+
+    const parsed = parseOptionText(raw, undefined);
+    if (!parsed) break;
+
+    rawItems.push({ raw, parsed, lineIdx: j });
+    if (rawItems.length >= MAX_OPTIONS_PER_Q) break;
+  }
+
+  if (rawItems.length < 2) {
+    return { options: [], endIdx: startIdx - 1 };
+  }
+
+  const explicitCount = rawItems.filter(
+    (it) => EXPLICIT_OPTION_PREFIX_RE.test(it.raw) || STRUCTURED_BULLET_RE.test(it.raw),
+  ).length;
+  const allConcise =
+    questionText.length <= 180 &&
+    rawItems.length <= 6 &&
+    rawItems.every((it) => it.raw.length <= 140);
+
+  if (explicitCount < 2 && !allConcise) {
+    return { options: [], endIdx: startIdx - 1 };
+  }
+
+  const lastIdx = rawItems[rawItems.length - 1]?.lineIdx ?? startIdx - 1;
+  return {
+    options: rawItems.map((it) => it.parsed),
+    endIdx: lastIdx,
+  };
 }
 
 function extractFromMarkdown(stripped: string): InteractiveQuestion[] {
@@ -275,6 +385,7 @@ function extractFromMarkdown(stripped: string): InteractiveQuestion[] {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
     let questionText: string | null = null;
+    let isNumberedQuestion = false;
 
     const numbered = NUMBERED_Q_RE.exec(line);
     if (numbered && numbered[4]) {
@@ -282,22 +393,29 @@ function extractFromMarkdown(stripped: string): InteractiveQuestion[] {
       const closeEm = numbered[3];
       const unclosedEm = openEm && !closeEm ? openEm : undefined;
       questionText = cleanQuestionLine(numbered[4], unclosedEm);
+      isNumberedQuestion = true;
     } else {
       questionText = cleanSingleQuestionLine(line);
     }
 
     if (!questionText) continue;
 
-    const { options, endIdx } = collectOptions(lines, i + 1);
-    if (options.length < 2) continue;
+    let collected = collectLetteredOptions(lines, i + 1);
+    if (collected.options.length < 2 && !isNumberedQuestion) {
+      collected = collectNumberedOptions(lines, i + 1);
+    }
+    if (collected.options.length < 2 && questionText.endsWith('?')) {
+      collected = collectBulletedOptions(lines, i + 1, questionText);
+    }
+    if (collected.options.length < 2) continue;
 
     out.push({
       question: questionText,
       header: null,
-      options,
+      options: collected.options,
       multi_select: MULTI_SELECT_HINT_RE.test(questionText),
     });
-    i = endIdx;
+    i = collected.endIdx;
     if (out.length >= MAX_QUESTIONS) break;
   }
 
