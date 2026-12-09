@@ -2392,3 +2392,62 @@ async fn project_trash_restore_folders_and_open() {
     let Harness { daemon, _home, .. } = h;
     daemon.shutdown().await.unwrap();
 }
+
+// Standalone Chat mode launches with the machine's Chats project id and no cwd,
+// starting in the user's home directory; auxiliary shells in a Chat session can
+// also launch with both the Chats project id and cwd.
+#[tokio::test]
+async fn chat_mode_launches_without_cwd_and_allows_aux_shell() {
+    let h = Harness::start().await;
+    let home = std::env::home_dir().unwrap();
+    let chats_id = h
+        .daemon
+        .state
+        .store
+        .resolve_project(
+            &h.daemon.state.machine.id,
+            &h.daemon.state.machine.name,
+            &home,
+        )
+        .unwrap()
+        .project
+        .id;
+
+    let r = h
+        .send(
+            reqwest::Method::POST,
+            "/api/sessions",
+            json!({"project_id": chats_id, "agent": "shell"}),
+        )
+        .await;
+    assert_eq!(r.status(), 201);
+    let s: Session = r.json().await.unwrap();
+    assert_eq!(s.project_id, chats_id);
+    if let Ok(canon_home) = dunce::canonicalize(&home) {
+        assert_eq!(std::path::PathBuf::from(&s.cwd), canon_home);
+    }
+
+    // Launching an auxiliary shell with the same Chats project_id and cwd succeeds.
+    let r2 = h
+        .send(
+            reqwest::Method::POST,
+            "/api/sessions",
+            json!({"project_id": chats_id, "cwd": s.cwd, "agent": "shell"}),
+        )
+        .await;
+    assert_eq!(r2.status(), 201);
+    let s2: Session = r2.json().await.unwrap();
+    assert_eq!(s2.project_id, chats_id);
+
+    for id in [&s.id, &s2.id] {
+        h.send(
+            reqwest::Method::POST,
+            &format!("/api/sessions/{id}/stop"),
+            json!({}),
+        )
+        .await;
+        wait_status(&h, id, SessionStatus::Completed).await;
+    }
+    let Harness { daemon, _home, .. } = h;
+    daemon.shutdown().await.unwrap();
+}

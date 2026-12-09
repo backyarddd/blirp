@@ -422,9 +422,40 @@ struct Prepared {
     repo_root: Option<PathBuf>,
 }
 
+fn chats_project_for_machine(state: &SharedState, pid: &str, cwd: &Path) -> ApiResult<String> {
+    let local_id = format!("chats-{}", state.machine.id);
+    if pid == local_id {
+        return Ok(local_id);
+    }
+    if state.store.live_project(&local_id).is_ok() {
+        return Ok(local_id);
+    }
+    let resolved = state
+        .store
+        .resolve_project(&state.machine.id, &state.machine.name, cwd)?;
+    if resolved.created {
+        state.emit(ServerEvent::ProjectUpdated {
+            project_id: resolved.project.id.clone(),
+        });
+    }
+    Ok(resolved.project.id)
+}
+
+fn chats_default_cwd(state: &SharedState) -> ApiResult<PathBuf> {
+    if let Some(home) = blirp_core::paths::user_home()
+        && let Ok(canon) = dunce::canonicalize(&home)
+        && canon.is_dir()
+    {
+        return Ok(canon);
+    }
+    dunce::canonicalize(state.paths.home())
+        .map_err(|e| ApiError::internal("resolving chat working directory", e))
+}
+
 /// §7 step 1: resolve project + cwd, optionally create a worktree.
 fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
     let store = &state.store;
+    let mut is_chats = false;
     let (project_id, cwd) = match (&req.project_id, &req.cwd) {
         // Explicit project: the folder must be inside one of its folders here
         // or its workspace (no resolution, so a mismatch never registers a
@@ -433,28 +464,34 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
             let project = store.live_project(pid)?;
             let cwd = dunce::canonicalize(cwd)
                 .map_err(|e| ApiError::bad_request(format!("cwd is not accessible: {e}")))?;
-            let workspace = state
-                .paths
-                .workspace_dir(pid)
-                .ok()
-                .and_then(|w| dunce::canonicalize(w).ok());
-            let inside = store
-                .local_roots(pid, &state.machine.id)?
-                .iter()
-                .chain(workspace.iter().filter(|_| !project.chats))
-                .any(|root| cwd.starts_with(root));
-            if !inside {
-                if req.add_folder != Some(true) {
-                    return Err(ApiError::bad_request(
-                        "cwd is not inside a folder of the given project on this machine",
-                    ));
+            if project.chats {
+                is_chats = true;
+                let default_cwd = chats_default_cwd(state)?;
+                (chats_project_for_machine(state, pid, &default_cwd)?, cwd)
+            } else {
+                let workspace = state
+                    .paths
+                    .workspace_dir(pid)
+                    .ok()
+                    .and_then(|w| dunce::canonicalize(w).ok());
+                let inside = store
+                    .local_roots(pid, &state.machine.id)?
+                    .iter()
+                    .chain(workspace.iter())
+                    .any(|root| cwd.starts_with(root));
+                if !inside {
+                    if req.add_folder != Some(true) {
+                        return Err(ApiError::bad_request(
+                            "cwd is not inside a folder of the given project on this machine",
+                        ));
+                    }
+                    store.add_project_folder(pid, &state.machine.id, &cwd)?;
+                    state.emit(ServerEvent::ProjectUpdated {
+                        project_id: pid.clone(),
+                    });
                 }
-                store.add_project_folder(pid, &state.machine.id, &cwd)?;
-                state.emit(ServerEvent::ProjectUpdated {
-                    project_id: pid.clone(),
-                });
+                (pid.clone(), cwd)
             }
-            (pid.clone(), cwd)
         }
         (None, Some(cwd)) => {
             let dirs = NonProjectDirs::launch().with_workspaces(&state.paths.workspaces_dir());
@@ -471,29 +508,36 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
             }
             let cwd = dunce::canonicalize(cwd)
                 .map_err(|e| ApiError::bad_request(format!("cwd is not accessible: {e}")))?;
+            is_chats = resolved.project.chats;
             (resolved.project.id, cwd)
         }
         (Some(pid), None) => {
             let project = store.live_project(pid)?;
-            let root = match store
-                .local_roots(pid, &state.machine.id)?
-                .into_iter()
-                .next()
-            {
-                Some(root) => root,
-                // A project without folders starts in this machine's
-                // workspace (§5).
-                None if !project.chats && store.project_paths(pid)?.is_empty() => state
-                    .paths
-                    .ensure_workspace(pid)
-                    .map_err(|e| ApiError::internal("creating the project workspace", e))?,
-                None => {
-                    return Err(ApiError::bad_request(
-                        "project has no folder on this machine; pass cwd",
-                    ));
-                }
-            };
-            (pid.clone(), root)
+            if project.chats {
+                is_chats = true;
+                let root = chats_default_cwd(state)?;
+                (chats_project_for_machine(state, pid, &root)?, root)
+            } else {
+                let root = match store
+                    .local_roots(pid, &state.machine.id)?
+                    .into_iter()
+                    .next()
+                {
+                    Some(root) => root,
+                    // A project without folders starts in this machine's
+                    // workspace (§5).
+                    None if store.project_paths(pid)?.is_empty() => state
+                        .paths
+                        .ensure_workspace(pid)
+                        .map_err(|e| ApiError::internal("creating the project workspace", e))?,
+                    None => {
+                        return Err(ApiError::bad_request(
+                            "project has no folder on this machine; pass cwd",
+                        ));
+                    }
+                };
+                (pid.clone(), root)
+            }
         }
         (None, None) => return Err(ApiError::bad_request("project_id or cwd is required")),
     };
@@ -505,7 +549,7 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
     }
 
     let explicit = req.worktree;
-    let want_worktree = explicit.unwrap_or(state.config().sessions.worktree_default);
+    let want_worktree = !is_chats && explicit.unwrap_or(state.config().sessions.worktree_default);
     if !want_worktree {
         return Ok(Prepared {
             branch: git::current_branch(&cwd),
