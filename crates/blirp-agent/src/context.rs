@@ -105,6 +105,47 @@ pub fn format_mid_turn_steer(
     sections.join("\n\n")
 }
 
+/// Frame a completed background subagent notification consistently across all
+/// blirp backends as a system `<task-notification>` update rather than a new
+/// user message.
+pub fn format_subagent_notification_steer(
+    notice: &str,
+    active_prompt: Option<&str>,
+    board: &[BoardItem],
+    interrupted_turn: bool,
+) -> String {
+    let trimmed = notice.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut sections = Vec::new();
+    if interrupted_turn {
+        sections.push(
+            "[Background subagent notification (blirp harness) - your previous step paused at a clean tool boundary to deliver completed background subagent result(s). Incorporate the result(s) below and continue completing every still-pending item from the active request and checklist.]".to_string(),
+        );
+        if let Some(prev) = active_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(format!(
+                "Active request before this update:\n{}",
+                clip_head_tail(prev, 4_000)
+            ));
+        }
+    } else {
+        sections.push(
+            "[Background subagent notification (blirp harness) - incorporate the completed background subagent result(s) below into your active turn and keep every still-pending item from the active request and checklist.]".to_string(),
+        );
+    }
+
+    if let Some(checklist) = render_board_reminder(board) {
+        sections.push(checklist);
+    }
+
+    sections.push(format!(
+        "<task-notification>\n{trimmed}\n</task-notification>"
+    ));
+    sections.join("\n\n")
+}
+
 /// Produce an in-memory microcompacted copy of `messages` for native API calls
 /// without mutating persisted `harness_turns`.
 ///
@@ -519,5 +560,54 @@ mod tests {
             "missing latest activity past seq 40: {md}"
         );
         assert!(md.contains("Finish A and B"), "missing board item: {md}");
+    }
+
+    #[test]
+    fn format_subagent_notification_steer_formats_cleanly() {
+        let board = vec![BoardItem {
+            id: "b1".into(),
+            title: "Merge findings".into(),
+            status: BoardStatus::Pending,
+        }];
+
+        assert_eq!(
+            format_subagent_notification_steer("   \n\t  ", Some("orig"), &board, true),
+            ""
+        );
+
+        let interrupted = format_subagent_notification_steer(
+            "Subagent research finished: found 3 callers.",
+            Some("Audit all callers and update docs"),
+            &board,
+            true,
+        );
+        assert!(interrupted.contains(
+            "[Background subagent notification (blirp harness) - your previous step paused at a clean tool boundary to deliver completed background subagent result(s). Incorporate the result(s) below and continue completing every still-pending item from the active request and checklist.]"
+        ));
+        assert!(
+            interrupted
+                .contains("Active request before this update:\nAudit all callers and update docs")
+        );
+        assert!(interrupted.contains("Merge findings"));
+        assert!(interrupted.ends_with(
+            "<task-notification>\nSubagent research finished: found 3 callers.\n</task-notification>"
+        ));
+        assert!(!interrupted.contains("New message from user:"));
+
+        let live = format_subagent_notification_steer(
+            "  Subagent tests passed.  ",
+            Some("Audit all callers and update docs"),
+            &board,
+            false,
+        );
+        assert!(live.contains(
+            "[Background subagent notification (blirp harness) - incorporate the completed background subagent result(s) below into your active turn and keep every still-pending item from the active request and checklist.]"
+        ));
+        assert!(!live.contains("Active request before this update:"));
+        assert!(live.contains("Merge findings"));
+        assert!(
+            live.ends_with("<task-notification>\nSubagent tests passed.\n</task-notification>")
+        );
+        assert!(!live.contains("New message from user:"));
     }
 }

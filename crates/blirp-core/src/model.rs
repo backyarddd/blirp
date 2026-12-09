@@ -354,6 +354,19 @@ impl Default for PromptQueueMode {
     }
 }
 
+str_enum!(PromptSource {
+    User = "user",
+    Subagent = "subagent",
+    Loop = "loop",
+});
+
+#[allow(clippy::derivable_impls)]
+impl Default for PromptSource {
+    fn default() -> Self {
+        Self::User
+    }
+}
+
 // ---------------------------------------------------------------- rows
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2258,6 +2271,8 @@ pub struct PendingApproval {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<UserQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2310,6 +2325,8 @@ pub enum HarnessEvent {
         turn_seq: Option<i64>,
         text: String,
         attachments: Vec<String>,
+        #[serde(default)]
+        source: PromptSource,
     },
     TurnStarted {
         turn_id: String,
@@ -2857,7 +2874,7 @@ mod tests {
             EngineKind, EffortLevel, PermissionMode, ProviderKind, ProviderAuthSource,
             ToolCategory, OutputStream, RiskLevel, ApprovalDecision, SwitchMode, StopReason,
             SteerCapability, BackgroundShellStatus, BackgroundShellOrigin, EngineCapabilities, BackgroundShell,
-            DiffLineKind, BoardStatus, PromptQueueMode, ModelPricing, ModelSpec, ProviderInfo,
+            DiffLineKind, BoardStatus, PromptQueueMode, PromptSource, ModelPricing, ModelSpec, ProviderInfo,
             McpServerStatus, McpToolInfo, SessionMcpServer, SessionMcpOverview,
             ProvidersOverview, SetProviderSecret, OAuthStartResponse,
             DiffLine, DiffHunk, BoardItem, UserQuestionOption, UserQuestion, PendingApproval, HarnessCheckpoint,

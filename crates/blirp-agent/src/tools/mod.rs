@@ -474,6 +474,7 @@ async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
         risk: RiskLevel::Low,
         created_at: blirp_core::now_ms(),
         questions,
+        session_id: Some(ctx.session_id.clone()),
     };
     let rx = gate.register(approval.clone());
     let _ = ctx.tx.send(HarnessEvent::ApprovalRequested { approval });

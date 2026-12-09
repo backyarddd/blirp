@@ -46,6 +46,7 @@ pub struct AcpStreamState {
     pub active_subagents: HashSet<String>,
     pub has_blirp_mcp: bool,
     pub blirp_mcp_calls: HashSet<String>,
+    pub active_blirp_mcp_calls: HashSet<String>,
     pub child_sid_to_call_id: HashMap<String, String>,
     pub active_bg_tasks: HashMap<String, String>,
     pub pending_subagent_actions: Vec<ExternalSubagentAction>,
@@ -166,6 +167,29 @@ pub fn build_acp_session_request(
     }
 }
 
+/// Select the system directive to attach to an ACP `session/prompt` request.
+///
+/// Fresh sessions (`!loaded_existing`) receive the full `system_prompt` on the
+/// first prompt of the turn; resumed sessions (`loaded_existing`) receive any
+/// incremental `code_mode_delta_prompt` on the first prompt of the turn.
+/// Follow-up steer prompts within the same turn receive `None`.
+fn select_acp_prompt_system_directive<'a>(
+    loaded_existing: bool,
+    is_first_prompt_in_turn: bool,
+    system_prompt: Option<&'a str>,
+    code_mode_delta_prompt: Option<&'a str>,
+) -> Option<&'a str> {
+    if is_first_prompt_in_turn {
+        if !loaded_existing {
+            system_prompt
+        } else {
+            code_mode_delta_prompt
+        }
+    } else {
+        None
+    }
+}
+
 /// Build an ACP `session/prompt` JSON-RPC request frame.
 #[allow(clippy::too_many_arguments)]
 pub fn build_acp_prompt_request(
@@ -230,7 +254,7 @@ fn flush_acp_thinking(turn_id: &str, state: &mut AcpStreamState, events: &mut Ve
     }
 }
 
-fn is_acp_blirp_mcp_spawn(name: &str, has_blirp_mcp: bool) -> bool {
+fn is_acp_blirp_mcp_spawn(name: &str, input_preview: &JsonValue, has_blirp_mcp: bool) -> bool {
     if super::is_blirp_mcp_spawn_tool(name) {
         return true;
     }
@@ -239,7 +263,17 @@ fn is_acp_blirp_mcp_spawn(name: &str, has_blirp_mcp: bool) -> bool {
     }
     let lower = name.trim().to_ascii_lowercase();
     let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
-    stripped == "spawn_agent"
+    if stripped == "spawn_agent" || stripped == "mcp tool spawn_agent" {
+        return true;
+    }
+    input_preview
+        .get("ServerName")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("blirp") || s.eq_ignore_ascii_case("blirp_harness"))
+        && input_preview
+            .get("ToolName")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("spawn_agent"))
 }
 
 fn is_acp_subagent_tool(kind: Option<&str>, name: &str, input_preview: &JsonValue) -> bool {
@@ -320,12 +354,16 @@ pub fn parse_acp_session_update(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let kind_opt = update.get("kind").and_then(JsonValue::as_str);
-            let is_blirp_spawn = is_acp_blirp_mcp_spawn(raw_name, state.has_blirp_mcp);
-            if is_blirp_spawn {
-                state.blirp_mcp_calls.insert(call_id.clone());
-            }
             let (mut name, mut category, input_preview) =
                 normalize_tool_call(raw_name, kind_opt, raw_input);
+            let is_blirp_spawn =
+                is_acp_blirp_mcp_spawn(raw_name, &input_preview, state.has_blirp_mcp);
+            if is_blirp_spawn {
+                state.blirp_mcp_calls.insert(call_id.clone());
+                if !state.finished_tools.contains(&call_id) {
+                    state.active_blirp_mcp_calls.insert(call_id.clone());
+                }
+            }
             if is_blirp_spawn && category == ToolCategory::Agent {
                 category = ToolCategory::Mcp;
                 name = raw_name.trim().to_string();
@@ -416,6 +454,7 @@ pub fn parse_acp_session_update(
                 if state.active_subagents.remove(&call_id) {
                     queue_acp_subagent_finish(&call_id, status, raw_output.as_deref(), state);
                 }
+                state.active_blirp_mcp_calls.remove(&call_id);
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
                     call_id,
@@ -448,12 +487,16 @@ pub fn parse_acp_session_update(
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let kind_opt = update.get("kind").and_then(JsonValue::as_str);
-                let is_blirp_spawn = is_acp_blirp_mcp_spawn(raw_name, state.has_blirp_mcp);
-                if is_blirp_spawn {
-                    state.blirp_mcp_calls.insert(call_id.clone());
-                }
                 let (mut name, mut category, input_preview) =
                     normalize_tool_call(raw_name, kind_opt, raw_input);
+                let is_blirp_spawn =
+                    is_acp_blirp_mcp_spawn(raw_name, &input_preview, state.has_blirp_mcp);
+                if is_blirp_spawn {
+                    state.blirp_mcp_calls.insert(call_id.clone());
+                    if !state.finished_tools.contains(&call_id) {
+                        state.active_blirp_mcp_calls.insert(call_id.clone());
+                    }
+                }
                 if is_blirp_spawn && category == ToolCategory::Agent {
                     category = ToolCategory::Mcp;
                     name = raw_name.trim().to_string();
@@ -513,8 +556,11 @@ pub fn parse_acp_session_update(
                     .get("rawInput")
                     .or_else(|| update.get("input"))
                     .unwrap_or(&JsonValue::Null);
-                if is_acp_blirp_mcp_spawn(name_hint, state.has_blirp_mcp) {
+                if is_acp_blirp_mcp_spawn(name_hint, input_hint, state.has_blirp_mcp) {
                     state.blirp_mcp_calls.insert(call_id.clone());
+                    if !state.finished_tools.contains(&call_id) {
+                        state.active_blirp_mcp_calls.insert(call_id.clone());
+                    }
                 } else if is_acp_subagent_tool(kind_opt, name_hint, input_hint) {
                     state.subagent_calls.insert(call_id.clone());
                     state
@@ -595,6 +641,7 @@ pub fn parse_acp_session_update(
                 if state.active_subagents.remove(&call_id) {
                     queue_acp_subagent_finish(&call_id, status, output.as_deref(), state);
                 }
+                state.active_blirp_mcp_calls.remove(&call_id);
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
                     call_id,
@@ -1008,6 +1055,7 @@ pub fn parse_acp_permission_request(
         risk,
         created_at: blirp_core::now_ms(),
         questions: Vec::new(),
+        session_id: None,
     };
     (pending, options)
 }
@@ -1372,6 +1420,27 @@ fn finalize_open_acp_subagents(state: &mut AcpStreamState, interrupted: bool) {
     flush_acp_external_actions(state);
 }
 
+fn clear_open_acp_tools_on_steer(
+    turn_id: &str,
+    state: &mut AcpStreamState,
+    tx: &UnboundedSender<HarnessEvent>,
+) {
+    let open_tools: Vec<(String, Instant)> = state.tool_starts.drain().collect();
+    for (call_id, started) in open_tools {
+        if state.finished_tools.insert(call_id.clone()) {
+            let _ = tx.send(HarnessEvent::ToolCallFinished {
+                turn_id: turn_id.to_string(),
+                call_id,
+                ok: false,
+                duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                summary: "cancelled".into(),
+            });
+        }
+    }
+    state.active_blirp_mcp_calls.clear();
+    finalize_open_acp_subagents(state, true);
+}
+
 fn extract_acp_tool_output(update: &JsonValue) -> Option<String> {
     if let Some(arr) = update.get("content").and_then(JsonValue::as_array) {
         let mut out = String::new();
@@ -1713,9 +1782,19 @@ enum DrainCancelOutcome {
     Eof,
 }
 
-async fn recv_optional_steer(steer: Option<&RuntimeSteerQueue>) -> RuntimeSteerMessage {
+fn acp_steer_gate(state: &AcpStreamState) -> (bool, bool) {
+    let allow_any_steer =
+        state.active_subagents.is_empty() && state.active_blirp_mcp_calls.is_empty();
+    let allow_system_notice = allow_any_steer && state.tool_starts.is_empty();
+    (allow_any_steer, allow_system_notice)
+}
+
+async fn recv_optional_steer_matching(
+    steer: Option<&RuntimeSteerQueue>,
+    allow_system_notice: bool,
+) -> RuntimeSteerMessage {
     match steer {
-        Some(q) => q.recv().await,
+        Some(q) => q.recv_matching(allow_system_notice).await,
         None => std::future::pending().await,
     }
 }
@@ -1922,17 +2001,15 @@ async fn wait_for_acp_response_with_steer(
     }
 
     loop {
-        // Never interrupt active ACP subagents on mid-turn steer; keep steers buffered
-        // until open subagent calls complete so `session/cancel` doesn't kill them.
-        let steer_for_select = if state.active_subagents.is_empty() {
-            steer
-        } else {
-            None
-        };
+        // Never interrupt active ACP subagents or active blirp MCP spawn calls on mid-turn
+        // steer; also defer SystemNotice steers until all active tools finish so
+        // `session/cancel` only hands off at a clean tool boundary.
+        let (allow_any_steer, allow_system_notice) = acp_steer_gate(state);
+        let steer_for_select = if allow_any_steer { steer } else { None };
         let ev = tokio::select! {
             biased;
             () = cancel.cancelled() => SelectEvent::Cancelled,
-            msg = recv_optional_steer(steer_for_select) => SelectEvent::Steer(msg),
+            msg = recv_optional_steer_matching(steer_for_select, allow_system_notice) => SelectEvent::Steer(msg),
             res = lines.next_line() => {
                 let line = res.map_err(|e| RuntimeError::Protocol(format!("read ACP stdout: {e}")))?;
                 SelectEvent::Line(line)
@@ -1962,11 +2039,28 @@ async fn wait_for_acp_response_with_steer(
                 }
                 return Ok(AcpWaitOutcome::Cancelled);
             }
-            SelectEvent::Steer(steer_msg) => {
-                if let Some(sid) = active_session_id {
-                    send_acp_session_cancel(stdin, sid).await?;
+            SelectEvent::Steer(mut steer_msg) => {
+                if steer_msg.kind == super::SteerKind::SystemNotice
+                    && let Some(q) = steer
+                {
+                    for extra in q.drain_system_notices() {
+                        if !extra.text.trim().is_empty() {
+                            if !steer_msg.text.trim().is_empty() {
+                                steer_msg.text.push_str("\n\n---\n\n");
+                            }
+                            steer_msg.text.push_str(&extra.text);
+                        }
+                    }
                 }
-                match drain_acp_after_cancel(
+                if let Some(sid) = active_session_id
+                    && let Err(e) = send_acp_session_cancel(stdin, sid).await
+                {
+                    if let Some(q) = steer {
+                        q.push_front(steer_msg);
+                    }
+                    return Err(e);
+                }
+                let drain_outcome = match drain_acp_after_cancel(
                     expected_id,
                     active_session_id,
                     turn_id,
@@ -1978,8 +2072,17 @@ async fn wait_for_acp_response_with_steer(
                     suppress_updates,
                     Duration::from_secs(5),
                 )
-                .await?
+                .await
                 {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some(q) = steer {
+                            q.push_front(steer_msg);
+                        }
+                        return Err(e);
+                    }
+                };
+                match drain_outcome {
                     DrainCancelOutcome::GotResponse => {
                         return Ok(AcpWaitOutcome::Steered(steer_msg));
                     }
@@ -1998,6 +2101,9 @@ async fn wait_for_acp_response_with_steer(
                         return Ok(AcpWaitOutcome::Cancelled);
                     }
                     DrainCancelOutcome::Eof => {
+                        if let Some(q) = steer {
+                            q.push_front(steer_msg);
+                        }
                         let detail = collect_exit_detail(child, stderr_task).await;
                         return Err(RuntimeError::Exited(format!(
                             "ACP runtime exited while cancelling request {expected_id} for steer: {detail}"
@@ -2378,15 +2484,17 @@ pub async fn run_turn(
     };
     let mut current_attachments = req.attachments.clone();
     let mut is_first_prompt_in_turn = true;
+    let mut pending_steered: Option<RuntimeSteerMessage> = None;
 
     let prompt_res = loop {
         let prompt_id = next_id;
         next_id += 1;
-        let sys_prompt = if !loaded_existing && is_first_prompt_in_turn {
-            req.system_prompt.as_deref()
-        } else {
-            None
-        };
+        let sys_prompt = select_acp_prompt_system_directive(
+            loaded_existing,
+            is_first_prompt_in_turn,
+            req.system_prompt.as_deref(),
+            req.code_mode_delta_prompt.as_deref(),
+        );
         let prompt_req = build_acp_prompt_request(
             prompt_id,
             &session_id,
@@ -2397,7 +2505,15 @@ pub async fn run_turn(
             &req.session_id,
             &current_attachments,
         );
-        write_json_line(&mut stdin, &prompt_req).await?;
+        let inflight_steered = pending_steered.take();
+        if let Err(err) = write_json_line(&mut stdin, &prompt_req).await {
+            if let Some(msg) = inflight_steered
+                && let Some(q) = req.steer.as_ref()
+            {
+                q.push_front(msg);
+            }
+            return Err(err);
+        }
 
         match wait_for_acp_response_with_steer(
             prompt_id,
@@ -2423,20 +2539,40 @@ pub async fn run_turn(
                         duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
                     });
                 }
+                clear_open_acp_tools_on_steer(&req.turn_id, &mut state, &tx);
+                pending_steered = Some(msg.clone());
                 let board = req
                     .board_reader
                     .as_ref()
                     .map(|reader| reader())
                     .unwrap_or_default();
-                let framed = crate::context::format_mid_turn_steer(
-                    &msg.text,
-                    Some(&accumulated_prompt),
-                    &board,
-                    true,
-                );
+                let framed = match msg.kind {
+                    super::SteerKind::SystemNotice => {
+                        crate::context::format_subagent_notification_steer(
+                            &msg.text,
+                            Some(&accumulated_prompt),
+                            &board,
+                            true,
+                        )
+                    }
+                    super::SteerKind::User => crate::context::format_mid_turn_steer(
+                        &msg.text,
+                        Some(&accumulated_prompt),
+                        &board,
+                        true,
+                    ),
+                };
                 if !msg.text.trim().is_empty() {
-                    accumulated_prompt
-                        .push_str(&format!("\n\nFollow-up update:\n{}", msg.text.trim()));
+                    match msg.kind {
+                        super::SteerKind::SystemNotice => {
+                            accumulated_prompt
+                                .push_str("\n\n[Background subagent result delivered]");
+                        }
+                        super::SteerKind::User => {
+                            accumulated_prompt
+                                .push_str(&format!("\n\nFollow-up update:\n{}", msg.text.trim()));
+                        }
+                    }
                 }
                 current_prompt = if framed.is_empty() { msg.text } else { framed };
                 current_attachments = msg.attachments;
@@ -3497,6 +3633,48 @@ mod tests {
     }
 
     #[test]
+    fn select_acp_prompt_system_directive_injects_code_mode_delta_on_resumed_first_prompt_only() {
+        let full = Some("Full system prompt");
+        let delta = Some("## Code Mode Enabled\nUse code_exec.");
+
+        // Fresh session first prompt uses full system_prompt.
+        assert_eq!(
+            select_acp_prompt_system_directive(false, true, full, delta),
+            full
+        );
+        // Resumed session first prompt uses code_mode_delta_prompt.
+        let resumed_sys = select_acp_prompt_system_directive(true, true, full, delta);
+        assert_eq!(resumed_sys, delta);
+
+        let req = build_acp_prompt_request(
+            9,
+            "sess_resumed",
+            "Inspect Cargo.toml",
+            resumed_sys,
+            Path::new("/repo"),
+            Path::new("/blirp"),
+            "blirp_sess_1",
+            &[],
+        );
+        let blocks = req["params"]["prompt"].as_array().expect("prompt blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0]["text"],
+            "## Code Mode Enabled\nUse code_exec.\n\nInspect Cargo.toml"
+        );
+
+        // Subsequent steer prompts in the same turn always receive None.
+        assert_eq!(
+            select_acp_prompt_system_directive(true, false, full, delta),
+            None
+        );
+        assert_eq!(
+            select_acp_prompt_system_directive(false, false, full, delta),
+            None
+        );
+    }
+
+    #[test]
     fn extract_acp_available_model_ids_reads_model_id_and_id_fields() {
         let res = json!({
             "sessionId": "sess_1",
@@ -3903,5 +4081,214 @@ mod tests {
         assert!(bare_state.active_subagents.is_empty());
         assert!(bare_state.subagent_calls.is_empty());
         assert!(bare_state.pending_subagent_actions.is_empty());
+    }
+
+    #[test]
+    fn acp_blirp_mcp_spawn_matches_antigravity_tool_name() {
+        assert!(is_acp_blirp_mcp_spawn(
+            "MCP Tool spawn_agent",
+            &json!({}),
+            true
+        ));
+        assert!(is_acp_blirp_mcp_spawn(
+            "Run MCP Tool spawn_agent",
+            &json!({}),
+            true
+        ));
+        assert!(is_acp_blirp_mcp_spawn(
+            "custom_mcp_wrapper",
+            &json!({ "ServerName": "blirp", "ToolName": "spawn_agent" }),
+            true
+        ));
+        assert!(is_acp_blirp_mcp_spawn(
+            "custom_mcp_wrapper",
+            &json!({ "ServerName": "blirp_harness", "ToolName": "spawn_agent" }),
+            true
+        ));
+        assert!(!is_acp_blirp_mcp_spawn(
+            "MCP Tool spawn_agent",
+            &json!({}),
+            false
+        ));
+        assert!(!is_acp_blirp_mcp_spawn(
+            "custom_mcp_wrapper",
+            &json!({ "ServerName": "other", "ToolName": "spawn_agent" }),
+            true
+        ));
+
+        let mut state = AcpStreamState {
+            has_blirp_mcp: true,
+            ..AcpStreamState::default()
+        };
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_agy_spawn",
+                    "title": "MCP Tool spawn_agent",
+                    "kind": "execute",
+                    "rawInput": { "ServerName": "blirp", "ToolName": "spawn_agent", "prompt": "Audit" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.blirp_mcp_calls.contains("tc_agy_spawn"));
+        assert!(state.active_blirp_mcp_calls.contains("tc_agy_spawn"));
+        assert!(state.active_subagents.is_empty());
+
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_agy_spawn",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "started" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(!state.active_blirp_mcp_calls.contains("tc_agy_spawn"));
+    }
+
+    #[tokio::test]
+    async fn acp_wait_defers_system_notice_until_active_tool_finishes() {
+        let mut state = AcpStreamState {
+            has_blirp_mcp: true,
+            ..AcpStreamState::default()
+        };
+        let queue = RuntimeSteerQueue::new();
+        queue.push(RuntimeSteerMessage {
+            text: "Subagent done".into(),
+            attachments: Vec::new(),
+            kind: super::super::SteerKind::SystemNotice,
+            already_emitted: true,
+            already_persisted: true,
+        });
+
+        // Start a normal tool call: User steers are allowed, SystemNotice is deferred.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_read",
+                    "title": "Read file",
+                    "kind": "read",
+                    "rawInput": { "path": "Cargo.toml" }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(acp_steer_gate(&state), (true, false));
+
+        let deferred = tokio::time::timeout(
+            Duration::from_millis(30),
+            recv_optional_steer_matching(Some(&queue), acp_steer_gate(&state).1),
+        )
+        .await;
+        assert!(
+            deferred.is_err(),
+            "SystemNotice must be deferred while tool_starts is non-empty"
+        );
+
+        // Start a blirp MCP spawn call: ALL steers are deferred while active.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_mcp_spawn",
+                    "title": "MCP Tool spawn_agent",
+                    "kind": "execute",
+                    "rawInput": { "ServerName": "blirp", "ToolName": "spawn_agent" }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(acp_steer_gate(&state), (false, false));
+
+        // Finish the MCP spawn call; regular tool is still active so SystemNotice stays deferred.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_mcp_spawn",
+                    "status": "completed"
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(acp_steer_gate(&state), (true, false));
+
+        // Finish the regular tool call: gate opens and SystemNotice is delivered immediately.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_read",
+                    "status": "completed"
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(acp_steer_gate(&state), (true, true));
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(1),
+            recv_optional_steer_matching(Some(&queue), acp_steer_gate(&state).1),
+        )
+        .await
+        .expect("SystemNotice should deliver once tools finish");
+        assert_eq!(delivered.kind, super::super::SteerKind::SystemNotice);
+        assert_eq!(delivered.text, "Subagent done");
+    }
+
+    #[test]
+    fn clear_open_acp_tools_on_steer_unblocks_system_notice() {
+        let mut state = AcpStreamState {
+            has_blirp_mcp: true,
+            ..AcpStreamState::default()
+        };
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_slow",
+                    "title": "Run shell",
+                    "kind": "execute",
+                    "rawInput": { "command": "sleep 30" }
+                }
+            }),
+            &mut state,
+        );
+        state
+            .active_blirp_mcp_calls
+            .insert("tc_mcp_in_flight".into());
+        assert_eq!(acp_steer_gate(&state), (false, false));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        clear_open_acp_tools_on_steer("t1", &mut state, &tx);
+
+        assert!(state.tool_starts.is_empty());
+        assert!(state.active_blirp_mcp_calls.is_empty());
+        assert_eq!(acp_steer_gate(&state), (true, true));
+
+        let ev = rx
+            .try_recv()
+            .expect("expected ToolCallFinished event on steer");
+        assert!(matches!(
+            ev,
+            HarnessEvent::ToolCallFinished {
+                turn_id,
+                call_id,
+                ok: false,
+                summary,
+                ..
+            } if turn_id == "t1" && call_id == "tc_slow" && summary == "cancelled"
+        ));
     }
 }

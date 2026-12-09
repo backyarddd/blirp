@@ -19,7 +19,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_CAPTURED_BYTES: usize = 32 * 1024;
 
-fn build_shell_command(command_str: &str, workdir: &Path) -> tokio::process::Command {
+pub(crate) fn build_shell_command(command_str: &str, workdir: &Path) -> tokio::process::Command {
     #[cfg(windows)]
     let std_cmd = {
         if blirp_core::process::which("pwsh").is_some() {

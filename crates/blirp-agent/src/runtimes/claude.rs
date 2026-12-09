@@ -15,7 +15,7 @@ use blirp_core::config::{Config, McpServerConfig, McpTransport};
 use blirp_core::model::{
     ApprovalDecision, BackgroundShellOrigin, BackgroundShellStatus, BoardItem, BoardStatus,
     CustomCommandItem, EffortLevel, HarnessEvent, OutputStream, PendingApproval, PermissionMode,
-    ProviderQuota, SessionStatus, StopReason,
+    PromptSource, ProviderQuota, SessionStatus, StopReason,
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -78,6 +78,8 @@ pub struct ClaudeStreamState {
     pub final_text: String,
     pub streamed_text_in_msg: bool,
     pub streamed_thinking_in_msg: bool,
+    pub saw_stream_event_in_msg: bool,
+    pub seen_assistant_msg_ids: HashSet<String>,
     pub started_tool_calls: HashSet<String>,
     pub tool_input_empty: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
@@ -129,6 +131,9 @@ pub struct ClaudeParsedLine {
     pub control_request: Option<ClaudeControlRequest>,
     /// `Some(Ok(()))` on normal `result` frame, `Some(Err(msg))` on `is_error: true`.
     pub turn_completed: Option<Result<(), String>>,
+    /// `true` when this line begins a new top-level assistant message (as opposed to
+    /// mid-stream chunks of an in-flight message or a final `result` summary line).
+    pub starts_new_assistant_message: bool,
 }
 
 /// Map `PermissionMode` to Claude Code's `--permission-mode` CLI flag value.
@@ -498,6 +503,7 @@ fn record_pending_claude_subagent(
                 turn_seq: Some(0),
                 text: prompt,
                 attachments: Vec::new(),
+                source: PromptSource::User,
             },
         });
     }
@@ -528,6 +534,7 @@ fn ensure_claude_subagent_started(
                     turn_seq: Some(0),
                     text: p.to_string(),
                     attachments: Vec::new(),
+                    source: PromptSource::User,
                 },
             });
         }
@@ -984,6 +991,7 @@ pub fn parse_claude_line(
     let mut shell_actions = Vec::new();
     let mut control_request = None;
     let mut turn_completed = None;
+    let mut starts_new_assistant_message = false;
 
     if let Some(sid) = val
         .get("session_id")
@@ -1015,6 +1023,7 @@ pub fn parse_claude_line(
             shell_actions,
             control_request,
             turn_completed,
+            starts_new_assistant_message: false,
         });
     }
 
@@ -1359,11 +1368,37 @@ pub fn parse_claude_line(
         }
         "stream_event" => {
             if let Some(ev) = val.get("event") {
+                state.saw_stream_event_in_msg = true;
+                if ev.get("type").and_then(JsonValue::as_str) == Some("message_start") {
+                    starts_new_assistant_message = true;
+                    if let Some(mid) = ev
+                        .get("message")
+                        .and_then(|m| m.get("id"))
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        state.seen_assistant_msg_ids.insert(mid.to_string());
+                    }
+                }
                 parse_stream_event(turn_id, ev, state, &mut events, &mut subagent_actions);
             }
         }
         "assistant" => {
             if let Some(message) = val.get("message") {
+                if let Some(mid) = message
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if state.seen_assistant_msg_ids.insert(mid.to_string()) {
+                        starts_new_assistant_message = true;
+                    }
+                } else if !state.saw_stream_event_in_msg
+                    && !state.streamed_text_in_msg
+                    && !state.streamed_thinking_in_msg
+                {
+                    starts_new_assistant_message = true;
+                }
                 parse_assistant_message(
                     turn_id,
                     message,
@@ -1537,6 +1572,7 @@ pub fn parse_claude_line(
         shell_actions,
         control_request,
         turn_completed,
+        starts_new_assistant_message,
     })
 }
 
@@ -1801,6 +1837,7 @@ fn parse_assistant_message(
     // multi-tool turn are processed independently.
     state.streamed_text_in_msg = false;
     state.streamed_thinking_in_msg = false;
+    state.saw_stream_event_in_msg = false;
 
     if let Some(usage) = message.get("usage") {
         let tokens_in = usage
@@ -1949,6 +1986,7 @@ fn parse_control_request(val: &JsonValue) -> ClaudeControlRequest {
                 risk: blirp_core::model::RiskLevel::Low,
                 created_at: blirp_core::now_ms(),
                 questions,
+                session_id: None,
             })
         } else {
             let command_or_path = extract_command_or_path(&input);
@@ -1972,6 +2010,7 @@ fn parse_control_request(val: &JsonValue) -> ClaudeControlRequest {
                 risk,
                 created_at: blirp_core::now_ms(),
                 questions: Vec::new(),
+                session_id: None,
             })
         }
     } else {
@@ -2267,6 +2306,7 @@ pub async fn run_turn(
     write_json_line(&mut stdin, &user_msg).await?;
 
     let mut turn_outcome: Option<Result<(), String>> = None;
+    let mut unacked_steers: Vec<RuntimeSteerMessage> = Vec::new();
 
     while turn_outcome.is_none() {
         let next_line = tokio::select! {
@@ -2286,38 +2326,53 @@ pub async fn run_turn(
                 .await;
             }
             steer_msg = recv_steer(req.steer.as_ref()) => {
+                let mut steer_msg = steer_msg;
+                if steer_msg.kind == super::SteerKind::SystemNotice
+                    && let Some(q) = req.steer.as_ref()
+                {
+                    for extra in q.drain_system_notices() {
+                        if !extra.text.trim().is_empty() {
+                            if !steer_msg.text.trim().is_empty() {
+                                steer_msg.text.push_str("\n\n---\n\n");
+                            }
+                            steer_msg.text.push_str(&extra.text);
+                        }
+                    }
+                }
                 let board = req
                     .board_reader
                     .as_ref()
                     .map(|reader| reader())
                     .unwrap_or_default();
-                let framed = crate::context::format_mid_turn_steer(
-                    &steer_msg.text,
-                    None,
-                    &board,
-                    false,
-                );
-                let steer_text = if framed.is_empty() {
-                    steer_msg.text.as_str()
-                } else {
-                    framed.as_str()
-                };
+                let steer_text = format_claude_steer_text(&steer_msg, &board);
                 let msg = build_claude_user_message(
-                    steer_text,
+                    &steer_text,
                     &req.cwd,
                     &req.blirp_home,
                     &req.session_id,
                     &steer_msg.attachments,
                 );
-                write_json_line(&mut stdin, &msg).await?;
+                if let Err(err) = write_json_line(&mut stdin, &msg).await {
+                    unacked_steers.push(steer_msg);
+                    requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
+                    return Err(err);
+                }
+                unacked_steers.push(steer_msg);
                 continue;
             }
             res = lines.next_line() => {
-                res.map_err(|e| RuntimeError::Protocol(format!("read claude stdout: {e}")))?
+                match res {
+                    Ok(line) => line,
+                    Err(e) => {
+                        requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
+                        return Err(RuntimeError::Protocol(format!("read claude stdout: {e}")));
+                    }
+                }
             }
         };
 
         let Some(line) = next_line else {
+            requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
             dispatch_subagent_actions(
                 req.external_subagent.as_ref(),
                 finalize_open_subagents(&mut state, true),
@@ -2347,6 +2402,9 @@ pub async fn run_turn(
             }
         }
 
+        if !unacked_steers.is_empty() && parsed_line_acks_claude_steer(&parsed) {
+            unacked_steers.clear();
+        }
         for ev in parsed.events {
             let _ = tx.send(ev);
         }
@@ -2380,7 +2438,10 @@ pub async fn run_turn(
                     decision,
                     msg.as_deref(),
                 );
-                write_json_line(&mut stdin, &reply).await?;
+                if let Err(err) = write_json_line(&mut stdin, &reply).await {
+                    requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
+                    return Err(err);
+                }
             } else {
                 let err_reply = json!({
                     "type": "control_response",
@@ -2390,13 +2451,20 @@ pub async fn run_turn(
                         "error": format!("unsupported control_request subtype: {}", ctrl.subtype),
                     }
                 });
-                write_json_line(&mut stdin, &err_reply).await?;
+                if let Err(err) = write_json_line(&mut stdin, &err_reply).await {
+                    requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
+                    return Err(err);
+                }
             }
         }
 
         if parsed.turn_completed.is_some() {
             turn_outcome = parsed.turn_completed;
         }
+    }
+
+    if !unacked_steers.is_empty() {
+        requeue_unacked_steers(req.steer.as_ref(), &mut unacked_steers);
     }
 
     dispatch_subagent_actions(
@@ -2422,6 +2490,40 @@ pub async fn run_turn(
         None => Err(RuntimeError::Exited(
             "claude stream terminated without result".into(),
         )),
+    }
+}
+
+fn format_claude_steer_text(
+    steer_msg: &RuntimeSteerMessage,
+    board: &[blirp_core::model::BoardItem],
+) -> String {
+    let framed = match steer_msg.kind {
+        super::SteerKind::SystemNotice => {
+            crate::context::format_subagent_notification_steer(&steer_msg.text, None, board, false)
+        }
+        super::SteerKind::User => {
+            crate::context::format_mid_turn_steer(&steer_msg.text, None, board, false)
+        }
+    };
+    if framed.is_empty() {
+        steer_msg.text.clone()
+    } else {
+        framed
+    }
+}
+
+fn parsed_line_acks_claude_steer(parsed: &ClaudeParsedLine) -> bool {
+    parsed.turn_completed.is_none() && parsed.starts_new_assistant_message
+}
+
+fn requeue_unacked_steers(
+    steer: Option<&RuntimeSteerQueue>,
+    unacked_steers: &mut Vec<RuntimeSteerMessage>,
+) {
+    if let Some(q) = steer {
+        for m in unacked_steers.drain(..).rev() {
+            q.push_front(m);
+        }
     }
 }
 
@@ -2648,6 +2750,7 @@ mod tests {
             cwd: std::path::PathBuf::from("."),
             prompt: "hi".into(),
             system_prompt: Some("Be concise.".into()),
+            code_mode_delta_prompt: None,
             model_id: Some("claude-opus-4-6".into()),
             effort: EffortLevel::Xhigh,
             permission_mode: PermissionMode::AutoEdit,
@@ -2696,6 +2799,7 @@ mod tests {
             cwd: std::path::PathBuf::from("."),
             prompt: "  /review src/main.rs".into(),
             system_prompt: Some("x".repeat(CLAUDE_INLINE_SYSTEM_PROMPT_MAX_CHARS + 10)),
+            code_mode_delta_prompt: None,
             model_id: Some("claude-sonnet-4-6".into()),
             effort: EffortLevel::Medium,
             permission_mode: PermissionMode::Ask,
@@ -3677,5 +3781,124 @@ mod tests {
             a,
             ExternalShellAction::Finish { id, status: BackgroundShellStatus::Completed, .. } if id == "bash_1"
         )));
+    }
+
+    #[test]
+    fn claude_unacked_steers_requeue_in_fifo_order_and_format_system_notice() {
+        let make = |text: &str, kind: super::super::SteerKind| RuntimeSteerMessage {
+            text: text.into(),
+            attachments: Vec::new(),
+            kind,
+            already_emitted: true,
+            already_persisted: true,
+        };
+
+        let notice = make("Subagent finished", super::super::SteerKind::SystemNotice);
+        let formatted_notice = format_claude_steer_text(&notice, &[]);
+        assert!(formatted_notice.contains("<task-notification>"));
+        assert!(formatted_notice.contains("Subagent finished"));
+        assert!(!formatted_notice.contains("New message from user:"));
+
+        let user = make("Check tests", super::super::SteerKind::User);
+        let formatted_user = format_claude_steer_text(&user, &[]);
+        assert!(formatted_user.contains("New message from user:"));
+        assert!(formatted_user.contains("Check tests"));
+
+        let queue = RuntimeSteerQueue::new();
+        queue.push(make("s3", super::super::SteerKind::User));
+        let mut unacked = vec![
+            make("s1", super::super::SteerKind::SystemNotice),
+            make("s2", super::super::SteerKind::User),
+        ];
+        requeue_unacked_steers(Some(&queue), &mut unacked);
+        assert!(unacked.is_empty());
+
+        let mut popped = Vec::new();
+        while let Some(m) = queue.try_pop() {
+            popped.push(m.text);
+        }
+        assert_eq!(popped, vec!["s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn claude_steer_not_acked_by_mid_stream_text_delta_or_result_line() {
+        let mut state = ClaudeStreamState::default();
+
+        // 1. A top-level stream_event `message_start` begins a new assistant message -> acks.
+        let msg_start = parse_claude_line(
+            "t1",
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","role":"assistant"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(parsed_line_acks_claude_steer(&msg_start));
+
+        // 2. Subsequent mid-stream TextDelta chunk of that same message must NOT ack.
+        let delta = parse_claude_line(
+            "t1",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Still finishing prior reply"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            delta
+                .events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+        );
+        assert!(
+            !parsed_line_acks_claude_steer(&delta),
+            "mid-stream TextDelta must not ack a late steer"
+        );
+
+        // 3. The full `assistant` summary frame for the already-seen `msg_1` must NOT ack.
+        let same_assistant = parse_claude_line(
+            "t1",
+            r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"Still finishing prior reply"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            !parsed_line_acks_claude_steer(&same_assistant),
+            "assistant summary for an already-started message.id must not ack"
+        );
+
+        // 4. A subagent `message_start` (parent_tool_use_id set) must NOT ack parent steer.
+        let sub_start = parse_claude_line(
+            "t1",
+            r#"{"type":"stream_event","parent_tool_use_id":"toolu_sub1","event":{"type":"message_start","message":{"id":"msg_sub","role":"assistant"}}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(!parsed_line_acks_claude_steer(&sub_start));
+
+        // 5. A new `assistant` frame with a fresh `message.id` DOES ack.
+        let new_assistant = parse_claude_line(
+            "t1",
+            r#"{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Handling steer"}]}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(parsed_line_acks_claude_steer(&new_assistant));
+
+        // 6. A `result` line (even when it synthesizes a TextDelta on fresh state) must NOT ack.
+        let mut fresh_state = ClaudeStreamState::default();
+        let result_line = parse_claude_line(
+            "t1",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Final synthesized text"}"#,
+            &mut fresh_state,
+        )
+        .unwrap();
+        assert!(
+            result_line
+                .events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+        );
+        assert!(result_line.turn_completed.is_some());
+        assert!(
+            !parsed_line_acks_claude_steer(&result_line),
+            "result line must never ack an unconsumed steer"
+        );
     }
 }

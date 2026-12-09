@@ -37,6 +37,8 @@ const MAX_RETRY_ATTEMPTS: usize = 3;
 pub struct SteeringMessage {
     pub text: String,
     pub attachments: Vec<String>,
+    pub kind: crate::runtimes::SteerKind,
+    pub already_emitted: bool,
 }
 
 /// Parameters for executing one turn in [`NativeEngine`].
@@ -318,9 +320,43 @@ impl NativeEngine {
                     .unwrap_or_else(PoisonError::into_inner);
                 std::mem::take(&mut *q)
             };
+            let mut coalesced: Vec<SteeringMessage> = Vec::with_capacity(steered.len());
             for s in steered {
-                let framed_text =
-                    crate::context::format_mid_turn_steer(&s.text, None, &board_items, false);
+                if s.kind == crate::runtimes::SteerKind::SystemNotice
+                    && let Some(prev) = coalesced.last_mut()
+                    && prev.kind == crate::runtimes::SteerKind::SystemNotice
+                    && s.attachments.is_empty()
+                    && prev.attachments.is_empty()
+                {
+                    if !s.text.trim().is_empty() {
+                        if !prev.text.trim().is_empty() {
+                            prev.text.push_str("\n\n---\n\n");
+                        }
+                        prev.text.push_str(&s.text);
+                    }
+                    continue;
+                }
+                coalesced.push(s);
+            }
+            for s in coalesced {
+                let framed_text = match s.kind {
+                    crate::runtimes::SteerKind::SystemNotice => {
+                        let framed = crate::context::format_subagent_notification_steer(
+                            &s.text,
+                            None,
+                            &board_items,
+                            false,
+                        );
+                        if framed.is_empty() {
+                            s.text.clone()
+                        } else {
+                            framed
+                        }
+                    }
+                    crate::runtimes::SteerKind::User => {
+                        crate::context::format_mid_turn_steer(&s.text, None, &board_items, false)
+                    }
+                };
                 let steer_msg = self.build_user_message(
                     &params.session_id,
                     &params.cwd,
@@ -1435,6 +1471,7 @@ impl NativeEngine {
                     risk,
                     created_at: blirp_core::now_ms(),
                     questions: Vec::new(),
+                    session_id: Some(params.session_id.clone()),
                 };
                 let rx = gate.register(approval.clone());
                 let _ = tx.send(HarnessEvent::ApprovalRequested { approval });
@@ -1975,6 +2012,8 @@ mod tests {
                             .push(SteeringMessage {
                                 text: "Follow up with the screenshot".into(),
                                 attachments: vec!["uploads/pic.png".into()],
+                                kind: crate::runtimes::SteerKind::User,
+                                already_emitted: false,
                             });
                         concat!(
                             "event: message_start\n",

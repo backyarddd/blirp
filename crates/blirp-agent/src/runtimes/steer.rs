@@ -6,10 +6,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Notify;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SteerKind {
+    #[default]
+    User,
+    SystemNotice,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSteerMessage {
     pub text: String,
     pub attachments: Vec<String>,
+    pub kind: SteerKind,
+    pub already_emitted: bool,
+    pub already_persisted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +71,18 @@ impl RuntimeSteerQueue {
         q.pop_front()
     }
 
+    pub fn try_pop_matching(&self, allow_system_notice: bool) -> Option<RuntimeSteerMessage> {
+        let mut q = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let idx = q
+            .iter()
+            .position(|msg| allow_system_notice || msg.kind == SteerKind::User)?;
+        q.remove(idx)
+    }
+
     pub async fn recv(&self) -> RuntimeSteerMessage {
         loop {
             let notified = self.inner.notify.notified();
@@ -71,6 +93,46 @@ impl RuntimeSteerQueue {
             }
             notified.await;
         }
+    }
+
+    pub async fn recv_matching(&self, allow_system_notice: bool) -> RuntimeSteerMessage {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(msg) = self.try_pop_matching(allow_system_notice) {
+                return msg;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn drain_system_notices(&self) -> Vec<RuntimeSteerMessage> {
+        let mut q = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut notices = Vec::new();
+        let mut remaining = VecDeque::with_capacity(q.len());
+        while let Some(msg) = q.pop_front() {
+            if msg.kind == SteerKind::SystemNotice {
+                notices.push(msg);
+            } else {
+                remaining.push_back(msg);
+            }
+        }
+        *q = remaining;
+        notices
+    }
+
+    pub fn has_pending_system_notice(&self) -> bool {
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|msg| msg.kind == SteerKind::SystemNotice)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -95,6 +157,9 @@ mod tests {
         let msg = RuntimeSteerMessage {
             text: "pivot to tests".into(),
             attachments: vec!["/tmp/a.txt".into()],
+            kind: SteerKind::User,
+            already_emitted: false,
+            already_persisted: false,
         };
         queue.push(msg.clone());
         assert!(!queue.is_empty());
@@ -122,10 +187,83 @@ mod tests {
         let msg = RuntimeSteerMessage {
             text: "stop and summarize".into(),
             attachments: Vec::new(),
+            kind: SteerKind::User,
+            already_emitted: false,
+            already_persisted: false,
         };
         producer.push(msg.clone());
 
         let received = waiter.await.expect("waiter task should succeed");
         assert_eq!(received, msg);
+    }
+
+    #[tokio::test]
+    async fn recv_matching_defers_system_notice_but_delivers_user_steer() {
+        let queue = RuntimeSteerQueue::new();
+        let notice = RuntimeSteerMessage {
+            text: "background subagent done".into(),
+            attachments: Vec::new(),
+            kind: SteerKind::SystemNotice,
+            already_emitted: true,
+            already_persisted: true,
+        };
+        let user = RuntimeSteerMessage {
+            text: "please check auth".into(),
+            attachments: Vec::new(),
+            kind: SteerKind::User,
+            already_emitted: false,
+            already_persisted: false,
+        };
+        queue.push(notice.clone());
+        queue.push(user.clone());
+        assert!(queue.has_pending_system_notice());
+
+        let received_user =
+            tokio::time::timeout(Duration::from_secs(1), queue.recv_matching(false))
+                .await
+                .expect("recv_matching(false) should deliver user steer");
+        assert_eq!(received_user, user);
+        assert!(queue.has_pending_system_notice());
+
+        let received_notice =
+            tokio::time::timeout(Duration::from_secs(1), queue.recv_matching(true))
+                .await
+                .expect("recv_matching(true) should deliver deferred system notice");
+        assert_eq!(received_notice, notice);
+        assert!(!queue.has_pending_system_notice());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn drain_system_notices_preserves_user_order() {
+        let queue = RuntimeSteerQueue::new();
+        let make = |text: &str, kind: SteerKind| RuntimeSteerMessage {
+            text: text.into(),
+            attachments: Vec::new(),
+            kind,
+            already_emitted: false,
+            already_persisted: false,
+        };
+
+        queue.push(make("u1", SteerKind::User));
+        queue.push(make("s1", SteerKind::SystemNotice));
+        queue.push(make("u2", SteerKind::User));
+        queue.push(make("s2", SteerKind::SystemNotice));
+
+        assert!(queue.has_pending_system_notice());
+        let drained: Vec<String> = queue
+            .drain_system_notices()
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(drained, vec!["s1".to_string(), "s2".to_string()]);
+        assert!(!queue.has_pending_system_notice());
+
+        let mut remaining = Vec::new();
+        while let Some(msg) = queue.try_pop() {
+            assert_eq!(msg.kind, SteerKind::User);
+            remaining.push(msg.text);
+        }
+        assert_eq!(remaining, vec!["u1".to_string(), "u2".to_string()]);
     }
 }

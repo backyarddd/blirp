@@ -95,6 +95,21 @@
     return Number.isFinite(n) && n > 0 ? n : null;
   }
 
+  function parseSubagentNotice(text: string): { header: string; body: string } {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { header: 'Background subagent finished', body: '' };
+    }
+    const nl = trimmed.indexOf('\n');
+    const firstLine = (nl === -1 ? trimmed : trimmed.slice(0, nl)).trim();
+    const rest = nl === -1 ? '' : trimmed.slice(nl + 1).trim();
+    const cleanedHeader = firstLine.replace(/^\[/, '').replace(/\]$/, '').trim();
+    return {
+      header: cleanedHeader || 'Background subagent finished',
+      body: rest || (cleanedHeader ? '' : trimmed),
+    };
+  }
+
   function onAssistantClick(e: MouseEvent): void {
     const target = e.target as HTMLElement | null;
     const fileLink = target?.closest<HTMLAnchorElement>('a.md-file-link[data-file-path]');
@@ -208,7 +223,7 @@
             hiddenSpawnCallIds.has(it.callId)) ||
             (it.ok !== false &&
               stream.subagents.length > 0 &&
-              isBlirpMcpSpawnTool(it.name, it.category)))
+              isBlirpMcpSpawnTool(it.name, it.category, it.inputPreview)))
         ),
     );
     if (verbose) return raw.map((item) => ({ kind: 'item', item }));
@@ -828,6 +843,19 @@
               <div class="parent-prompt-lbl mono">Prompt from parent</div>
               <div class="parent-prompt-body">{u.text}</div>
             </div>
+          {:else if u.source === 'subagent'}
+            {@const notice = parseSubagentNotice(u.text)}
+            <details class="subagent-notice">
+              <summary class="subagent-notice-summary">
+                <span class="subagent-notice-badge mono">Subagent</span>
+                <span class="subagent-notice-header ellipsis" title={notice.header}>{notice.header}</span>
+                <span class="spacer"></span>
+                <span class="ts mono faint">{formatTime(u.ts)}</span>
+              </summary>
+              {#if notice.body}
+                <div class="subagent-notice-body">{notice.body}</div>
+              {/if}
+            </details>
           {:else}
           {@const segments = parseInlineImageTokens(u.text, u.attachments)}
           <div class="user-prompt">
@@ -1554,6 +1582,63 @@
     font-size: 13.5px;
     line-height: 1.55;
     color: var(--text-2);
+  }
+
+  .subagent-notice {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .subagent-notice-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--panel-2);
+    font-size: 12px;
+    color: var(--text-2);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    min-width: 0;
+  }
+  .subagent-notice-summary::-webkit-details-marker {
+    display: none;
+  }
+  .subagent-notice-summary:hover {
+    color: var(--text);
+  }
+  .subagent-notice-badge {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--text-3);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    flex: none;
+  }
+  .subagent-notice-header {
+    font-weight: 500;
+    color: var(--text-2);
+    min-width: 0;
+  }
+  .subagent-notice-summary .ts {
+    padding-top: 0;
+  }
+  .subagent-notice-body {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-2);
+    max-height: 280px;
+    overflow: auto;
   }
 
   .waiting-agents {

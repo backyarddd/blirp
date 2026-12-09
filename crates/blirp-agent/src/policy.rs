@@ -530,6 +530,18 @@ impl ApprovalGate {
         list
     }
 
+    /// Snapshot currently pending approvals belonging to `session_id`, oldest first.
+    pub fn pending_approvals_for_session(&self, session_id: &str) -> Vec<PendingApproval> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut list: Vec<PendingApproval> = guard
+            .values()
+            .filter(|(a, _)| a.session_id.as_deref() == Some(session_id))
+            .map(|(a, _)| a.clone())
+            .collect();
+        list.sort_by_key(|a| a.created_at);
+        list
+    }
+
     /// Resolve a pending approval by `request_id`. Returns `true` if found.
     pub fn resolve(
         &self,
@@ -557,6 +569,25 @@ impl ApprovalGate {
         };
         for (_, (_, tx)) in drained {
             let _ = tx.send((ApprovalDecision::Deny, Some("Session cancelled".into())));
+        }
+    }
+
+    /// Deny and release only pending approvals belonging to `session_id`.
+    pub fn cancel_for_session(&self, session_id: &str) {
+        let removed: Vec<ApprovalSender> = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let matching_ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, (a, _))| a.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            matching_ids
+                .into_iter()
+                .filter_map(|id| guard.remove(&id).map(|(_, tx)| tx))
+                .collect()
+        };
+        for tx in removed {
+            let _ = tx.send((ApprovalDecision::Deny, Some("Turn cancelled".into())));
         }
     }
 }
@@ -776,6 +807,7 @@ mod tests {
             risk: RiskLevel::High,
             created_at: 100,
             questions: Vec::new(),
+            session_id: None,
         });
         let rx2 = gate.register(PendingApproval {
             request_id: "r2".into(),
@@ -786,6 +818,7 @@ mod tests {
             risk: RiskLevel::Medium,
             created_at: 200,
             questions: Vec::new(),
+            session_id: None,
         });
         assert_eq!(gate.pending_approvals().len(), 2);
         assert!(gate.resolve("r1", ApprovalDecision::AllowOnce, None));
@@ -1050,5 +1083,55 @@ mod tests {
         ));
         assert!(!matches_rule("edit:**/.env", "write_file", Some("foo.env")));
         assert!(matches_rule("edit:**/.env", "write_file", Some("sub/.env")));
+    }
+
+    #[test]
+    fn approval_gate_cancel_for_session_preserves_other_sessions() {
+        let gate = ApprovalGate::new();
+        let make = |id: &str, created_at: i64, session_id: Option<&str>| PendingApproval {
+            request_id: id.into(),
+            call_id: format!("c-{id}"),
+            tool: "run_shell".into(),
+            summary: format!("approve {id}"),
+            command_or_path: None,
+            risk: RiskLevel::Medium,
+            created_at,
+            questions: Vec::new(),
+            session_id: session_id.map(str::to_string),
+        };
+
+        let rx_parent = gate.register(make("r-parent", 100, Some("parent")));
+        let rx_child = gate.register(make("r-child", 200, Some("child")));
+        let rx_unscoped = gate.register(make("r-none", 300, None));
+
+        let parent_pending = gate.pending_approvals_for_session("parent");
+        assert_eq!(parent_pending.len(), 1);
+        assert_eq!(parent_pending[0].request_id, "r-parent");
+
+        let child_pending = gate.pending_approvals_for_session("child");
+        assert_eq!(child_pending.len(), 1);
+        assert_eq!(child_pending[0].request_id, "r-child");
+
+        gate.cancel_for_session("parent");
+
+        assert_eq!(
+            rx_parent.blocking_recv().unwrap(),
+            (ApprovalDecision::Deny, Some("Turn cancelled".into()))
+        );
+        assert!(gate.pending_approvals_for_session("parent").is_empty());
+        assert_eq!(gate.pending_approvals_for_session("child").len(), 1);
+        assert_eq!(gate.pending_approvals().len(), 2);
+
+        assert!(gate.resolve("r-child", ApprovalDecision::AllowOnce, None));
+        assert_eq!(
+            rx_child.blocking_recv().unwrap(),
+            (ApprovalDecision::AllowOnce, None)
+        );
+        assert!(gate.resolve("r-none", ApprovalDecision::AllowSession, None));
+        assert_eq!(
+            rx_unscoped.blocking_recv().unwrap(),
+            (ApprovalDecision::AllowSession, None)
+        );
+        assert!(gate.pending_approvals().is_empty());
     }
 }

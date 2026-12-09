@@ -257,6 +257,7 @@ pub fn parse_codex_approval_request(
         risk,
         created_at: blirp_core::now_ms(),
         questions: Vec::new(),
+        session_id: None,
     }
 }
 
@@ -828,14 +829,17 @@ pub fn parse_codex_notification(
                             chunk: out_text.to_string(),
                         });
                     } else if item_type.contains("mcp")
-                        && !ok
-                        && let Some(ref err_text) = mcp_content_text
+                        && let Some(ref mcp_text) = mcp_content_text
                     {
                         events.push(HarnessEvent::ToolOutputDelta {
                             turn_id: turn_id.to_string(),
                             call_id: call_id.clone(),
-                            stream: OutputStream::Stderr,
-                            chunk: err_text.clone(),
+                            stream: if ok {
+                                OutputStream::Stdout
+                            } else {
+                                OutputStream::Stderr
+                            },
+                            chunk: mcp_text.clone(),
                         });
                     }
 
@@ -1818,7 +1822,7 @@ pub async fn run_turn(
     let mut pending_steer: Option<(u64, RuntimeSteerMessage)> = None;
     let mut fallback_steer: Option<RuntimeSteerMessage> = None;
     let mut fallback_deadline: Option<tokio::time::Instant> = None;
-    let mut pending_fallback_start: Option<u64> = None;
+    let mut pending_fallback_start: Option<(u64, RuntimeSteerMessage)> = None;
     let mut ignored_turn_ids: HashSet<String> = HashSet::new();
 
     // 5. Stream notifications, steering messages, and server-to-client approval requests until turn finishes.
@@ -1851,23 +1855,13 @@ pub async fn run_turn(
                         .as_ref()
                         .map(|reader| reader())
                         .unwrap_or_default();
-                    let framed = crate::context::format_mid_turn_steer(
-                        &steer_msg.text,
+                    let start_text = format_codex_steer_text(
+                        &steer_msg,
                         Some(&accumulated_prompt),
                         &board,
                         true,
                     );
-                    if !steer_msg.text.trim().is_empty() {
-                        accumulated_prompt.push_str(&format!(
-                            "\n\nFollow-up update:\n{}",
-                            steer_msg.text.trim()
-                        ));
-                    }
-                    let start_text = if framed.is_empty() {
-                        steer_msg.text.as_str()
-                    } else {
-                        framed.as_str()
-                    };
+                    append_codex_accumulated_prompt(&mut accumulated_prompt, &steer_msg);
                     let start_id = next_rpc_id;
                     next_rpc_id += 1;
                     state.streamed_text = false;
@@ -1875,31 +1869,39 @@ pub async fn run_turn(
                         start_id,
                         &thread_id,
                         &req,
-                        start_text,
+                        &start_text,
                         &steer_msg.attachments,
                     );
-                    write_json_line(&mut stdin, &start_req).await?;
-                    pending_fallback_start = Some(start_id);
+                    if let Err(err) = write_json_line(&mut stdin, &start_req).await {
+                        if let Some(q) = req.steer.as_ref() {
+                            q.push_front(steer_msg);
+                        }
+                        return Err(err);
+                    }
+                    pending_fallback_start = Some((start_id, steer_msg));
                 }
                 continue;
             }
             steer_msg = recv_steer(req.steer.as_ref()), if pending_steer.is_none() && fallback_steer.is_none() && pending_fallback_start.is_none() => {
+                let mut steer_msg = steer_msg;
+                if steer_msg.kind == super::SteerKind::SystemNotice
+                    && let Some(q) = req.steer.as_ref()
+                {
+                    for extra in q.drain_system_notices() {
+                        if !extra.text.trim().is_empty() {
+                            if !steer_msg.text.trim().is_empty() {
+                                steer_msg.text.push_str("\n\n---\n\n");
+                            }
+                            steer_msg.text.push_str(&extra.text);
+                        }
+                    }
+                }
                 let board = req
                     .board_reader
                     .as_ref()
                     .map(|reader| reader())
                     .unwrap_or_default();
-                let framed = crate::context::format_mid_turn_steer(
-                    &steer_msg.text,
-                    None,
-                    &board,
-                    false,
-                );
-                let steer_input_text = if framed.is_empty() {
-                    steer_msg.text.as_str()
-                } else {
-                    framed.as_str()
-                };
+                let steer_input_text = format_codex_steer_text(&steer_msg, None, &board, false);
                 let steer_id = next_rpc_id;
                 next_rpc_id += 1;
                 let mut params = serde_json::Map::new();
@@ -1910,7 +1912,7 @@ pub async fn run_turn(
                 params.insert(
                     "input".to_string(),
                     build_codex_turn_input(
-                        steer_input_text,
+                        &steer_input_text,
                         &req.cwd,
                         &req.blirp_home,
                         &req.session_id,
@@ -1923,16 +1925,38 @@ pub async fn run_turn(
                     "method": "turn/steer",
                     "params": JsonValue::Object(params),
                 });
-                write_json_line(&mut stdin, &steer_req).await?;
+                if let Err(err) = write_json_line(&mut stdin, &steer_req).await {
+                    if let Some(q) = req.steer.as_ref() {
+                        q.push_front(steer_msg);
+                    }
+                    return Err(err);
+                }
                 pending_steer = Some((steer_id, steer_msg));
                 continue;
             }
             line_res = lines.next_line() => {
-                line_res.map_err(|e| RuntimeError::Protocol(format!("read codex stdout: {e}")))?
+                match line_res {
+                    Ok(line) => line,
+                    Err(e) => {
+                        requeue_codex_inflight_steer(
+                            req.steer.as_ref(),
+                            &mut pending_steer,
+                            &mut fallback_steer,
+                            &mut pending_fallback_start,
+                        );
+                        return Err(RuntimeError::Protocol(format!("read codex stdout: {e}")));
+                    }
+                }
             }
         };
 
         let Some(line) = next_line else {
+            requeue_codex_inflight_steer(
+                req.steer.as_ref(),
+                &mut pending_steer,
+                &mut fallback_steer,
+                &mut pending_fallback_start,
+            );
             let detail = collect_exit_detail(&mut child, &mut stderr_task).await;
             return Err(RuntimeError::Exited(format!(
                 "codex app-server exited before turn completion: {detail}"
@@ -1972,6 +1996,12 @@ pub async fn run_turn(
                     )
                     .await;
                 }
+                requeue_codex_inflight_steer(
+                    req.steer.as_ref(),
+                    &mut pending_steer,
+                    &mut fallback_steer,
+                    &mut pending_fallback_start,
+                );
                 return Err(err);
             }
             continue;
@@ -2017,21 +2047,13 @@ pub async fn run_turn(
                         .as_ref()
                         .map(|reader| reader())
                         .unwrap_or_default();
-                    let framed = crate::context::format_mid_turn_steer(
-                        &steer_msg.text,
+                    let start_text = format_codex_steer_text(
+                        &steer_msg,
                         Some(&accumulated_prompt),
                         &board,
                         is_expected_interrupt,
                     );
-                    if !steer_msg.text.trim().is_empty() {
-                        accumulated_prompt
-                            .push_str(&format!("\n\nFollow-up update:\n{}", steer_msg.text.trim()));
-                    }
-                    let start_text = if framed.is_empty() {
-                        steer_msg.text.as_str()
-                    } else {
-                        framed.as_str()
-                    };
+                    append_codex_accumulated_prompt(&mut accumulated_prompt, &steer_msg);
                     let start_id = next_rpc_id;
                     next_rpc_id += 1;
                     state.streamed_text = false;
@@ -2039,11 +2061,16 @@ pub async fn run_turn(
                         start_id,
                         &thread_id,
                         &req,
-                        start_text,
+                        &start_text,
                         &steer_msg.attachments,
                     );
-                    write_json_line(&mut stdin, &start_req).await?;
-                    pending_fallback_start = Some(start_id);
+                    if let Err(err) = write_json_line(&mut stdin, &start_req).await {
+                        if let Some(q) = req.steer.as_ref() {
+                            q.push_front(steer_msg);
+                        }
+                        return Err(err);
+                    }
+                    pending_fallback_start = Some((start_id, steer_msg));
                     turn_outcome = None;
                 } else if !is_ignored {
                     turn_outcome = parsed.turn_completed;
@@ -2070,17 +2097,17 @@ pub async fn run_turn(
                             "method": "turn/interrupt",
                             "params": JsonValue::Object(int_params),
                         });
-                        write_json_line(&mut stdin, &interrupt_req).await?;
+                        if let Err(err) = write_json_line(&mut stdin, &interrupt_req).await {
+                            if let Some(q) = req.steer.as_ref() {
+                                q.push_front(steer_msg);
+                            }
+                            return Err(err);
+                        }
                         fallback_steer = Some(steer_msg);
                         fallback_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_secs(2));
                     } else {
-                        if !steer_msg.text.trim().is_empty() {
-                            accumulated_prompt.push_str(&format!(
-                                "\n\nFollow-up update:\n{}",
-                                steer_msg.text.trim()
-                            ));
-                        }
+                        append_codex_accumulated_prompt(&mut accumulated_prompt, &steer_msg);
                         if let Some(res) = msg.get("result")
                             && let Some(tid) = extract_turn_id(res)
                         {
@@ -2088,9 +2115,15 @@ pub async fn run_turn(
                         }
                     }
                 }
-            } else if pending_fallback_start == Some(resp_id) {
-                pending_fallback_start = None;
+            } else if pending_fallback_start
+                .as_ref()
+                .is_some_and(|(id, _)| *id == resp_id)
+            {
+                let fallback_msg = pending_fallback_start.take().map(|(_, m)| m);
                 if let Some(err) = msg.get("error").filter(|e| !e.is_null()) {
+                    if let (Some(q), Some(m)) = (req.steer.as_ref(), fallback_msg) {
+                        q.push_front(m);
+                    }
                     return Err(RuntimeError::Protocol(format!(
                         "codex fallback turn/start failed: {}",
                         rpc_error_message(err)
@@ -2128,6 +2161,69 @@ pub async fn run_turn(
         None => Err(RuntimeError::Exited(
             "codex stream terminated without completion".into(),
         )),
+    }
+}
+
+fn format_codex_steer_text(
+    steer_msg: &RuntimeSteerMessage,
+    active_prompt: Option<&str>,
+    board: &[blirp_core::model::BoardItem],
+    interrupted_turn: bool,
+) -> String {
+    let framed = match steer_msg.kind {
+        super::SteerKind::SystemNotice => crate::context::format_subagent_notification_steer(
+            &steer_msg.text,
+            active_prompt,
+            board,
+            interrupted_turn,
+        ),
+        super::SteerKind::User => crate::context::format_mid_turn_steer(
+            &steer_msg.text,
+            active_prompt,
+            board,
+            interrupted_turn,
+        ),
+    };
+    if framed.is_empty() {
+        steer_msg.text.clone()
+    } else {
+        framed
+    }
+}
+
+fn append_codex_accumulated_prompt(
+    accumulated_prompt: &mut String,
+    steer_msg: &RuntimeSteerMessage,
+) {
+    if !steer_msg.text.trim().is_empty() {
+        match steer_msg.kind {
+            super::SteerKind::SystemNotice => {
+                accumulated_prompt.push_str("\n\n[Background subagent result delivered]");
+            }
+            super::SteerKind::User => {
+                accumulated_prompt
+                    .push_str(&format!("\n\nFollow-up update:\n{}", steer_msg.text.trim()));
+            }
+        }
+    }
+}
+
+fn requeue_codex_inflight_steer(
+    steer: Option<&RuntimeSteerQueue>,
+    pending_steer: &mut Option<(u64, RuntimeSteerMessage)>,
+    fallback_steer: &mut Option<RuntimeSteerMessage>,
+    pending_fallback_start: &mut Option<(u64, RuntimeSteerMessage)>,
+) {
+    if let Some(q) = steer {
+        if let Some((_, msg)) = pending_fallback_start.take() {
+            q.push_front(msg);
+        }
+        if let Some(msg) = fallback_steer.take() {
+            q.push_front(msg);
+        }
+        if let Some((_, msg)) = pending_steer.take() {
+            q.push_front(msg);
+        }
     }
 }
 
@@ -3383,5 +3479,103 @@ mod tests {
             HarnessEvent::ToolCallFinished { ok: false, summary, .. }
                 if summary.contains("bad args")
         )));
+    }
+
+    #[test]
+    fn parse_codex_mcp_tool_call_emits_stdout_delta_on_success() {
+        let mut state = CodexStreamState::default();
+        let _ = parse_codex_notification(
+            "t_mcp_ok",
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "mcp_ok_1",
+                    "type": "mcpToolCall",
+                    "server": "blirp",
+                    "tool": "code_exec",
+                    "arguments": { "code": "1 + 1" }
+                }
+            }),
+            &mut state,
+        );
+
+        let completed = parse_codex_notification(
+            "t_mcp_ok",
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "mcp_ok_1",
+                    "type": "mcpToolCall",
+                    "server": "blirp",
+                    "tool": "code_exec",
+                    "status": "completed",
+                    "result": {
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "2" }]
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(completed.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolOutputDelta {
+                stream: OutputStream::Stdout,
+                chunk,
+                ..
+            } if chunk == "2"
+        )));
+        assert!(completed.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolCallFinished { ok: true, summary, .. }
+                if summary.contains('2')
+        )));
+    }
+
+    #[test]
+    fn codex_formats_system_notice_and_requeues_inflight_steers() {
+        let make = |text: &str, kind: super::super::SteerKind| RuntimeSteerMessage {
+            text: text.into(),
+            attachments: Vec::new(),
+            kind,
+            already_emitted: true,
+            already_persisted: true,
+        };
+
+        let notice = make("Subagent audit done", super::super::SteerKind::SystemNotice);
+        let formatted_notice = format_codex_steer_text(&notice, Some("Main goal"), &[], true);
+        assert!(formatted_notice.contains("<task-notification>"));
+        assert!(formatted_notice.contains("Subagent audit done"));
+        assert!(formatted_notice.contains("Main goal"));
+
+        let user = make("Also check docs", super::super::SteerKind::User);
+        let formatted_user = format_codex_steer_text(&user, None, &[], false);
+        assert!(formatted_user.contains("New message from user:"));
+        assert!(formatted_user.contains("Also check docs"));
+
+        let queue = RuntimeSteerQueue::new();
+        queue.push(make("later", super::super::SteerKind::User));
+        let mut pending_steer = Some((1, make("inflight", super::super::SteerKind::SystemNotice)));
+        let mut fallback_steer = None;
+        let mut pending_fallback_start = None;
+        requeue_codex_inflight_steer(
+            Some(&queue),
+            &mut pending_steer,
+            &mut fallback_steer,
+            &mut pending_fallback_start,
+        );
+        assert!(pending_steer.is_none());
+        assert_eq!(queue.try_pop().unwrap().text, "inflight");
+        assert_eq!(queue.try_pop().unwrap().text, "later");
+
+        let mut pending_fallback_start = Some((2, make("fallback", super::super::SteerKind::User)));
+        requeue_codex_inflight_steer(
+            Some(&queue),
+            &mut pending_steer,
+            &mut fallback_steer,
+            &mut pending_fallback_start,
+        );
+        assert!(pending_fallback_start.is_none());
+        assert_eq!(queue.try_pop().unwrap().text, "fallback");
     }
 }

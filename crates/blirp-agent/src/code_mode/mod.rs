@@ -19,7 +19,7 @@ use crate::ir::ToolSpec;
 use blirp_core::process;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -898,6 +898,112 @@ pub struct CodeModeHostConfig {
     pub register_bg_shell_cancel: Option<crate::tools::BackgroundShellRegistrar>,
 }
 
+async fn run_code_mode_shell(
+    cmd_str: &str,
+    run_cwd: &Path,
+    cancel: &CancellationToken,
+    started: Instant,
+) -> HostToolReply {
+    let mut cmd = crate::tools::shell::build_shell_command(cmd_str, run_cwd);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return HostToolReply::err(
+                format!("failed to run shell command: {e}"),
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
+
+    #[cfg(windows)]
+    let tree = match child.raw_handle() {
+        Some(handle) => blirp_core::proc_tree::ProcessTree::for_process_handle(handle),
+        None => blirp_core::proc_tree::ProcessTree::none(),
+    };
+    #[cfg(unix)]
+    let tree = match child.id() {
+        Some(pid) => blirp_core::proc_tree::ProcessTree::for_process_group(pid),
+        None => blirp_core::proc_tree::ProcessTree::none(),
+    };
+    #[cfg(not(any(windows, unix)))]
+    let tree = blirp_core::proc_tree::ProcessTree::none();
+
+    let stdout_task = child.stdout.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut reader| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
+    let wait_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            tree.force_kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            return HostToolReply::err("cancelled", started.elapsed().as_millis() as u64);
+        }
+        status = child.wait() => status,
+    };
+
+    let stdout_bytes = match stdout_task {
+        Some(t) => tokio::time::timeout(std::time::Duration::from_secs(2), t)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr_bytes = match stderr_task {
+        Some(t) => tokio::time::timeout(std::time::Duration::from_secs(2), t)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let ms = started.elapsed().as_millis() as u64;
+    match wait_res {
+        Ok(status) => {
+            let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+            let exit_code = status.code().unwrap_or(-1);
+            let raw_bytes = stdout.len() + stderr.len();
+            let val = json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                "exitCode": exit_code,
+            });
+            if exit_code == 0 {
+                HostToolReply::ok(val, raw_bytes, ms)
+            } else {
+                HostToolReply {
+                    ok: false,
+                    value: val,
+                    error: Some(format!("command exited with code {exit_code}")),
+                    raw_bytes,
+                    duration_ms: ms,
+                }
+            }
+        }
+        Err(e) => HostToolReply::err(format!("failed to run shell command: {e}"), ms),
+    }
+}
+
 /// Build the unified [`CodeModeHost`] callback shared by `NativeEngine` and
 /// `BlirpMcpServer` runtime turns.
 pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
@@ -1058,6 +1164,7 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                         risk,
                         created_at: blirp_core::now_ms(),
                         questions: Vec::new(),
+                        session_id: Some(cfg.session_id.clone()),
                     };
                     let rx = cfg.gate.register(approval.clone());
                     let _ = cfg
@@ -1146,48 +1253,7 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                     .and_then(JsonValue::as_str)
                     .and_then(|d| resolve_workspace_path(&cfg.cwd, d).ok())
                     .unwrap_or_else(|| cfg.cwd.clone());
-                let shell_res = tokio::task::spawn_blocking(move || {
-                    let mut c = if cfg!(windows) {
-                        let mut p = process::command("cmd");
-                        p.args(["/C", &cmd_str]);
-                        p
-                    } else {
-                        let mut p = process::command("sh");
-                        p.args(["-c", &cmd_str]);
-                        p
-                    };
-                    c.current_dir(&run_cwd).output()
-                })
-                .await;
-                let ms = started.elapsed().as_millis() as u64;
-                return match shell_res {
-                    Ok(Ok(output)) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                        let exit_code = output.status.code().unwrap_or(-1);
-                        let raw_bytes = stdout.len() + stderr.len();
-                        let val = json!({
-                            "stdout": stdout,
-                            "stderr": stderr,
-                            "exitCode": exit_code,
-                        });
-                        if exit_code == 0 {
-                            HostToolReply::ok(val, raw_bytes, ms)
-                        } else {
-                            HostToolReply {
-                                ok: false,
-                                value: val,
-                                error: Some(format!("command exited with code {exit_code}")),
-                                raw_bytes,
-                                duration_ms: ms,
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        HostToolReply::err(format!("failed to run shell command: {e}"), ms)
-                    }
-                    Err(e) => HostToolReply::err(format!("shell task failed: {e}"), ms),
-                };
+                return run_code_mode_shell(&cmd_str, &run_cwd, &cfg.cancel, started).await;
             }
 
             // 7. Execute via ToolRegistry (emits real FileDiff + rewind checkpoints!)
@@ -1291,6 +1357,70 @@ const hasRequire = typeof require !== 'undefined';
         assert_eq!(v2["savedTag"], json!("persisted-42"));
         assert_eq!(v2["hasProcess"], json!(false));
         assert_eq!(v2["hasRequire"], json!(false));
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn code_mode_shell_handles_quoted_arguments_with_spaces_cross_platform() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let sub = cwd.join("dir with spaces");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_with_spaces = sub.join("my file.txt");
+        std::fs::write(&file_with_spaces, "quoted ok").unwrap();
+
+        let runtime = CodeModeRuntime::new();
+        let cwd_c = cwd.clone();
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
+        let host: CodeModeHost = Arc::new(move |tool, args| {
+            let cwd = cwd_c.clone();
+            let cancel = cancel_c.clone();
+            Box::pin(async move {
+                let started = Instant::now();
+                if tool == "run_shell" {
+                    let cmd_str = args
+                        .get("command")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let run_cwd = args
+                        .get("cwd")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|d| resolve_workspace_path(&cwd, d).ok())
+                        .unwrap_or_else(|| cwd.clone());
+                    return run_code_mode_shell(&cmd_str, &run_cwd, &cancel, started).await;
+                }
+                HostToolReply::err(format!("unexpected tool: {tool}"), 0)
+            })
+        });
+
+        let out = runtime
+            .eval(
+                r#"
+const arg = "hello world $literal";
+const echoed = (await $`echo ${arg}`.text()).trim();
+const pathArg = "dir with spaces/my file.txt";
+const pathEcho = (await $`echo ${pathArg}`.text()).trim();
+const metaArg = "a,b%c@d";
+const metaEcho = (await $`echo ${metaArg}`.text()).trim();
+({ echoed, pathEcho, metaEcho })
+"#,
+                Some("Test quoted shell args"),
+                Some(15_000),
+                host,
+                cancel,
+            )
+            .await;
+        assert!(out.ok, "shell eval failed: {}", out.text);
+        let v: JsonValue = serde_json::from_str(&out.text).expect("json result");
+        assert_eq!(v["echoed"], json!("hello world $literal"));
+        assert_eq!(v["pathEcho"], json!("dir with spaces/my file.txt"));
+        assert_eq!(v["metaEcho"], json!("a,b%c@d"));
 
         runtime.reset().await;
     }

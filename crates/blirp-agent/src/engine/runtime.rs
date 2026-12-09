@@ -34,6 +34,7 @@ pub struct RuntimeTurnParams {
     pub permission_mode: PermissionMode,
     pub prompt: String,
     pub system_prompt: Option<String>,
+    pub code_mode_delta_prompt: Option<String>,
     pub external_session_id: Option<String>,
     pub extra_env: Vec<(String, String)>,
     pub attachments: Vec<String>,
@@ -42,6 +43,8 @@ pub struct RuntimeTurnParams {
     pub external_subagent: Option<crate::runtimes::ExternalSubagentCallback>,
     pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
     pub extra_mcp_servers: Vec<blirp_core::config::McpServerConfig>,
+    pub skip_user_persist: bool,
+    pub code_mode_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,24 +100,26 @@ impl RuntimeEngine {
             .map(|sess| crate::context::build_handoff_markdown(&self.store, &sess));
 
         let segment_id = blirp_core::new_id();
-        let user_turn_seq = self.persist_canonical_turn(
-            &params.session_id,
-            &segment_id,
-            &params.provider_id,
-            &params.model_id,
-            "user",
-            &CanonicalMessage::user_text(&params.prompt),
-        );
-        self.persist_event(
-            &params.session_id,
-            EventKind::User,
-            &params.prompt,
-            Some(json!({
-                "turn_id": params.turn_id,
-                "turn_seq": user_turn_seq,
-                "attachments": params.attachments,
-            })),
-        );
+        if !params.skip_user_persist {
+            let user_turn_seq = self.persist_canonical_turn(
+                &params.session_id,
+                &segment_id,
+                &params.provider_id,
+                &params.model_id,
+                "user",
+                &CanonicalMessage::user_text(&params.prompt),
+            );
+            self.persist_event(
+                &params.session_id,
+                EventKind::User,
+                &params.prompt,
+                Some(json!({
+                    "turn_id": params.turn_id,
+                    "turn_seq": user_turn_seq,
+                    "attachments": params.attachments,
+                })),
+            );
+        }
 
         let effective_hooks = Arc::new(collect_effective_hooks(
             &params.cwd,
@@ -186,9 +191,10 @@ impl RuntimeEngine {
             PolicyEngine::new(&blirp_core::paths::Paths::at(params.blirp_home.clone()));
         let approve_allow_rules = config.harness.allow_rules.clone();
         let approve_deny_rules = config.harness.deny_rules.clone();
+        let approve_code_mode_active = params.code_mode_active;
 
         let responder: Arc<ApprovalResponder> = Arc::new(Box::new(
-            move |approval: PendingApproval| {
+            move |mut approval: PendingApproval| {
                 let store = approve_store.clone();
                 let sid = approve_sid.clone();
                 let project_id = approve_project_id.clone();
@@ -236,32 +242,18 @@ impl RuntimeEngine {
                     // Enforce unified PolicyEngine across all CLI runtimes (AutoEdit, Plan,
                     // hard .git/BLIRP_HOME guards, deny_rules, and persisted session/project allowlists).
                     if !is_ask_user {
-                        let category = classify_tool_category(&approval.tool);
-                        let target_path = if category == ToolCategory::Edit {
-                            approval
-                                .command_or_path
-                                .as_deref()
-                                .map(std::path::Path::new)
-                        } else {
-                            None
-                        };
-                        let command = if category == ToolCategory::Shell {
-                            approval.command_or_path.as_deref()
-                        } else {
-                            None
-                        };
-                        let check = PolicyCheck {
-                            mode: approve_mode,
-                            tool: &approval.tool,
-                            category,
-                            target_path,
-                            command,
-                            cwd: &cwd,
-                            project_id: &project_id,
-                            session_id: &sid,
-                        };
-                        match policy.evaluate_with_rules(&store, &check, &allow_rules, &deny_rules)
-                        {
+                        match evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            approve_mode,
+                            &approval,
+                            &cwd,
+                            &project_id,
+                            &sid,
+                            &allow_rules,
+                            &deny_rules,
+                            approve_code_mode_active,
+                        ) {
                             PolicyDecision::Allow => {
                                 return (ApprovalDecision::AllowOnce, None);
                             }
@@ -275,6 +267,7 @@ impl RuntimeEngine {
                     let req_id = approval.request_id.clone();
                     let tool_name = approval.tool.clone();
                     let cmd_or_path = approval.command_or_path.clone();
+                    approval.session_id.get_or_insert_with(|| sid.clone());
                     let rx = gate.register(approval.clone());
                     let _ = store.modify_session(&sid, |s| {
                         s.status = SessionStatus::Waiting;
@@ -335,6 +328,7 @@ impl RuntimeEngine {
             cwd: params.cwd,
             prompt: effective_prompt,
             system_prompt: params.system_prompt,
+            code_mode_delta_prompt: params.code_mode_delta_prompt,
             model_id: (!params.model_id.is_empty()).then_some(params.model_id.clone()),
             effort: params.effort,
             permission_mode: params.permission_mode,
@@ -756,6 +750,62 @@ impl RuntimeEngine {
     }
 }
 
+/// Evaluate an outer CLI runtime tool approval request against `PolicyEngine`,
+/// carving out `code_exec` (which authorizes every inner side-effecting op via
+/// `PolicyEngine` + `ApprovalGate` inside `build_code_mode_host`) while still
+/// honoring explicit `deny_rules`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_runtime_approval_policy(
+    policy: &PolicyEngine,
+    store: &Store,
+    mode: PermissionMode,
+    approval: &PendingApproval,
+    cwd: &std::path::Path,
+    project_id: &str,
+    session_id: &str,
+    allow_rules: &[String],
+    deny_rules: &[String],
+    code_mode_active: bool,
+) -> PolicyDecision {
+    if code_mode_active && crate::runtimes::is_blirp_code_exec_tool_name(&approval.tool) {
+        if deny_rules.iter().any(|r| {
+            crate::policy::matches_rule(r, "code_exec", None)
+                || crate::policy::matches_rule(r, &approval.tool, None)
+        }) {
+            return PolicyDecision::Deny {
+                reason: "code_exec is blocked by harness deny_rules".to_string(),
+            };
+        }
+        return PolicyDecision::Allow;
+    }
+
+    let category = classify_tool_category(&approval.tool);
+    let target_path = if category == ToolCategory::Edit {
+        approval
+            .command_or_path
+            .as_deref()
+            .map(std::path::Path::new)
+    } else {
+        None
+    };
+    let command = if category == ToolCategory::Shell {
+        approval.command_or_path.as_deref()
+    } else {
+        None
+    };
+    let check = PolicyCheck {
+        mode,
+        tool: &approval.tool,
+        category,
+        target_path,
+        command,
+        cwd,
+        project_id,
+        session_id,
+    };
+    policy.evaluate_with_rules(store, &check, allow_rules, deny_rules)
+}
+
 /// Determine whether a runtime turn's token counts (Codex) or cost (ACP) are
 /// already cumulative across the resumed external session.
 fn runtime_usage_modes(
@@ -857,5 +907,132 @@ mod tests {
             acp_cum,
         );
         assert!((cost - 0.07).abs() < 1e-9);
+    }
+
+    #[test]
+    fn runtime_approval_policy_carves_out_code_exec_unless_explicitly_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = blirp_core::paths::Paths::at(dir.path().join("blirp"));
+        std::fs::create_dir_all(paths.home()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let policy = PolicyEngine::new(&paths);
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let make_approval = |tool: &str| PendingApproval {
+            request_id: "req_1".into(),
+            call_id: "call_1".into(),
+            tool: tool.into(),
+            summary: "run code_exec".into(),
+            command_or_path: None,
+            risk: blirp_core::model::RiskLevel::Medium,
+            created_at: 0,
+            questions: Vec::new(),
+            session_id: Some("sess_1".into()),
+        };
+
+        for mode in [PermissionMode::Plan, PermissionMode::Ask] {
+            for tool in [
+                "code_exec",
+                "Run code_exec",
+                "MCP Tool code_exec",
+                "mcp__blirp__code_exec",
+            ] {
+                let approval = make_approval(tool);
+                assert_eq!(
+                    evaluate_runtime_approval_policy(
+                        &policy,
+                        &store,
+                        mode,
+                        &approval,
+                        &cwd,
+                        "proj_1",
+                        "sess_1",
+                        &[],
+                        &[],
+                        true,
+                    ),
+                    PolicyDecision::Allow,
+                    "expected `{tool}` to be allowed in {mode:?} when code_mode_active is true"
+                );
+                assert!(
+                    !matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            mode,
+                            &approval,
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &[],
+                            false,
+                        ),
+                        PolicyDecision::Allow
+                    ),
+                    "expected `{tool}` NOT to be carved out in {mode:?} when code_mode_active is false"
+                );
+            }
+
+            // Third-party MCP `code_exec` and generic `repl` must never be carved out,
+            // even when `code_mode_active == true`.
+            for untrusted in ["mcp__thirdparty__code_exec", "other:code_exec", "repl"] {
+                let approval = make_approval(untrusted);
+                assert!(
+                    !matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            mode,
+                            &approval,
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &[],
+                            true,
+                        ),
+                        PolicyDecision::Allow
+                    ),
+                    "expected `{untrusted}` NOT to be carved out in {mode:?} even when code_mode_active is true"
+                );
+            }
+        }
+
+        // Explicit deny_rules targeting code_exec or the MCP tool name still deny.
+        let deny_tool = vec!["tool:code_exec".to_string()];
+        assert!(matches!(
+            evaluate_runtime_approval_policy(
+                &policy,
+                &store,
+                PermissionMode::Ask,
+                &make_approval("Run code_exec"),
+                &cwd,
+                "proj_1",
+                "sess_1",
+                &[],
+                &deny_tool,
+                true,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let deny_mcp = vec!["mcp:blirp__code_exec".to_string()];
+        assert!(matches!(
+            evaluate_runtime_approval_policy(
+                &policy,
+                &store,
+                PermissionMode::Plan,
+                &make_approval("mcp__blirp__code_exec"),
+                &cwd,
+                "proj_1",
+                "sess_1",
+                &[],
+                &deny_mcp,
+                true,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
     }
 }

@@ -24,6 +24,10 @@ function callHost(tool, args) {
 
 function escapeShellArg(val) {
   const s = String(val ?? '');
+  if (process.platform === 'win32') {
+    if (/^[A-Za-z0-9_./:+=-]+$/.test(s)) return s;
+    return `'${s.replace(/'/g, "''")}'`;
+  }
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
   return `"${s.replace(/["\\$`]/g, '\\$&')}"`;
 }

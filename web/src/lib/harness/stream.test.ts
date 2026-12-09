@@ -361,6 +361,27 @@ describe('subagent tool detection, formatters & nav scroll store', () => {
     expect(isBlirpMcpSpawnTool('Run mcp_blirp_spawn_agent', 'mcp')).toBe(true);
     expect(isBlirpMcpSpawnTool('mcp__blirp_harness__spawn_agent', 'other')).toBe(true);
     expect(isBlirpMcpSpawnTool('blirp:spawn_agent')).toBe(true);
+    expect(
+      isBlirpMcpSpawnTool('MCP Tool spawn_agent', 'mcp', {
+        ServerName: 'blirp',
+        ToolName: 'spawn_agent',
+        Arguments: {},
+      }),
+    ).toBe(true);
+    expect(
+      isBlirpMcpSpawnTool('MCP Tool spawn_agent', 'mcp', {
+        ServerName: 'blirp_harness',
+        ToolName: 'spawn_agent',
+        Arguments: {},
+      }),
+    ).toBe(true);
+    expect(
+      isBlirpMcpSpawnTool('MCP Tool spawn_agent', 'mcp', {
+        ServerName: 'other',
+        ToolName: 'spawn_agent',
+        Arguments: {},
+      }),
+    ).toBe(false);
 
     expect(isBlirpMcpSpawnTool('spawn_agent', 'mcp')).toBe(false);
     expect(isBlirpMcpSpawnTool('mcp__other__spawn_agent', 'mcp')).toBe(false);
@@ -408,6 +429,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 1,
         text: 'Check [Image #1]',
         attachments: ['/uploads/shot.png'],
+        source: 'user',
       }),
     });
     expect(store.items).toHaveLength(1);
@@ -443,6 +465,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 0,
           text: 'Earlier prompt',
           attachments: [],
+          source: 'user',
         }),
       ],
       last_seq: 1,
@@ -471,6 +494,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 0,
           text: 'Earlier prompt',
           attachments: [],
+          source: 'user',
         }),
         seqEvent(2, 2000, {
           type: 'user_message',
@@ -478,6 +502,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: 'Pending prompt',
           attachments: [],
+          source: 'user',
         }),
       ],
       last_seq: 2,
@@ -516,6 +541,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 2,
         text: '',
         attachments: ['/uploads/a.png'],
+        source: 'user',
       }),
     });
     expect(store.queuedPrompts).toEqual([]);
@@ -759,6 +785,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: 'continue',
           attachments: [],
+          source: 'user',
         }),
       ],
       last_seq: 1,
@@ -792,6 +819,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: 'continue',
           attachments: [],
+          source: 'user',
         }),
       ],
       last_seq: 1,
@@ -823,6 +851,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: 'continue',
           attachments: [],
+          source: 'user',
         }),
         seqEvent(2, 2000, {
           type: 'user_message',
@@ -830,6 +859,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 2,
           text: 'continue',
           attachments: [],
+          source: 'user',
         }),
       ],
       last_seq: 2,
@@ -865,6 +895,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 1,
         text: '',
         attachments: ['/uploads/b.png'],
+        source: 'user',
       }),
     });
     expect(store.items).toHaveLength(2);
@@ -895,6 +926,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: '',
           attachments: ['/uploads/b.png'],
+          source: 'user',
         }),
       ],
       last_seq: 1,
@@ -929,6 +961,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 1,
           text: '',
           attachments: ['/uploads/b.png'],
+          source: 'user',
         }),
         seqEvent(2, 2000, {
           type: 'user_message',
@@ -936,6 +969,7 @@ describe('HarnessStreamStore', () => {
           turn_seq: 2,
           text: '',
           attachments: ['/uploads/a.png'],
+          source: 'user',
         }),
       ],
       last_seq: 2,
@@ -1108,6 +1142,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 1,
         text: 'run tests',
         attachments: [],
+        source: 'user',
       }),
     });
     expect(store.queuedPrompts).toEqual(['run tests']);
@@ -1142,6 +1177,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: null,
         text: 'fix bug',
         attachments: [],
+        source: 'user',
       }),
     });
     expect(store.queuedPrompts).toEqual(['fix bug']);
@@ -1359,6 +1395,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 1,
         text: 'Turn 1',
         attachments: [],
+        source: 'user',
       }),
     });
     ws.receive({
@@ -1378,6 +1415,7 @@ describe('HarnessStreamStore', () => {
         turn_seq: 2,
         text: 'Turn 2',
         attachments: [],
+        source: 'user',
       }),
     });
 
@@ -2315,8 +2353,13 @@ describe('usage quota helpers', () => {
     expect(isCodeExecTool('code_exec')).toBe(true);
     expect(isCodeExecTool('mcp__blirp__code_exec')).toBe(true);
     expect(isCodeExecTool('mcp_code_mode_code_exec')).toBe(true);
+    expect(isCodeExecTool('MCP Tool code_exec')).toBe(true);
+    expect(isCodeExecTool('blirp:code_exec')).toBe(true);
+    expect(isCodeExecTool('blirp.code_exec')).toBe(true);
+    expect(isCodeExecTool('Run code_exec')).toBe(true);
     expect(isCodeExecTool('REPL')).toBe(true);
     expect(isCodeExecTool('read_file')).toBe(false);
+    expect(isCodeExecTool('exec_command')).toBe(false);
 
     expect(
       extractCodeExecDetails({
@@ -2327,6 +2370,260 @@ describe('usage quota helpers', () => {
       code: 'const x = 1;\nconst y = 2;\n({ x, y })',
       description: 'Compute sum',
       lineCount: 3,
+    });
+
+    expect(
+      extractCodeExecDetails({
+        ServerName: 'blirp',
+        ToolName: 'code_exec',
+        Arguments: {
+          code: "await glob('*')\n1",
+          description: 'list',
+        },
+      }),
+    ).toEqual({
+      code: "await glob('*')\n1",
+      description: 'list',
+      lineCount: 2,
+    });
+
+    store.dispose();
+  });
+
+  it('keeps isWorking true during waiting status after approval_requested', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+    expect(store.isWorking).toBe(true);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'approval_requested',
+        approval: {
+          request_id: 'req-1',
+          call_id: 'call-1',
+          tool: 'run_shell',
+          summary: 'Run tests',
+          command_or_path: 'cargo test',
+          risk: 'medium',
+          created_at: 1000,
+        },
+      }),
+    });
+
+    expect(store.status).toBe('waiting');
+    expect(store.isWorking).toBe(true);
+
+    store.dispose();
+  });
+
+  it('keeps status working on turn_finished while queuedPrompts is non-empty and flips idle when empty', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'queue_updated',
+        queued_prompts: ['Next queued prompt'],
+      }),
+    });
+    expect(store.queuedPrompts).toEqual(['Next queued prompt']);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 500,
+      }),
+    });
+    expect(store.status).toBe('working');
+    expect(store.isWorking).toBe(true);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'queue_updated',
+        queued_prompts: [],
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'turn_finished',
+        turn_id: 't2',
+        stop_reason: 'end_turn',
+        duration_ms: 400,
+      }),
+    });
+    expect(store.status).toBe('idle');
+    expect(store.isWorking).toBe(false);
+
+    store.dispose();
+  });
+
+  it('populates source subagent on user_message without swallowing a pending user prompt', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'idle' }));
+
+    const promptText = '[Background subagent finished]\nDone';
+    expect(store.sendPrompt(promptText, [], 'queue')).toBe(true);
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({ kind: 'user', text: promptText, pending: true });
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 2000, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: promptText,
+        attachments: [],
+        source: 'subagent',
+      }),
+    });
+
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      text: promptText,
+      pending: true,
+    });
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      id: 'u-1',
+      text: promptText,
+      source: 'subagent',
+    });
+
+    store.dispose();
+  });
+
+  it('keeps waiting status and isWorking true on turn_finished when pendingApprovals is non-empty', async () => {
+    const { store, ws } = await openStore(makeSession({ status: 'working' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'approval_requested',
+        approval: {
+          request_id: 'req-sub-1',
+          call_id: 'call-sub-1',
+          tool: 'run_shell',
+          summary: 'Run tests in subagent',
+          command_or_path: 'cargo test',
+          risk: 'medium',
+          created_at: 1000,
+        },
+      }),
+    });
+    expect(store.status).toBe('waiting');
+    expect(store.pendingApprovals).toHaveLength(1);
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'turn_finished',
+        turn_id: 't1',
+        stop_reason: 'end_turn',
+        duration_ms: 500,
+      }),
+    });
+    expect(store.status).toBe('waiting');
+    expect(store.isWorking).toBe(true);
+
+    store.dispose();
+  });
+
+  it('preserves working status when replaying a snapshot containing an older turn_finished event', async () => {
+    const workingSession = makeSession({ status: 'working' });
+    const { store, ws } = await openStore(workingSession);
+
+    ws.receive({
+      type: 'snapshot',
+      session: workingSession,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 1000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: 'First turn',
+          attachments: [],
+          source: 'user',
+        }),
+        seqEvent(2, 1500, {
+          type: 'turn_finished',
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          duration_ms: 500,
+        }),
+        seqEvent(3, 2000, {
+          type: 'user_message',
+          turn_id: 't2',
+          turn_seq: 2,
+          text: 'Second turn still working',
+          attachments: [],
+          source: 'user',
+        }),
+      ],
+      last_seq: 3,
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+    });
+
+    expect(store.status).toBe('working');
+    expect(store.isWorking).toBe(true);
+
+    store.dispose();
+  });
+
+  it('preserves pending optimistic user prompt when snapshot contains matching subagent user_message', async () => {
+    const session = makeSession({ status: 'idle' });
+    const { store, ws } = await openStore(session);
+
+    const promptText = '[Background subagent finished]\nDone';
+    expect(store.sendPrompt(promptText, [], 'queue')).toBe(true);
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]).toMatchObject({ kind: 'user', text: promptText, pending: true });
+
+    ws.receive({
+      type: 'snapshot',
+      session,
+      board: [],
+      pending_approvals: [],
+      events: [
+        seqEvent(1, 2000, {
+          type: 'user_message',
+          turn_id: 't1',
+          turn_seq: 1,
+          text: promptText,
+          attachments: [],
+          source: 'subagent',
+        }),
+      ],
+      last_seq: 1,
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+    });
+
+    expect(store.items).toHaveLength(2);
+    expect(store.items[0]).toMatchObject({
+      kind: 'user',
+      id: 'u-1',
+      text: promptText,
+      source: 'subagent',
+    });
+    expect(store.items[1]).toMatchObject({
+      kind: 'user',
+      text: promptText,
+      pending: true,
     });
 
     store.dispose();

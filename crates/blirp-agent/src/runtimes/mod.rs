@@ -10,7 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod steer;
 
-pub use steer::{RuntimeSteerMessage, RuntimeSteerQueue};
+pub use steer::{RuntimeSteerMessage, RuntimeSteerQueue, SteerKind};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -149,6 +149,9 @@ pub struct RuntimeTurnRequest {
     pub cwd: PathBuf,
     pub prompt: String,
     pub system_prompt: Option<String>,
+    /// Short incremental directive injected on the first prompt of a resumed ACP
+    /// turn when Code Mode was toggled on or off mid-session.
+    pub code_mode_delta_prompt: Option<String>,
     pub model_id: Option<String>,
     pub effort: EffortLevel,
     pub permission_mode: PermissionMode,
@@ -178,6 +181,10 @@ impl std::fmt::Debug for RuntimeTurnRequest {
             .field("cwd", &self.cwd)
             .field("prompt", &self.prompt)
             .field("system_prompt", &self.system_prompt)
+            .field(
+                "code_mode_delta_prompt",
+                &self.code_mode_delta_prompt.is_some(),
+            )
             .field("model_id", &self.model_id)
             .field("effort", &self.effort)
             .field("permission_mode", &self.permission_mode)
@@ -758,11 +765,55 @@ pub(crate) fn format_prompt_with_attachments(prompt: &str, attachments: &[String
     out
 }
 
+/// Returns `true` when `name` refers to blirp's Code Mode `code_exec` tool
+/// under any runtime's naming convention (e.g. `code_exec`, `Run code_exec`,
+/// `MCP Tool code_exec`, `blirp:code_exec`, `blirp.code_exec`,
+/// `mcp__blirp__code_exec`).
+pub(crate) fn is_code_exec_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    if stripped == "code_exec" || stripped == "repl" {
+        return true;
+    }
+    if let Some(prefix) = stripped.strip_suffix("code_exec") {
+        return prefix.ends_with([' ', '_', '/', ':', '.', '-']);
+    }
+    false
+}
+
+/// Strict matcher for blirp's own Code Mode `code_exec` MCP tool used by
+/// policy carve-outs. Rejects generic `"repl"` and third-party MCP servers
+/// exposing a `code_exec` tool (e.g. `mcp__thirdparty__code_exec`, `other:code_exec`).
+pub(crate) fn is_blirp_code_exec_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    matches!(
+        stripped,
+        "code_exec"
+            | "mcp tool code_exec"
+            | "mcp__blirp__code_exec"
+            | "mcp__blirp_harness__code_exec"
+            | "mcp_blirp_code_exec"
+            | "mcp_blirp_harness_code_exec"
+            | "blirp:code_exec"
+            | "blirp_harness:code_exec"
+            | "blirp.code_exec"
+            | "blirp_harness.code_exec"
+            | "blirp/code_exec"
+            | "blirp_harness/code_exec"
+            | "blirp_code_exec"
+            | "blirp_harness_code_exec"
+    )
+}
+
 /// Classify a runtime tool name into a canonical `ToolCategory`.
 pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
     let lower = name.trim().to_ascii_lowercase();
     let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
     if stripped.starts_with("mcp__") || stripped.contains("mcp") {
+        return ToolCategory::Mcp;
+    }
+    if is_code_exec_tool_name(stripped) {
         return ToolCategory::Mcp;
     }
     if matches!(
@@ -3189,6 +3240,79 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
             assert!(
                 !is_blirp_mcp_spawn_tool(unmatched),
                 "expected `{unmatched}` NOT to match is_blirp_mcp_spawn_tool"
+            );
+        }
+    }
+
+    #[test]
+    fn code_exec_variants_classify_as_mcp_and_do_not_normalize_to_shell() {
+        for name in [
+            "code_exec",
+            "Run code_exec",
+            "MCP Tool code_exec",
+            "blirp:code_exec",
+            "blirp.code_exec",
+            "mcp__blirp__code_exec",
+        ] {
+            assert!(
+                is_code_exec_tool_name(name),
+                "expected `{name}` to match is_code_exec_tool_name"
+            );
+            assert_eq!(
+                classify_tool_category(name),
+                ToolCategory::Mcp,
+                "expected `{name}` to classify as ToolCategory::Mcp"
+            );
+        }
+        assert!(!is_code_exec_tool_name("run_shell"));
+        assert!(!is_code_exec_tool_name("shell_exec"));
+
+        let (canonical_name, category, _) = normalize_tool_call(
+            "Run code_exec",
+            Some("execute"),
+            serde_json::json!({ "code": "1+1" }),
+        );
+        assert_eq!(category, ToolCategory::Mcp);
+        assert_eq!(canonical_name, "code_exec");
+    }
+
+    #[test]
+    fn is_blirp_code_exec_tool_name_rejects_third_party_and_repl() {
+        for allowed in [
+            "code_exec",
+            "Run code_exec",
+            "MCP Tool code_exec",
+            "mcp__blirp__code_exec",
+            "mcp__blirp_harness__code_exec",
+            "mcp_blirp_code_exec",
+            "mcp_blirp_harness_code_exec",
+            "blirp:code_exec",
+            "blirp_harness:code_exec",
+            "blirp.code_exec",
+            "blirp_harness.code_exec",
+            "blirp/code_exec",
+            "blirp_harness/code_exec",
+            "blirp_code_exec",
+            "blirp_harness_code_exec",
+        ] {
+            assert!(
+                is_blirp_code_exec_tool_name(allowed),
+                "expected `{allowed}` to match is_blirp_code_exec_tool_name"
+            );
+        }
+
+        for rejected in [
+            "repl",
+            "Run repl",
+            "mcp__thirdparty__code_exec",
+            "other:code_exec",
+            "evil.code_exec",
+            "thirdparty/code_exec",
+            "run_shell",
+        ] {
+            assert!(
+                !is_blirp_code_exec_tool_name(rejected),
+                "expected `{rejected}` NOT to match is_blirp_code_exec_tool_name"
             );
         }
     }

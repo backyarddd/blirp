@@ -16,6 +16,7 @@ import type {
   PendingApproval,
   PermissionMode,
   PromptQueueMode,
+  PromptSource,
   ProvidersOverview,
   SequencedHarnessEvent,
   Session,
@@ -311,6 +312,7 @@ export type StreamItem =
       ts: number;
       text: string;
       attachments: string[];
+      source?: PromptSource;
       pending?: boolean;
       sentAfterSeq?: number;
     }
@@ -446,9 +448,24 @@ export function isSubagentTool(
   return SUBAGENT_TOOL_NAME_RE.test(name.trim());
 }
 
-export function isBlirpMcpSpawnTool(name: string, _category?: ToolCategory): boolean {
+export function isBlirpMcpSpawnTool(
+  name: string,
+  _category?: ToolCategory,
+  inputPreview?: JsonValue,
+): boolean {
   const normalized = name.trim().toLowerCase().replace(/^run\s+/, '');
-  return normalized.includes('blirp') && normalized.includes('spawn_agent');
+  if (normalized.includes('blirp') && normalized.includes('spawn_agent')) {
+    return true;
+  }
+  if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
+    const obj = inputPreview as Record<string, JsonValue>;
+    const server = typeof obj.ServerName === 'string' ? obj.ServerName.trim().toLowerCase() : '';
+    const tool = typeof obj.ToolName === 'string' ? obj.ToolName.trim().toLowerCase() : '';
+    if ((server === 'blirp' || server === 'blirp_harness') && tool === 'spawn_agent') {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isCodeExecTool(name: string): boolean {
@@ -456,9 +473,7 @@ export function isCodeExecTool(name: string): boolean {
   return (
     normalized === 'code_exec' ||
     normalized === 'repl' ||
-    normalized.endsWith('__code_exec') ||
-    normalized.endsWith('_code_exec') ||
-    normalized.endsWith('/code_exec')
+    /(?:^|[\s_/:.-])code_exec$/.test(normalized)
   );
 }
 
@@ -471,10 +486,17 @@ export interface CodeExecDetails {
 export function extractCodeExecDetails(inputPreview: JsonValue): CodeExecDetails {
   if (typeof inputPreview === 'object' && inputPreview !== null && !Array.isArray(inputPreview)) {
     const obj = inputPreview as Record<string, JsonValue>;
-    const code = typeof obj.code === 'string' ? obj.code : '';
+    let source = obj;
+    if (typeof obj.code !== 'string') {
+      const nested = obj.Arguments ?? obj.arguments;
+      if (typeof nested === 'object' && nested !== null && !Array.isArray(nested)) {
+        source = nested as Record<string, JsonValue>;
+      }
+    }
+    const code = typeof source.code === 'string' ? source.code : '';
     const description =
-      typeof obj.description === 'string' && obj.description.trim()
-        ? obj.description.trim()
+      typeof source.description === 'string' && source.description.trim()
+        ? source.description.trim()
         : '';
     const lineCount = code ? code.split(/\r?\n/).length : 0;
     return { code, description, lineCount };
@@ -664,7 +686,9 @@ export class HarnessStreamStore {
   visibleItems: StreamItem[] = $derived(
     this.clearedBeforeIndex > 0 ? this.items.slice(this.clearedBeforeIndex) : this.items,
   );
-  isWorking: boolean = $derived(this.status === 'working' || this.status === 'starting');
+  isWorking: boolean = $derived(
+    this.status === 'working' || this.status === 'starting' || this.status === 'waiting',
+  );
   changedFilesCount: number = $derived(this.liveDiffs.length);
   latestTurnSeq: number = $derived.by(() => {
     let max = 0;
@@ -1210,7 +1234,11 @@ export class HarnessStreamStore {
       consumed: boolean;
     }[] = [];
     for (const entry of events) {
-      if (entry.event.type === 'user_message') {
+      if (
+        entry.event.type === 'user_message' &&
+        entry.event.source !== 'subagent' &&
+        entry.event.source !== 'loop'
+      ) {
         serverUsers.push({
           seq: entry.seq,
           text: entry.event.text,
@@ -1276,6 +1304,7 @@ export class HarnessStreamStore {
       case 'user_message': {
         this.#finalizeOpenThinking(items, ts);
         const turnSeq = this.#turnSeqFor(ev.turn_id, ev.turn_seq);
+        const source: PromptSource = ev.source ?? 'user';
         const authoritative: StreamItem = {
           kind: 'user',
           id: `u-${seq}`,
@@ -1284,14 +1313,18 @@ export class HarnessStreamStore {
           ts,
           text: ev.text,
           attachments: ev.attachments,
+          source,
         };
-        const pendingIdx = items.findIndex(
-          (it) =>
-            it.kind === 'user' &&
-            it.pending === true &&
-            it.text.trim() === ev.text.trim() &&
-            sameAttachments(it.attachments, ev.attachments),
-        );
+        const pendingIdx =
+          source === 'subagent' || source === 'loop'
+            ? -1
+            : items.findIndex(
+                (it) =>
+                  it.kind === 'user' &&
+                  it.pending === true &&
+                  it.text.trim() === ev.text.trim() &&
+                  sameAttachments(it.attachments, ev.attachments),
+              );
         if (pendingIdx !== -1) {
           items[pendingIdx] = authoritative;
         } else {
@@ -1919,7 +1952,12 @@ export class HarnessStreamStore {
               this.status = 'completed';
             }
           }
-        } else if (isLive(this.status)) {
+        } else if (
+          !replayingSnapshot &&
+          isLive(this.status) &&
+          this.queuedPrompts.length === 0 &&
+          this.pendingApprovals.length === 0
+        ) {
           this.status = 'idle';
         }
         break;
