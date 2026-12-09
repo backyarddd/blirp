@@ -10,6 +10,25 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-09
+
+### Added
+
+- **Automatic background subagent delivery & unified harness inbox**: separated background subagent completions (`PromptSource::Subagent` / `SteerKind::SystemNotice`) from the user's editable `Queued (N)` composer bar. Background subagent reports auto-start turns when idle, auto-inject mid-turn on `Native`, `claude_code`, and `codex`, and coalesce/deliver cleanly at safe tool boundaries on ACP (`antigravity`) with `<task-notification>` framing and collapsible `.subagent-notice` stream cards.
+- **Live Antigravity subagent transcript tailing & Claude Code parity across engines**: Antigravity `invoke_subagent` children now stay `Working` while tailing their `transcript.jsonl` across turns (streaming live tool calls, thinking, token usage, elapsed timers, and final report summaries instead of marking completed in `0:00` at launch). Codex child threads now emit real tool/thinking/usage events and totals, Native/Blirp-MCP subagents emit live progress updates, Antigravity `update_steps` syncs to `BoardUpdated`, and Plan tool calls render as clean collapsible inline `.plan-card` checklists.
+- **Usage limit hover popover & anchored context popover**: added a matching hover card directly above the usage limit pill (showing provider name, plan/status badge, per-window bars + reset countdowns, spend/balance, and Refresh / Usage & Limits actions) and anchored the context window popover directly above the context bubble with narrow-pane and ended-bar overflow protection.
+
+### Changed
+
+- **Non-destructive ACP steering**: steering on ACP now waits for active tools, shells, background tasks, and running subagents (including attached `invoke_subagent` transcripts) instead of firing `session/cancel`, draining buffered steers seamlessly via a fresh `session/prompt` on the same live ACP process.
+- **Title Case effort & permission labels**: formatted effort levels (`Low`, `Medium`, `High`, `Extra High`) and Shift+Tab permission modes (`Ask`, `Auto Edit`, `Plan`, `Bypass`; `Ask Permissions`, `Auto-Edit On`, `Plan Mode`, `Bypass Permissions`) consistently across composer pills, tooltips, drawers, dialogs, settings, and audit logs.
+
+### Fixed
+
+- **Eliminated Windows/Unix orphaned Node.js MCP process leaks**: added `blirp_core::process::run_isolated` (kill-on-close `ProcessTree` + tree termination on exit) for all 8 CLI quota/model/version probes (`agy usage --json`, `agy models`, `claude`, `codex`, `opencode`), updated `RuntimeChild::shutdown_gracefully` and `Drop` to always clean up lingering grandchildren even after clean exit, and attached `ProcessTree` cleanup to Code Mode `WorkerProcess`.
+- **Code Mode reliability on ACP, Codex, and Windows**: propagated mid-session Code Mode toggles to resumed ACP turns via `code_mode_delta_prompt`; fixed Antigravity `"MCP Tool code_exec"` / nested `Arguments` detection and `.code-exec-card` rendering; switched Code Mode `$` inner shell execution to async `pwsh`/`powershell` with Windows-safe quoting and cancel cleanup; emitted Codex MCP `ToolOutputDelta` on successful calls; scoped CLI runtime `code_exec` policy carve-out strictly to active blirp `code_exec`; synced project MCP and wired `subagent_spawner` into runtime `code_exec`; reset Code Mode worker state on compact and rewind.
+- **Steer, approval, timer & UI polish**: fixed duplicate `UserMessage`/`StoredTurn` persistence on requeued steers, preserved in-flight steers across `claude_code`/`codex`/`acp` turn-end and error paths, scoped `ApprovalGate::cancel_for_session` so parent turn cancel preserves background subagent approvals, fixed `Waiting`/`Idle` transitions and Agents tab `0:00` timer latching, and fixed `Agents` header count spacing and baseline alignment in `HarnessDrawer`.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added
@@ -663,7 +682,8 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/backyarddd/blirp/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/backyarddd/blirp/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/backyarddd/blirp/compare/v0.5.6...v0.6.1
 [0.5.6]: https://github.com/backyarddd/blirp/compare/v0.5.5...v0.5.6
