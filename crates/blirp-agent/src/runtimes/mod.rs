@@ -303,6 +303,16 @@ pub(crate) struct PlatformCommand {
     pub env: Vec<(String, String)>,
 }
 
+/// Env vars set on every headless CLI runtime/probe process so child CLIs do
+/// not launch detached background auto-updaters. On Windows, `agy.exe` spawns
+/// `agy.exe --bg-updater` -> a detached grandchild without `CREATE_NO_WINDOW`,
+/// which hands off to Windows Terminal / `conhost.exe` and flashes a visible
+/// console window. Note: `agy` checks specifically for `"true"`, not `"1"`.
+const DISABLE_CLI_AUTO_UPDATE_ENV: &[(&str, &str)] = &[
+    ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+    ("DISABLE_AUTOUPDATER", "1"),
+];
+
 impl PlatformCommand {
     fn plain(program: OsString, args: Vec<OsString>) -> Self {
         Self {
@@ -314,7 +324,9 @@ impl PlatformCommand {
 
     pub(crate) fn std_command(&self) -> std::process::Command {
         let mut cmd = process::command(&self.program);
-        cmd.args(&self.args).envs(self.env.iter().cloned());
+        cmd.envs(DISABLE_CLI_AUTO_UPDATE_ENV.iter().copied())
+            .args(&self.args)
+            .envs(self.env.iter().cloned());
         cmd
     }
 }
@@ -2804,6 +2816,31 @@ mod tests {
             VersionProbe::Version("1.5.25".into())
         );
         assert!(VERSION_CACHE.lock().unwrap().contains_key(ok.as_path()));
+    }
+
+    #[test]
+    fn platform_command_disables_cli_auto_updaters() {
+        let cmd = PlatformCommand::plain("agy".into(), vec!["usage".into()]).std_command();
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.contains(&(
+                "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+                Some("true".to_string())
+            )),
+            "expected AGY_CLI_DISABLE_AUTO_UPDATE=true, got {envs:?}"
+        );
+        assert!(
+            envs.contains(&("DISABLE_AUTOUPDATER".to_string(), Some("1".to_string()))),
+            "expected DISABLE_AUTOUPDATER=1, got {envs:?}"
+        );
     }
 
     #[test]

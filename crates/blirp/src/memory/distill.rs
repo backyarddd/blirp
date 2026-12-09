@@ -924,7 +924,9 @@ async fn run_process(
         .map_err(|e| format!("preparing {}: {e}", program.display()))?
         .map_err(|e| e.to_string())?;
     let mut cmd = tokio::process::Command::from(process::command(&wrapped.program));
-    cmd.args(&wrapped.args)
+    cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .args(&wrapped.args)
         .envs(wrapped.env)
         .envs(env)
         .current_dir(dir)

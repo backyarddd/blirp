@@ -791,7 +791,7 @@ fn spawn_background(
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+        PROCESS_INFORMATION, STARTUPINFOW,
     };
     let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
     // Paths cannot contain `"`; the arguments are plain tokens.
@@ -831,6 +831,11 @@ fn spawn_background(
     // initialized with its size and no std handles; on success the two
     // returned handles are owned here (the thread handle is closed, the
     // process handle moves into an OwnedHandle).
+    // Use CREATE_NO_WINDOW without DETACHED_PROCESS: Windows ignores
+    // CREATE_NO_WINDOW when combined with DETACHED_PROCESS, leaving the daemon
+    // with no console at all. CREATE_NO_WINDOW gives the daemon its own hidden
+    // console (separate from the caller's), so even a child or library that
+    // omits CREATE_NO_WINDOW inherits a hidden console instead of flashing one.
     let ok = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -838,10 +843,7 @@ fn spawn_background(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            DETACHED_PROCESS
-                | CREATE_NEW_PROCESS_GROUP
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             block.as_ptr().cast(),
             dir_w.as_ptr(),
             &si,

@@ -480,7 +480,13 @@ pub fn wrap_for_platform(path: &Path, args: Vec<OsString>) -> Result<PlatformCom
 /// First line of `<agent> --version`, `None` on failure or timeout.
 pub fn probe_version(path: &Path) -> Option<String> {
     let cmd = wrap_for_platform(path, vec!["--version".into()]).ok()?;
-    let out = process::run(cmd.std_command(), Duration::from_secs(5), 64 * 1024).ok()?;
+    let mut command = cmd.std_command();
+    // Keep probed CLIs from launching detached background auto-updaters
+    // (`agy.exe --bg-updater` flashes a visible console window on Windows).
+    command
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("DISABLE_AUTOUPDATER", "1");
+    let out = process::run(command, Duration::from_secs(5), 64 * 1024).ok()?;
     if !out.success() {
         return None;
     }
@@ -506,7 +512,7 @@ pub fn probe_version(path: &Path) -> Option<String> {
 pub fn probe_claude_auth(path: &Path, token_env: Option<(String, String)>) -> Option<AgentAuth> {
     let cmd = wrap_for_platform(path, vec!["auth".into(), "status".into()]).ok()?;
     let mut command = cmd.std_command();
-    command.envs(token_env);
+    command.env("DISABLE_AUTOUPDATER", "1").envs(token_env);
     match process::run(command, Duration::from_secs(10), 64 * 1024) {
         // Exits 1 when logged out; the JSON says which.
         Ok(out) => parse_claude_auth(&out.stdout),
