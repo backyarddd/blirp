@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::ir::ToolSpec;
+use blirp_core::proc_tree::ProcessTree;
 use blirp_core::process;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -206,6 +207,8 @@ fn ensure_worker_script_file() -> Result<PathBuf, String> {
 
 struct WorkerProcess {
     child: Child,
+    tree: ProcessTree,
+    tree_killed: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
 }
@@ -217,7 +220,14 @@ impl WorkerProcess {
         })?;
         let script_path = ensure_worker_script_file()?;
 
-        let mut cmd = tokio::process::Command::from(process::command(bin));
+        #[allow(unused_mut)]
+        let mut std_cmd = process::command(bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            std_cmd.process_group(0);
+        }
+        let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.arg(&script_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -227,14 +237,29 @@ impl WorkerProcess {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn Code Mode JS worker (`{bin}`): {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Code Mode worker missing stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Code Mode worker missing stdout".to_string())?;
+        #[cfg(windows)]
+        let tree = match child.raw_handle() {
+            Some(handle) => ProcessTree::for_process_handle(handle),
+            None => ProcessTree::none(),
+        };
+        #[cfg(unix)]
+        let tree = match child.id() {
+            Some(pid) => ProcessTree::for_process_group(pid),
+            None => ProcessTree::none(),
+        };
+        #[cfg(not(any(windows, unix)))]
+        let tree = ProcessTree::none();
+
+        let Some(stdin) = child.stdin.take() else {
+            tree.force_kill();
+            let _ = child.kill().await;
+            return Err("Code Mode worker missing stdin".to_string());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            tree.force_kill();
+            let _ = child.kill().await;
+            return Err("Code Mode worker missing stdout".to_string());
+        };
         let mut reader = BufReader::new(stdout);
 
         // Wait for `{ "type": "ready" }` handshake.
@@ -248,6 +273,7 @@ impl WorkerProcess {
             Ok(Ok(n)) if n > 0 => {
                 let v: JsonValue = serde_json::from_str(line.trim()).unwrap_or(JsonValue::Null);
                 if v.get("type").and_then(JsonValue::as_str) != Some("ready") {
+                    tree.force_kill();
                     let _ = child.kill().await;
                     return Err(format!(
                         "unexpected Code Mode worker handshake: {}",
@@ -256,14 +282,17 @@ impl WorkerProcess {
                 }
             }
             Ok(Ok(_)) => {
+                tree.force_kill();
                 let _ = child.kill().await;
                 return Err("Code Mode worker exited before ready handshake".to_string());
             }
             Ok(Err(e)) => {
+                tree.force_kill();
                 let _ = child.kill().await;
                 return Err(format!("Code Mode worker handshake read failed: {e}"));
             }
             Err(_) => {
+                tree.force_kill();
                 let _ = child.kill().await;
                 return Err("Code Mode worker timed out starting".to_string());
             }
@@ -271,6 +300,8 @@ impl WorkerProcess {
 
         Ok(Self {
             child,
+            tree,
+            tree_killed: false,
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: reader,
         })
@@ -281,8 +312,21 @@ impl WorkerProcess {
     }
 
     async fn kill(&mut self) {
+        if !self.tree_killed {
+            self.tree_killed = true;
+            self.tree.force_kill();
+        }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        if !self.tree_killed {
+            self.tree_killed = true;
+            self.tree.force_kill();
+        }
     }
 }
 

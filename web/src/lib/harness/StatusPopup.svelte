@@ -12,6 +12,7 @@
   import { app } from '../app.svelte';
   import { copyText } from '../manage';
   import {
+    effortLabel,
     engineBadgeLabel,
     findModelSpec,
     formatCost,
@@ -229,7 +230,7 @@
           {#if !activeModel || activeModel.effort_levels.length > 1}
             <div class="kv">
               <span class="k faint">Effort</span>
-              <span class="v mono">{stream.effort}</span>
+              <span class="v mono">{effortLabel(stream.effort)}</span>
             </div>
           {/if}
 

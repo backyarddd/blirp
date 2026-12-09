@@ -22,7 +22,14 @@
   } from '../api/types.gen';
   import { app } from '../app.svelte';
   import { formatBytes, pickHubRoot } from '../files';
-  import { EFFORT_ORDER, PERMISSION_ORDER, formatTokens, permissionLabel } from '../harness/stream.svelte';
+  import {
+    EFFORT_ORDER,
+    PERMISSION_ORDER,
+    compactPermissionLabel,
+    effortLabel,
+    formatTokens,
+    permissionLabel,
+  } from '../harness/stream.svelte';
   import { folderOn, recentFolders } from '../machines';
   import { isMac, isWindows } from '../prefs';
   import { href } from '../router';
@@ -1000,7 +1007,7 @@
               type="button"
               class="chip"
               class:active-chip={isCurrent}
-              title="{preset.provider_id}/{preset.model_id} · {preset.effort} · {preset.permission_mode}{preset.worktree ? ' · worktree' : ''}"
+              title="{preset.provider_id}/{preset.model_id} · {effortLabel(preset.effort)} · {compactPermissionLabel(preset.permission_mode)}{preset.worktree ? ' · worktree' : ''}"
               onclick={() => applyPreset(preset)}
             >
               {preset.name}
@@ -1226,7 +1233,7 @@
                   class:active={effort === lvl}
                   onclick={() => (effort = lvl)}
                 >
-                  {lvl}
+                  {effortLabel(lvl)}
                 </button>
               {/each}
             </div>
@@ -1246,7 +1253,7 @@
                 class:active={permissionMode === mode}
                 onclick={() => (permissionMode = mode)}
               >
-                {mode === 'auto_edit' ? 'auto-edit' : mode}
+                {compactPermissionLabel(mode)}
               </button>
             {/each}
           </div>

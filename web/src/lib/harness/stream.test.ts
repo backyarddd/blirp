@@ -93,8 +93,11 @@ vi.mock('../app.svelte', () => ({
 
 const {
   HarnessStreamStore,
+  compactPermissionLabel,
+  effortLabel,
   engineBadgeLabel,
   extractCodeExecDetails,
+  extractPlanSteps,
   extractShellCommand,
   extractSubagentModel,
   extractSubagentPrompt,
@@ -106,6 +109,7 @@ const {
   isBlirpMcpSpawnTool,
   isCodeExecTool,
   isSubagentTool,
+  permissionLabel,
   shortModelLabel,
 } = await import('./stream.svelte');
 
@@ -2625,6 +2629,160 @@ describe('usage quota helpers', () => {
       text: promptText,
       pending: true,
     });
+
+    store.dispose();
+  });
+
+  it('formats effort and permission labels in Title Case', () => {
+    expect(effortLabel('low')).toBe('Low');
+    expect(effortLabel('medium')).toBe('Medium');
+    expect(effortLabel('high')).toBe('High');
+    expect(effortLabel('xhigh')).toBe('Extra High');
+    expect(effortLabel('max')).toBe('Max');
+    expect(effortLabel(' XHigh ')).toBe('Extra High');
+    expect(effortLabel('custom')).toBe('Custom');
+    expect(effortLabel('')).toBe('');
+
+    expect(permissionLabel('ask')).toBe('Ask Permissions');
+    expect(permissionLabel('auto_edit')).toBe('Auto-Edit On');
+    expect(permissionLabel('plan')).toBe('Plan Mode');
+    expect(permissionLabel('bypass')).toBe('Bypass Permissions');
+
+    expect(compactPermissionLabel('ask')).toBe('Ask');
+    expect(compactPermissionLabel('auto_edit')).toBe('Auto Edit');
+    expect(compactPermissionLabel('plan')).toBe('Plan');
+    expect(compactPermissionLabel('bypass')).toBe('Bypass');
+  });
+
+  it('extracts plan steps from update_steps, TodoWrite, and update_board tools', () => {
+    expect(
+      extractPlanSteps('update_steps', {
+        steps: [
+          { title: 'Inspect files', status: 'completed' },
+          { title: 'Implement popovers', status: 'in_progress' },
+          { title: 'Run checks', status: 'pending' },
+          { title: 'Blocked step', status: 'blocked' },
+        ],
+      }),
+    ).toEqual([
+      { title: 'Inspect files', status: 'done' },
+      { title: 'Implement popovers', status: 'in_progress' },
+      { title: 'Run checks', status: 'pending' },
+      { title: 'Blocked step', status: 'blocked' },
+    ]);
+
+    expect(
+      extractPlanSteps('Run update_steps', {
+        steps: [
+          { step: 'Step A', status: 'done' },
+          { step: 'Step B', status: 'working' },
+          { step: 'Step C', status: 'skipped' },
+        ],
+      }),
+    ).toEqual([
+      { title: 'Step A', status: 'done' },
+      { title: 'Step B', status: 'in_progress' },
+      { title: 'Step C', status: 'blocked' },
+    ]);
+
+    expect(
+      extractPlanSteps('TodoWrite', {
+        todos: [
+          { content: 'Write tests', status: 'completed' },
+          { activeForm: 'Verifying build', status: 'active' },
+          { content: 'Ship change' },
+        ],
+      }),
+    ).toEqual([
+      { title: 'Write tests', status: 'done' },
+      { title: 'Verifying build', status: 'in_progress' },
+      { title: 'Ship change', status: 'pending' },
+    ]);
+
+    expect(
+      extractPlanSteps('update_board', {
+        items: [
+          { title: 'Fix timer', status: 'done' },
+          { title: 'Failed task', status: 'failed' },
+          { title: '   ', status: 'pending' },
+        ],
+      }),
+    ).toEqual([
+      { title: 'Fix timer', status: 'done' },
+      { title: 'Failed task', status: 'blocked' },
+    ]);
+
+    expect(extractPlanSteps('read_file', { steps: [{ title: 'Not a plan' }] })).toBeNull();
+    expect(extractPlanSteps('bash', { todos: [{ content: 'Not a plan' }] })).toBeNull();
+    expect(extractPlanSteps('update_steps', { steps: [] })).toBeNull();
+    expect(extractPlanSteps('TodoWrite', null)).toBeNull();
+    expect(extractPlanSteps('update_board', ['a', 'b'])).toBeNull();
+    expect(extractPlanSteps('plan', { steps: [{ status: 'pending' }] })).toBeNull();
+  });
+
+  it('extracts PascalCase Antigravity plan steps and hyphenated/compact in-progress statuses', () => {
+    expect(
+      extractPlanSteps('update_steps', {
+        Steps: [
+          { Title: 'Inspect ACP payload', Status: 'Completed' },
+          { Title: 'Render plan checklist', Status: 'InProgress' },
+          { Content: 'Verify narrow popovers', Status: 'in-progress' },
+          { Step: 'Ship polish', Status: 'Pending' },
+        ],
+      }),
+    ).toEqual([
+      { title: 'Inspect ACP payload', status: 'done' },
+      { title: 'Render plan checklist', status: 'in_progress' },
+      { title: 'Verify narrow popovers', status: 'in_progress' },
+      { title: 'Ship polish', status: 'pending' },
+    ]);
+
+    expect(
+      extractPlanSteps('update_board', {
+        Items: [{ Title: 'Item A', Status: 'Done' }],
+      }),
+    ).toEqual([{ title: 'Item A', status: 'done' }]);
+
+    expect(
+      extractPlanSteps('TodoWrite', {
+        Todos: [{ Content: 'Todo B', Status: 'Blocked' }],
+      }),
+    ).toEqual([{ title: 'Todo B', status: 'blocked' }]);
+  });
+
+  it('formats permission_mode_changed audit title in Title Case', async () => {
+    const { store, ws } = await openStore(makeSession({ permission_mode: 'ask' }));
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'permission_mode_changed',
+        mode: 'auto_edit',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 2000, {
+        type: 'permission_mode_changed',
+        mode: 'bypass',
+      }),
+    });
+
+    expect(store.permissionMode).toBe('bypass');
+    expect(store.auditLog).toMatchObject([
+      {
+        kind: 'mode',
+        title: 'Permission mode: Auto Edit',
+        detail: 'Auto-Edit On',
+        ok: true,
+      },
+      {
+        kind: 'mode',
+        title: 'Permission mode: Bypass',
+        detail: 'Bypass Permissions',
+        ok: true,
+      },
+    ]);
 
     store.dispose();
   });

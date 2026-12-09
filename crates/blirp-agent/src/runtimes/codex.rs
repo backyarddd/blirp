@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     ApprovalResponder, ExternalSubagentAction, ExternalSubagentCallback, RuntimeChild,
     RuntimeError, RuntimeSteerMessage, RuntimeSteerQueue, RuntimeTurnRequest, RuntimeTurnResult,
-    classify_risk, classify_tool_category, format_prompt_with_attachments,
+    classify_risk, classify_tool_category, format_prompt_with_attachments, normalize_tool_call,
     resolve_runtime_image_attachment, spawn_runtime_stdio, spawn_stderr_drain, truncate_summary,
     write_json_line,
 };
@@ -38,6 +38,11 @@ pub struct CodexStreamState {
     pub active_turn_id: Option<String>,
     pub collab_call_by_thread: HashMap<String, String>,
     pub active_subagents: HashSet<String>,
+    pub subagent_start_ms: HashMap<String, i64>,
+    pub subagent_tokens: HashMap<String, i64>,
+    pub subagent_tool_uses: HashMap<String, u32>,
+    pub child_tool_starts: HashMap<String, Instant>,
+    pub child_tool_names: HashMap<String, (String, ToolCategory)>,
     pub pending_subagent_actions: Vec<ExternalSubagentAction>,
 }
 
@@ -350,6 +355,7 @@ pub fn parse_codex_notification(
             .get(tid)
             .cloned()
             .unwrap_or_else(|| tid.to_string());
+        let sub_turn_id = format!("sub-{call_id}");
         match method {
             "item/agentMessage/delta" | "agentMessage/delta" | "agentMessageDelta" => {
                 if let Some(delta) = extract_delta_text(params)
@@ -360,7 +366,7 @@ pub fn parse_codex_notification(
                         .push(ExternalSubagentAction::Event {
                             call_id: call_id.clone(),
                             event: HarnessEvent::TextDelta {
-                                turn_id: turn_id.to_string(),
+                                turn_id: sub_turn_id,
                                 text: delta.to_string(),
                             },
                         });
@@ -387,12 +393,20 @@ pub fn parse_codex_notification(
                         | "file_change"
                         | "mcpToolCall"
                         | "mcp_tool_call"
+                        | "toolCall"
+                        | "tool_call"
                         | "webSearch"
                         | "web_search"
                         | "collabAgentToolCall"
                         | "collab_agent_tool_call"
                 ) {
-                    let name = item
+                    let item_id = item
+                        .get("id")
+                        .or_else(|| params.get("itemId"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(blirp_core::new_id);
+                    let raw_tool_name = item
                         .get("tool")
                         .or_else(|| item.get("name"))
                         .and_then(JsonValue::as_str)
@@ -400,11 +414,92 @@ pub fn parse_codex_notification(
                         .unwrap_or(item_type)
                         .to_string();
                     let text = extract_command_string(item).unwrap_or_default();
+                    let (norm_name, norm_cat, input_preview) = match item_type {
+                        "commandExecution" | "command_execution" => normalize_tool_call(
+                            "shell",
+                            Some("execute"),
+                            json!({ "command": text }),
+                        ),
+                        "fileChange" | "file_change" => normalize_tool_call(
+                            "file_change",
+                            Some("edit"),
+                            item.get("changes").cloned().unwrap_or_else(|| item.clone()),
+                        ),
+                        "collabAgentToolCall" | "collab_agent_tool_call" => (
+                            "Agent".to_string(),
+                            ToolCategory::Agent,
+                            item.get("arguments")
+                                .or_else(|| item.get("input"))
+                                .cloned()
+                                .unwrap_or_else(|| item.clone()),
+                        ),
+                        _ => {
+                            let is_mcp = item_type.contains("mcp");
+                            let mut qualified = raw_tool_name.clone();
+                            if is_mcp
+                                && !qualified.starts_with("mcp__")
+                                && let Some(server) = item
+                                    .get("server")
+                                    .and_then(JsonValue::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                qualified = format!("mcp__{server}__{qualified}");
+                            }
+                            let kind_hint = if item_type.to_ascii_lowercase().contains("search") {
+                                Some("search")
+                            } else {
+                                None
+                            };
+                            let raw_input = item
+                                .get("arguments")
+                                .or_else(|| item.get("input"))
+                                .or_else(|| item.get("query"))
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            let (mut cname, mut ccat, cinput) =
+                                normalize_tool_call(&qualified, kind_hint, raw_input);
+                            if is_mcp {
+                                cname = qualified;
+                                ccat = ToolCategory::Mcp;
+                            }
+                            (cname, ccat, cinput)
+                        }
+                    };
+                    state
+                        .child_tool_starts
+                        .insert(item_id.clone(), Instant::now());
+                    state
+                        .child_tool_names
+                        .insert(item_id.clone(), (norm_name.clone(), norm_cat));
+                    let uses_entry = state.subagent_tool_uses.entry(call_id.clone()).or_insert(0);
+                    *uses_entry = uses_entry.saturating_add(1);
+                    let cur_uses = *uses_entry;
+                    let cur_tokens = state.subagent_tokens.get(&call_id).copied();
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Event {
+                            call_id: call_id.clone(),
+                            event: HarnessEvent::ToolCallStarted {
+                                turn_id: sub_turn_id,
+                                call_id: item_id,
+                                name: norm_name,
+                                category: norm_cat,
+                                input_preview,
+                            },
+                        });
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Progress {
+                            call_id: call_id.clone(),
+                            tokens_used: cur_tokens,
+                            tool_uses: Some(cur_uses),
+                        });
                     events.push(HarnessEvent::SubagentEvent {
                         call_id,
                         kind: "tool_start".to_string(),
                         text,
-                        tool_name: Some(name),
+                        tool_name: Some(raw_tool_name),
                         ok: None,
                     });
                 }
@@ -422,25 +517,67 @@ pub fn parse_codex_notification(
                     | "file_change"
                     | "mcpToolCall"
                     | "mcp_tool_call"
+                    | "toolCall"
+                    | "tool_call"
                     | "webSearch"
                     | "web_search"
                     | "collabAgentToolCall"
                     | "collab_agent_tool_call" => {
+                        let item_id = item
+                            .get("id")
+                            .or_else(|| params.get("itemId"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("codex-tool")
+                            .to_string();
+                        let started = state.child_tool_starts.remove(&item_id);
+                        let _ = state.child_tool_names.remove(&item_id);
+                        let duration_ms = item
+                            .get("durationMs")
+                            .and_then(JsonValue::as_i64)
+                            .or_else(|| {
+                                started.map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0))
+                            })
+                            .unwrap_or(0);
                         let status_str = item
                             .get("status")
                             .and_then(JsonValue::as_str)
                             .unwrap_or("completed");
                         let exit_code = item.get("exitCode").and_then(JsonValue::as_i64);
                         let has_error = item.get("error").is_some_and(|e| !e.is_null());
+                        let mcp_is_error = item
+                            .get("result")
+                            .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
                         let ok = !has_error
+                            && !mcp_is_error
                             && !matches!(status_str, "failed" | "declined" | "cancelled" | "error")
                             && exit_code.is_none_or(|code| code == 0);
-                        let summary = item
+                        let raw_output = item
                             .get("aggregatedOutput")
                             .or_else(|| item.get("output"))
                             .or_else(|| item.get("result"))
                             .and_then(JsonValue::as_str)
                             .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                item.get("result")
+                                    .and_then(|r| r.get("content"))
+                                    .and_then(JsonValue::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|e| {
+                                                e.get("text").and_then(JsonValue::as_str)
+                                            })
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .filter(|s| !s.is_empty())
+                            });
+                        let summary = raw_output
+                            .as_deref()
                             .map(|s| truncate_summary(s, 240))
                             .or_else(|| {
                                 item.get("error")
@@ -452,6 +589,35 @@ pub fn parse_codex_notification(
                                 Some(code) => format!("exit {code}"),
                                 None => status_str.to_string(),
                             });
+                        if let Some(out_text) = raw_output {
+                            state
+                                .pending_subagent_actions
+                                .push(ExternalSubagentAction::Event {
+                                    call_id: call_id.clone(),
+                                    event: HarnessEvent::ToolOutputDelta {
+                                        turn_id: sub_turn_id.clone(),
+                                        call_id: item_id.clone(),
+                                        stream: if ok {
+                                            OutputStream::Stdout
+                                        } else {
+                                            OutputStream::Stderr
+                                        },
+                                        chunk: truncate_summary(&out_text, 8192),
+                                    },
+                                });
+                        }
+                        state
+                            .pending_subagent_actions
+                            .push(ExternalSubagentAction::Event {
+                                call_id: call_id.clone(),
+                                event: HarnessEvent::ToolCallFinished {
+                                    turn_id: sub_turn_id,
+                                    call_id: item_id,
+                                    ok,
+                                    duration_ms,
+                                    summary: summary.clone(),
+                                },
+                            });
                         events.push(HarnessEvent::SubagentEvent {
                             call_id,
                             kind: "tool_end".to_string(),
@@ -462,6 +628,24 @@ pub fn parse_codex_notification(
                     }
                     "reasoning" => {
                         if let Some(text) = extract_reasoning_text(item) {
+                            state
+                                .pending_subagent_actions
+                                .push(ExternalSubagentAction::Event {
+                                    call_id: call_id.clone(),
+                                    event: HarnessEvent::ThinkingDelta {
+                                        turn_id: sub_turn_id.clone(),
+                                        text: text.clone(),
+                                    },
+                                });
+                            state
+                                .pending_subagent_actions
+                                .push(ExternalSubagentAction::Event {
+                                    call_id: call_id.clone(),
+                                    event: HarnessEvent::ThinkingDone {
+                                        turn_id: sub_turn_id,
+                                        duration_ms: 0,
+                                    },
+                                });
                             events.push(HarnessEvent::SubagentEvent {
                                 call_id,
                                 kind: "thinking".to_string(),
@@ -472,6 +656,41 @@ pub fn parse_codex_notification(
                         }
                     }
                     _ => {}
+                }
+            }
+            "thread/tokenUsage/updated" | "tokenUsage" | "turn/tokenUsage" => {
+                if let Some(usage_event) = parse_codex_usage(&sub_turn_id, params)
+                    && let HarnessEvent::UsageUpdated {
+                        tokens_in,
+                        tokens_out,
+                        cache_read,
+                        cache_write,
+                        context_used,
+                        ..
+                    } = &usage_event
+                {
+                    let total = tokens_in
+                        .saturating_add(*tokens_out)
+                        .saturating_add(*cache_read)
+                        .saturating_add(*cache_write);
+                    let eff_total = if total > 0 { total } else { *context_used };
+                    let entry = state.subagent_tokens.entry(call_id.clone()).or_insert(0);
+                    *entry = (*entry).max(eff_total);
+                    let cur_tokens = *entry;
+                    let cur_uses = state.subagent_tool_uses.get(&call_id).copied();
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Event {
+                            call_id: call_id.clone(),
+                            event: usage_event,
+                        });
+                    state
+                        .pending_subagent_actions
+                        .push(ExternalSubagentAction::Progress {
+                            call_id,
+                            tokens_used: Some(cur_tokens),
+                            tool_uses: cur_uses,
+                        });
                 }
             }
             _ => {}
@@ -633,6 +852,8 @@ pub fn parse_codex_notification(
                             }
                         });
                     state.tool_starts.insert(call_id.clone(), Instant::now());
+                    let started_at = blirp_core::now_ms();
+                    state.subagent_start_ms.insert(call_id.clone(), started_at);
                     if state.active_subagents.insert(call_id.clone()) {
                         let desc = item
                             .get("description")
@@ -668,6 +889,7 @@ pub fn parse_codex_notification(
                                 agent_type,
                                 prompt,
                                 model_id: None,
+                                started_at: Some(started_at),
                             });
                     }
                     events.push(HarnessEvent::ToolCallStarted {
@@ -879,14 +1101,17 @@ pub fn parse_codex_notification(
                         } else {
                             SessionStatus::Completed
                         };
+                        state.subagent_start_ms.remove(&call_id);
+                        let tokens_used = state.subagent_tokens.remove(&call_id);
+                        let tool_uses = state.subagent_tool_uses.remove(&call_id);
                         state
                             .pending_subagent_actions
                             .push(ExternalSubagentAction::Finish {
                                 call_id: call_id.clone(),
                                 status,
                                 summary: collab_output.map(|s| truncate_summary(s, 16_000)),
-                                tokens_used: None,
-                                tool_uses: None,
+                                tokens_used,
+                                tool_uses,
                             });
                     }
                     events.push(HarnessEvent::ToolCallFinished {
@@ -1278,6 +1503,9 @@ fn finalize_open_codex_subagents(
 ) {
     let open: Vec<String> = state.active_subagents.drain().collect();
     for call_id in open {
+        state.subagent_start_ms.remove(&call_id);
+        let tokens_used = state.subagent_tokens.remove(&call_id);
+        let tool_uses = state.subagent_tool_uses.remove(&call_id);
         state
             .pending_subagent_actions
             .push(ExternalSubagentAction::Finish {
@@ -1288,8 +1516,8 @@ fn finalize_open_codex_subagents(
                     SessionStatus::Completed
                 },
                 summary: None,
-                tokens_used: None,
-                tool_uses: None,
+                tokens_used,
+                tool_uses,
             });
     }
     flush_codex_subagent_actions(cb, state);
@@ -3577,5 +3805,223 @@ mod tests {
         );
         assert!(pending_fallback_start.is_none());
         assert_eq!(queue.try_pop().unwrap().text, "fallback");
+    }
+
+    #[test]
+    fn codex_child_thread_emits_real_tool_events_usage_and_finish_totals() {
+        let mut state = CodexStreamState {
+            main_thread_id: Some("main-thread".into()),
+            ..CodexStreamState::default()
+        };
+
+        // 1. Parent launches collabAgentToolCall -> Start with started_at.
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/started",
+            &json!({
+                "threadId": "main-thread",
+                "item": {
+                    "id": "call_collab_42",
+                    "type": "collabAgentToolCall",
+                    "role": "Reviewer",
+                    "agentType": "reviewer",
+                    "prompt": "Check codex adapter",
+                    "receiverThreadIds": ["child-thread-42"]
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Start {
+                call_id,
+                description,
+                agent_type,
+                started_at: Some(ts),
+                ..
+            } if call_id == "call_collab_42"
+                && description == "Reviewer"
+                && agent_type == "reviewer"
+                && *ts > 0
+        )));
+        state.pending_subagent_actions.clear();
+
+        // 2. Child thread starts + finishes a shell tool call.
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/started",
+            &json!({
+                "threadId": "child-thread-42",
+                "item": {
+                    "id": "child_cmd_1",
+                    "type": "commandExecution",
+                    "command": ["cargo", "check"]
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolCallStarted {
+                    turn_id,
+                    call_id: inner_id,
+                    name,
+                    category: ToolCategory::Shell,
+                    ..
+                }
+            } if call_id == "call_collab_42"
+                && turn_id == "sub-call_collab_42"
+                && inner_id == "child_cmd_1"
+                && name == "Shell"
+        )));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Progress {
+                call_id,
+                tool_uses: Some(1),
+                ..
+            } if call_id == "call_collab_42"
+        )));
+        state.pending_subagent_actions.clear();
+
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/completed",
+            &json!({
+                "threadId": "child-thread-42",
+                "item": {
+                    "id": "child_cmd_1",
+                    "type": "commandExecution",
+                    "status": "completed",
+                    "exitCode": 0,
+                    "durationMs": 420,
+                    "aggregatedOutput": "Finished dev profile"
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolOutputDelta {
+                    call_id: inner_id,
+                    chunk,
+                    ..
+                }
+            } if call_id == "call_collab_42"
+                && inner_id == "child_cmd_1"
+                && chunk == "Finished dev profile"
+        )));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ToolCallFinished {
+                    call_id: inner_id,
+                    ok: true,
+                    duration_ms: 420,
+                    ..
+                }
+            } if call_id == "call_collab_42" && inner_id == "child_cmd_1"
+        )));
+        state.pending_subagent_actions.clear();
+
+        // 3. Child thread reasoning item emits ThinkingDelta + ThinkingDone.
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/completed",
+            &json!({
+                "threadId": "child-thread-42",
+                "item": {
+                    "id": "child_reason_1",
+                    "type": "reasoning",
+                    "summary": ["Analyzing diff"]
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ThinkingDelta { text, .. }
+            } if call_id == "call_collab_42" && text == "Analyzing diff"
+        )));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::ThinkingDone { .. }
+            } if call_id == "call_collab_42"
+        )));
+        state.pending_subagent_actions.clear();
+
+        // 4. Child thread token usage emits UsageUpdated + Progress.
+        let _ = parse_codex_notification(
+            "turn_main",
+            "thread/tokenUsage/updated",
+            &json!({
+                "threadId": "child-thread-42",
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 1200,
+                        "outputTokens": 300,
+                        "cachedInputTokens": 500
+                    },
+                    "modelContextWindow": 200_000
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::UsageUpdated {
+                    tokens_in: 1200,
+                    tokens_out: 300,
+                    cache_read: 500,
+                    ..
+                }
+            } if call_id == "call_collab_42"
+        )));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Progress {
+                call_id,
+                tokens_used: Some(2000),
+                tool_uses: Some(1),
+            } if call_id == "call_collab_42"
+        )));
+        state.pending_subagent_actions.clear();
+
+        // 5. Parent collabAgentToolCall finishes with accumulated tokens_used & tool_uses.
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/completed",
+            &json!({
+                "threadId": "main-thread",
+                "item": {
+                    "id": "call_collab_42",
+                    "type": "collabAgentToolCall",
+                    "status": "completed",
+                    "output": "All clear"
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Finish {
+                call_id,
+                status: SessionStatus::Completed,
+                summary: Some(sum),
+                tokens_used: Some(2000),
+                tool_uses: Some(1),
+            } if call_id == "call_collab_42" && sum == "All clear"
+        )));
     }
 }

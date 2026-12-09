@@ -1406,7 +1406,7 @@ pub async fn probe_agy_rate_limits(config: &Config) -> Option<ProviderQuota> {
         for var in STRIP_ENV_VARS {
             std_cmd.env_remove(var);
         }
-        let out = blirp_core::process::run(std_cmd, AGY_PROBE_TIMEOUT, 256 * 1024).ok()?;
+        let out = blirp_core::process::run_isolated(std_cmd, AGY_PROBE_TIMEOUT, 256 * 1024).ok()?;
         if !out.success() {
             return None;
         }
@@ -1558,7 +1558,8 @@ pub async fn probe_claude_rate_limits(
             auth_cmd.env_remove(var);
         }
         let auth_out =
-            blirp_core::process::run(auth_cmd, CLAUDE_AUTH_STATUS_TIMEOUT, 64 * 1024).ok()?;
+            blirp_core::process::run_isolated(auth_cmd, CLAUDE_AUTH_STATUS_TIMEOUT, 64 * 1024)
+                .ok()?;
         let (logged_in, plan_type) =
             parse_claude_auth_status_json(&String::from_utf8_lossy(&auth_out.stdout))?;
         if !logged_in {
@@ -1577,7 +1578,8 @@ pub async fn probe_claude_rate_limits(
         if let Some(url) = proxy_base_url.as_deref() {
             std_cmd.env("ANTHROPIC_BASE_URL", url);
         }
-        let out = blirp_core::process::run(std_cmd, CLAUDE_PROBE_TIMEOUT, 512 * 1024).ok()?;
+        let out =
+            blirp_core::process::run_isolated(std_cmd, CLAUDE_PROBE_TIMEOUT, 512 * 1024).ok()?;
         parse_claude_probe_stdout(&String::from_utf8_lossy(&out.stdout), plan_type)
     })
     .await

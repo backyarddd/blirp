@@ -5,8 +5,9 @@
 //! with zero PTY allocation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use blirp_core::config::{Config, McpServerConfig, McpTransport};
@@ -35,8 +36,11 @@ pub struct AcpStreamState {
     pub final_text: String,
     pub started_tools: HashSet<String>,
     pub tool_starts: HashMap<String, Instant>,
+    pub tool_start_ms: HashMap<String, i64>,
     pub tool_categories: HashMap<String, ToolCategory>,
     pub tool_commands: HashMap<String, (String, Option<String>)>,
+    pub update_steps_tools: HashSet<String>,
+    pub board_emitted_tools: HashSet<String>,
     pub last_tool_output: HashMap<String, String>,
     pub finished_tools: HashSet<String>,
     pub thinking_started: Option<Instant>,
@@ -44,6 +48,7 @@ pub struct AcpStreamState {
     pub last_context_limit: i64,
     pub subagent_calls: HashSet<String>,
     pub active_subagents: HashSet<String>,
+    pub attached_subagents: Arc<AtomicUsize>,
     pub has_blirp_mcp: bool,
     pub blirp_mcp_calls: HashSet<String>,
     pub active_blirp_mcp_calls: HashSet<String>,
@@ -62,6 +67,10 @@ impl std::fmt::Debug for AcpStreamState {
             .field("started_tools", &self.started_tools.len())
             .field("finished_tools", &self.finished_tools.len())
             .field("active_subagents", &self.active_subagents.len())
+            .field(
+                "attached_subagents",
+                &self.attached_subagents.load(Ordering::Relaxed),
+            )
             .field("last_context_used", &self.last_context_used)
             .field("last_context_limit", &self.last_context_limit)
             .finish()
@@ -380,7 +389,14 @@ pub fn parse_acp_session_update(
 
             if state.started_tools.insert(call_id.clone()) {
                 state.tool_starts.insert(call_id.clone(), Instant::now());
+                state
+                    .tool_start_ms
+                    .insert(call_id.clone(), blirp_core::now_ms());
                 state.tool_categories.insert(call_id.clone(), category);
+                let is_steps = is_acp_update_steps_tool(&name);
+                if is_steps {
+                    state.update_steps_tools.insert(call_id.clone());
+                }
                 if category == ToolCategory::Shell {
                     let cmd = input_preview
                         .get("command")
@@ -404,6 +420,7 @@ pub fn parse_acp_session_update(
                 {
                     queue_acp_subagent_start(&call_id, &input_preview, state);
                 }
+                let steps_args = is_steps.then(|| (name.clone(), input_preview.clone()));
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
@@ -411,6 +428,11 @@ pub fn parse_acp_session_update(
                     category,
                     input_preview,
                 });
+                if let Some((steps_name, steps_input)) = steps_args
+                    && maybe_emit_acp_update_steps_board(&steps_name, &steps_input, &mut events)
+                {
+                    state.board_emitted_tools.insert(call_id.clone());
+                }
             }
 
             emit_acp_tool_diffs(turn_id, &call_id, update, &mut events);
@@ -454,6 +476,9 @@ pub fn parse_acp_session_update(
                 if state.active_subagents.remove(&call_id) {
                     queue_acp_subagent_finish(&call_id, status, raw_output.as_deref(), state);
                 }
+                state.tool_start_ms.remove(&call_id);
+                state.update_steps_tools.remove(&call_id);
+                state.board_emitted_tools.remove(&call_id);
                 state.active_blirp_mcp_calls.remove(&call_id);
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
@@ -511,7 +536,14 @@ pub fn parse_acp_session_update(
                     state.subagent_calls.insert(call_id.clone());
                 }
                 state.tool_starts.insert(call_id.clone(), Instant::now());
+                state
+                    .tool_start_ms
+                    .insert(call_id.clone(), blirp_core::now_ms());
                 state.tool_categories.insert(call_id.clone(), category);
+                let is_steps = is_acp_update_steps_tool(&name);
+                if is_steps {
+                    state.update_steps_tools.insert(call_id.clone());
+                }
                 if category == ToolCategory::Shell {
                     let cmd = input_preview
                         .get("command")
@@ -535,6 +567,7 @@ pub fn parse_acp_session_update(
                 {
                     queue_acp_subagent_start(&call_id, &input_preview, state);
                 }
+                let steps_args = is_steps.then(|| (name.clone(), input_preview.clone()));
                 events.push(HarnessEvent::ToolCallStarted {
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
@@ -542,6 +575,11 @@ pub fn parse_acp_session_update(
                     category,
                     input_preview,
                 });
+                if let Some((steps_name, steps_input)) = steps_args
+                    && maybe_emit_acp_update_steps_board(&steps_name, &steps_input, &mut events)
+                {
+                    state.board_emitted_tools.insert(call_id.clone());
+                }
             } else if !state.subagent_calls.contains(&call_id)
                 && !state.blirp_mcp_calls.contains(&call_id)
             {
@@ -572,6 +610,29 @@ pub fn parse_acp_session_update(
                 }
             }
 
+            if !state.board_emitted_tools.contains(&call_id) {
+                let name_hint = update
+                    .get("title")
+                    .or_else(|| update.get("name"))
+                    .or_else(|| update.get("kind"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                let is_steps = is_acp_update_steps_tool(name_hint)
+                    || state.update_steps_tools.contains(&call_id);
+                if is_steps
+                    && let Some(input_hint) = update.get("rawInput").or_else(|| update.get("input"))
+                {
+                    let eff_name = if is_acp_update_steps_tool(name_hint) {
+                        name_hint
+                    } else {
+                        "update_steps"
+                    };
+                    if maybe_emit_acp_update_steps_board(eff_name, input_hint, &mut events) {
+                        state.board_emitted_tools.insert(call_id.clone());
+                    }
+                }
+            }
+
             emit_acp_tool_diffs(turn_id, &call_id, update, &mut events);
 
             let output = extract_acp_tool_output(update);
@@ -593,7 +654,10 @@ pub fn parse_acp_session_update(
                     },
                     chunk: delta.clone(),
                 });
-                if state.subagent_calls.contains(&call_id) {
+                let is_transcript_launch = is_terminal_tool_status(status)
+                    && status == "completed"
+                    && extract_acp_subagent_transcript_path(text).is_some();
+                if state.subagent_calls.contains(&call_id) && !is_transcript_launch {
                     events.push(HarnessEvent::SubagentEvent {
                         call_id: call_id.clone(),
                         kind: "progress".into(),
@@ -641,6 +705,9 @@ pub fn parse_acp_session_update(
                 if state.active_subagents.remove(&call_id) {
                     queue_acp_subagent_finish(&call_id, status, output.as_deref(), state);
                 }
+                state.tool_start_ms.remove(&call_id);
+                state.update_steps_tools.remove(&call_id);
+                state.board_emitted_tools.remove(&call_id);
                 state.active_blirp_mcp_calls.remove(&call_id);
                 events.push(HarnessEvent::ToolCallFinished {
                     turn_id: turn_id.to_string(),
@@ -1214,6 +1281,190 @@ fn emit_acp_tool_diffs(
     }
 }
 
+fn is_acp_update_steps_tool(name: &str) -> bool {
+    let trimmed = name.trim();
+    let stripped = trimmed
+        .strip_prefix("Run ")
+        .or_else(|| trimmed.strip_prefix("run "))
+        .unwrap_or(trimmed)
+        .trim();
+    stripped.eq_ignore_ascii_case("update_steps")
+        || stripped.eq_ignore_ascii_case("update_board")
+        || stripped.eq_ignore_ascii_case("todowrite")
+}
+
+fn maybe_emit_acp_update_steps_board(
+    name: &str,
+    input: &JsonValue,
+    events: &mut Vec<HarnessEvent>,
+) -> bool {
+    if !is_acp_update_steps_tool(name) {
+        return false;
+    }
+    let Some(entries) = input
+        .get("steps")
+        .or_else(|| input.get("Steps"))
+        .or_else(|| input.get("items"))
+        .or_else(|| input.get("Items"))
+        .or_else(|| input.get("todos"))
+        .or_else(|| input.get("Todos"))
+        .and_then(JsonValue::as_array)
+    else {
+        return false;
+    };
+    let items: Vec<BoardItem> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let title = entry
+                .get("title")
+                .or_else(|| entry.get("Title"))
+                .or_else(|| entry.get("content"))
+                .or_else(|| entry.get("Content"))
+                .or_else(|| entry.get("step"))
+                .or_else(|| entry.get("Step"))
+                .and_then(JsonValue::as_str)?
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return None;
+            }
+            let id = entry
+                .get("id")
+                .or_else(|| entry.get("Id"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("step-{}", idx + 1));
+            let status = match entry
+                .get("status")
+                .or_else(|| entry.get("Status"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "done" | "completed" => BoardStatus::Done,
+                "in_progress" | "inprogress" | "in-progress" | "active" | "working" => {
+                    BoardStatus::InProgress
+                }
+                "blocked" | "failed" | "skipped" => BoardStatus::Blocked,
+                _ => BoardStatus::Pending,
+            };
+            Some(BoardItem { id, title, status })
+        })
+        .collect();
+    if items.is_empty() {
+        return false;
+    }
+    events.push(HarnessEvent::BoardUpdated { items });
+    true
+}
+
+fn percent_decode_uri_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = u8::try_from((hi << 4) | lo).ok()?;
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn extract_log_absolute_uri(raw_output: &str) -> Option<String> {
+    if let (Some(start), Some(end)) = (raw_output.find('{'), raw_output.rfind('}'))
+        && start < end
+        && let Ok(val) = serde_json::from_str::<JsonValue>(&raw_output[start..=end])
+        && let Some(uri) = val.get("logAbsoluteUri").and_then(JsonValue::as_str)
+    {
+        return Some(uri.to_string());
+    }
+    let key = "\"logAbsoluteUri\"";
+    let key_idx = raw_output.find(key)?;
+    let rest = raw_output[key_idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return serde_json::from_str::<String>(&rest[..=i]).ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn extract_acp_subagent_transcript_path(raw_output: &str) -> Option<PathBuf> {
+    let uri = extract_log_absolute_uri(raw_output)?;
+    let rest = uri.strip_prefix("file://")?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode_uri_path(rest)?;
+    if decoded.starts_with("//") || decoded.starts_with("\\\\") || decoded.starts_with("/\\\\") {
+        return None;
+    }
+    let bytes = decoded.as_bytes();
+    let local_str = if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    if local_str.starts_with("\\\\") || local_str.starts_with("//") {
+        return None;
+    }
+    let path = PathBuf::from(local_str);
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::Prefix(p)
+                if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+        return None;
+    }
+    Some(path)
+}
+
 fn queue_acp_subagent_start(call_id: &str, input: &JsonValue, state: &mut AcpStreamState) {
     let description = input
         .get("description")
@@ -1247,6 +1498,11 @@ fn queue_acp_subagent_start(call_id: &str, input: &JsonValue, state: &mut AcpStr
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
         .map(str::to_string);
+    let started_at = state
+        .tool_start_ms
+        .get(call_id)
+        .copied()
+        .or_else(|| Some(blirp_core::now_ms()));
     state
         .pending_subagent_actions
         .push(ExternalSubagentAction::Start {
@@ -1255,6 +1511,7 @@ fn queue_acp_subagent_start(call_id: &str, input: &JsonValue, state: &mut AcpStr
             agent_type,
             prompt,
             model_id,
+            started_at,
         });
 }
 
@@ -1269,6 +1526,17 @@ fn queue_acp_subagent_finish(
         "cancelled" | "canceled" => SessionStatus::Detached,
         _ => SessionStatus::Completed,
     };
+    if sess_status == SessionStatus::Completed
+        && let Some(transcript_path) = raw_output.and_then(extract_acp_subagent_transcript_path)
+    {
+        state
+            .pending_subagent_actions
+            .push(ExternalSubagentAction::AttachTranscript {
+                call_id: call_id.to_string(),
+                transcript_path,
+            });
+        return;
+    }
     let summary = raw_output
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1366,6 +1634,7 @@ fn maybe_track_acp_background_shell(
             || out.contains("completed")
             || !ok
         {
+            state.active_bg_tasks.remove(tid);
             let status = if !ok || out.contains("failed") {
                 BackgroundShellStatus::Failed
             } else {
@@ -1426,6 +1695,9 @@ fn clear_open_acp_tools_on_steer(
     tx: &UnboundedSender<HarnessEvent>,
 ) {
     let open_tools: Vec<(String, Instant)> = state.tool_starts.drain().collect();
+    state.tool_start_ms.clear();
+    state.update_steps_tools.clear();
+    state.board_emitted_tools.clear();
     for (call_id, started) in open_tools {
         if state.finished_tools.insert(call_id.clone()) {
             let _ = tx.send(HarnessEvent::ToolCallFinished {
@@ -1783,10 +2055,12 @@ enum DrainCancelOutcome {
 }
 
 fn acp_steer_gate(state: &AcpStreamState) -> (bool, bool) {
-    let allow_any_steer =
-        state.active_subagents.is_empty() && state.active_blirp_mcp_calls.is_empty();
-    let allow_system_notice = allow_any_steer && state.tool_starts.is_empty();
-    (allow_any_steer, allow_system_notice)
+    let busy = !state.tool_starts.is_empty()
+        || !state.active_subagents.is_empty()
+        || !state.active_blirp_mcp_calls.is_empty()
+        || !state.active_bg_tasks.is_empty()
+        || state.attached_subagents.load(Ordering::Acquire) > 0;
+    if busy { (false, false) } else { (true, true) }
 }
 
 async fn recv_optional_steer_matching(
@@ -2001,9 +2275,10 @@ async fn wait_for_acp_response_with_steer(
     }
 
     loop {
-        // Never interrupt active ACP subagents or active blirp MCP spawn calls on mid-turn
-        // steer; also defer SystemNotice steers until all active tools finish so
-        // `session/cancel` only hands off at a clean tool boundary.
+        // Never interrupt active tools, shells, background shell tasks, active ACP
+        // subagents, active blirp MCP calls, or attached subagent transcript tailers
+        // on steer. Buffered steers drain cleanly via a fresh `session/prompt` once
+        // the current prompt completes (zero `session/cancel`).
         let (allow_any_steer, allow_system_notice) = acp_steer_gate(state);
         let steer_for_select = if allow_any_steer { steer } else { None };
         let ev = tokio::select! {
@@ -2248,6 +2523,10 @@ pub async fn run_turn(
             .extra_mcp_servers
             .iter()
             .any(|s| s.enabled && s.name.to_ascii_lowercase().contains("blirp")),
+        attached_subagents: req
+            .active_attached_subagents
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(0))),
         ..AcpStreamState::default()
     };
     let mut next_id: u64 = 1;
@@ -2600,7 +2879,86 @@ pub async fn run_turn(
                     discovered_commands: state.discovered_commands,
                 });
             }
-            AcpWaitOutcome::Response(res) => break res,
+            AcpWaitOutcome::Response(Ok(res)) => {
+                if cancel.is_cancelled() {
+                    break Ok(res);
+                }
+                if let Some(q) = req.steer.as_ref()
+                    && let Some(mut msg) = q.try_pop()
+                {
+                    let (usage_ev, _) = parse_acp_prompt_response(&req.turn_id, &res);
+                    if let Some(mut ev) = usage_ev {
+                        if let HarnessEvent::UsageUpdated {
+                            ref mut context_limit,
+                            ..
+                        } = ev
+                            && *context_limit == 0
+                            && state.last_context_limit > 0
+                        {
+                            *context_limit = state.last_context_limit;
+                        }
+                        let _ = tx.send(ev);
+                    }
+                    if let Some(started) = state.thinking_started.take() {
+                        let _ = tx.send(HarnessEvent::ThinkingDone {
+                            turn_id: req.turn_id.clone(),
+                            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                        });
+                    }
+                    if msg.kind == super::SteerKind::SystemNotice {
+                        for extra in q.drain_system_notices() {
+                            if !extra.text.trim().is_empty() {
+                                if !msg.text.trim().is_empty() {
+                                    msg.text.push_str("\n\n---\n\n");
+                                }
+                                msg.text.push_str(&extra.text);
+                            }
+                        }
+                    }
+                    pending_steered = Some(msg.clone());
+                    let board = req
+                        .board_reader
+                        .as_ref()
+                        .map(|reader| reader())
+                        .unwrap_or_default();
+                    let framed = match msg.kind {
+                        super::SteerKind::SystemNotice => {
+                            crate::context::format_subagent_notification_steer(
+                                &msg.text,
+                                Some(&accumulated_prompt),
+                                &board,
+                                false,
+                            )
+                        }
+                        super::SteerKind::User => crate::context::format_mid_turn_steer(
+                            &msg.text,
+                            Some(&accumulated_prompt),
+                            &board,
+                            false,
+                        ),
+                    };
+                    if !msg.text.trim().is_empty() {
+                        match msg.kind {
+                            super::SteerKind::SystemNotice => {
+                                accumulated_prompt
+                                    .push_str("\n\n[Background subagent result delivered]");
+                            }
+                            super::SteerKind::User => {
+                                accumulated_prompt.push_str(&format!(
+                                    "\n\nFollow-up update:\n{}",
+                                    msg.text.trim()
+                                ));
+                            }
+                        }
+                    }
+                    current_prompt = if framed.is_empty() { msg.text } else { framed };
+                    current_attachments = msg.attachments;
+                    is_first_prompt_in_turn = false;
+                    continue;
+                }
+                break Ok(res);
+            }
+            AcpWaitOutcome::Response(Err(err)) => break Err(err),
         }
     };
 
@@ -3837,7 +4195,10 @@ mod tests {
         );
         assert!(matches!(
             steps_ev.as_slice(),
-            [HarnessEvent::ToolCallStarted { name, category: ToolCategory::Plan, .. }] if name == "update_steps"
+            [
+                HarnessEvent::ToolCallStarted { name, category: ToolCategory::Plan, .. },
+                HarnessEvent::BoardUpdated { items }
+            ] if name == "update_steps" && items.len() == 1 && items[0].title == "Audit"
         ));
 
         // 2. PascalCase `CommandLine` is normalized to `command`, and bg task output registers a BackgroundShell.
@@ -3875,6 +4236,33 @@ mod tests {
             a,
             ExternalShellAction::Upsert { id, command, origin: BackgroundShellOrigin::Acp, status: BackgroundShellStatus::Running, .. }
                 if id == "sess/task-99" && command == "cargo test --workspace"
+        )));
+        assert!(state.active_bg_tasks.contains_key("sess/task-99"));
+
+        // Normal background shell exit must remove task id from `active_bg_tasks`.
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_bg_poll",
+                    "title": "manage_task",
+                    "kind": "other",
+                    "status": "completed",
+                    "rawInput": { "TaskId": "sess/task-99", "Action": "status" },
+                    "content": [{ "type": "content", "content": { "type": "text", "text": "Task exited with status 0" } }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            state.active_bg_tasks.is_empty(),
+            "active_bg_tasks must be cleared after normal bg shell exit"
+        );
+        assert!(state.pending_shell_actions.iter().any(|a| matches!(
+            a,
+            ExternalShellAction::Finish { id, status: BackgroundShellStatus::Completed, .. }
+                if id == "sess/task-99"
         )));
 
         // 3. ACP `diff` content blocks emit `HarnessEvent::FileDiff`.
@@ -4167,7 +4555,7 @@ mod tests {
             already_persisted: true,
         });
 
-        // Start a normal tool call: User steers are allowed, SystemNotice is deferred.
+        // Start a normal tool call: ALL steers are deferred so active tools are never cancelled.
         let _ = parse_acp_session_update(
             "t1",
             &json!({
@@ -4181,7 +4569,7 @@ mod tests {
             }),
             &mut state,
         );
-        assert_eq!(acp_steer_gate(&state), (true, false));
+        assert_eq!(acp_steer_gate(&state), (false, false));
 
         let deferred = tokio::time::timeout(
             Duration::from_millis(30),
@@ -4193,7 +4581,7 @@ mod tests {
             "SystemNotice must be deferred while tool_starts is non-empty"
         );
 
-        // Start a blirp MCP spawn call: ALL steers are deferred while active.
+        // Start a blirp MCP spawn call: ALL steers remain deferred while active.
         let _ = parse_acp_session_update(
             "t1",
             &json!({
@@ -4209,7 +4597,7 @@ mod tests {
         );
         assert_eq!(acp_steer_gate(&state), (false, false));
 
-        // Finish the MCP spawn call; regular tool is still active so SystemNotice stays deferred.
+        // Finish the MCP spawn call; regular tool is still active so ALL steers stay deferred.
         let _ = parse_acp_session_update(
             "t1",
             &json!({
@@ -4221,7 +4609,7 @@ mod tests {
             }),
             &mut state,
         );
-        assert_eq!(acp_steer_gate(&state), (true, false));
+        assert_eq!(acp_steer_gate(&state), (false, false));
 
         // Finish the regular tool call: gate opens and SystemNotice is delivered immediately.
         let _ = parse_acp_session_update(
@@ -4244,6 +4632,38 @@ mod tests {
         .expect("SystemNotice should deliver once tools finish");
         assert_eq!(delivered.kind, super::super::SteerKind::SystemNotice);
         assert_eq!(delivered.text, "Subagent done");
+    }
+
+    #[test]
+    fn acp_steer_gate_blocks_on_tools_subagents_bg_tasks_and_attached_subagents() {
+        let mut state = AcpStreamState::default();
+        assert_eq!(acp_steer_gate(&state), (true, true));
+
+        // Active tool blocks all steers.
+        state.tool_starts.insert("tc_1".into(), Instant::now());
+        assert_eq!(acp_steer_gate(&state), (false, false));
+        state.tool_starts.clear();
+        assert_eq!(acp_steer_gate(&state), (true, true));
+
+        // Active subagent blocks all steers.
+        state.active_subagents.insert("sub_1".into());
+        assert_eq!(acp_steer_gate(&state), (false, false));
+        state.active_subagents.clear();
+        assert_eq!(acp_steer_gate(&state), (true, true));
+
+        // Active background shell task blocks all steers.
+        state
+            .active_bg_tasks
+            .insert("task_1".into(), "cargo test".into());
+        assert_eq!(acp_steer_gate(&state), (false, false));
+        state.active_bg_tasks.clear();
+        assert_eq!(acp_steer_gate(&state), (true, true));
+
+        // Active attached subagent transcript tailer blocks all steers.
+        state.attached_subagents.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(acp_steer_gate(&state), (false, false));
+        state.attached_subagents.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(acp_steer_gate(&state), (true, true));
     }
 
     #[test]
@@ -4290,5 +4710,238 @@ mod tests {
                 ..
             } if turn_id == "t1" && call_id == "tc_slow" && summary == "cancelled"
         ));
+    }
+
+    #[test]
+    fn extract_acp_subagent_transcript_path_parses_windows_and_unix_uris() {
+        let win_raw = r#"Subagent started: {"conversationId":"abc","logAbsoluteUri":"file:///C:/Users/david/My%20Docs/brain/abc/transcript.jsonl"}"#;
+        assert_eq!(
+            extract_acp_subagent_transcript_path(win_raw),
+            Some(PathBuf::from(
+                "C:/Users/david/My Docs/brain/abc/transcript.jsonl"
+            ))
+        );
+
+        let unix_raw =
+            r#"{"logAbsoluteUri":"file:///Users/david/my%20workspace/sub/transcript.jsonl"}"#;
+        assert_eq!(
+            extract_acp_subagent_transcript_path(unix_raw),
+            Some(PathBuf::from(
+                "/Users/david/my workspace/sub/transcript.jsonl"
+            ))
+        );
+
+        // Reject traversal, UNC/remote hosts, non-transcript filenames, and non-file schemes.
+        assert!(
+            extract_acp_subagent_transcript_path(
+                r#"{"logAbsoluteUri":"file:///C:/Users/../etc/transcript.jsonl"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            extract_acp_subagent_transcript_path(
+                r#"{"logAbsoluteUri":"file://server/share/transcript.jsonl"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            extract_acp_subagent_transcript_path(
+                r#"{"logAbsoluteUri":"file:////server/share/transcript.jsonl"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            extract_acp_subagent_transcript_path(
+                r#"{"logAbsoluteUri":"file:///C:/Users/david/other.jsonl"}"#
+            )
+            .is_none()
+        );
+        assert!(
+            extract_acp_subagent_transcript_path(
+                r#"{"logAbsoluteUri":"https://example.com/transcript.jsonl"}"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn acp_invoke_subagent_attaches_transcript_instead_of_finishing_at_launch() {
+        let mut state = AcpStreamState::default();
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_agy_sub",
+                    "title": "Run invoke_subagent",
+                    "kind": "execute",
+                    "rawInput": {
+                        "Role": "Explorer",
+                        "TypeName": "research",
+                        "Prompt": "Inspect engine"
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(state.active_subagents.contains("tc_agy_sub"));
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Start {
+                call_id,
+                description,
+                started_at: Some(ts),
+                ..
+            } if call_id == "tc_agy_sub" && description == "Explorer" && *ts > 0
+        )));
+
+        state.pending_subagent_actions.clear();
+        let _ = parse_acp_session_update(
+            "t1",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_agy_sub",
+                    "status": "completed",
+                    "content": [{
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": r#"{"conversationId":"sub-1","logAbsoluteUri":"file:///C:/Users/david/brain/sub-1/transcript.jsonl"}"#
+                        }
+                    }]
+                }
+            }),
+            &mut state,
+        );
+        assert!(!state.active_subagents.contains("tc_agy_sub"));
+        assert!(
+            !state
+                .pending_subagent_actions
+                .iter()
+                .any(|a| matches!(a, ExternalSubagentAction::Finish { .. })),
+            "launch completion with logAbsoluteUri must not emit Finish"
+        );
+        assert!(
+            !state.pending_subagent_actions.iter().any(|a| matches!(
+                a,
+                ExternalSubagentAction::Event {
+                    event: HarnessEvent::TextDelta { .. },
+                    ..
+                }
+            )),
+            "launch completion with logAbsoluteUri must not emit raw launch JSON TextDelta"
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::AttachTranscript {
+                call_id,
+                transcript_path,
+            } if call_id == "tc_agy_sub"
+                && transcript_path == Path::new("C:/Users/david/brain/sub-1/transcript.jsonl")
+        )));
+    }
+
+    #[test]
+    fn acp_update_steps_emits_board_updated() {
+        let mut state = AcpStreamState::default();
+        let evs = parse_acp_session_update(
+            "t_plan",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_steps_1",
+                    "title": "Run update_steps",
+                    "kind": "execute",
+                    "rawInput": {
+                        "steps": [
+                            { "title": "Inspect ACP adapter", "status": "completed" },
+                            { "content": "Wire transcript tailer", "status": "in_progress" },
+                            { "step": "Run cargo test", "status": "pending" },
+                            { "title": "Blocked step", "status": "skipped" }
+                        ]
+                    }
+                }
+            }),
+            &mut state,
+        );
+        let board = evs.iter().find_map(|e| match e {
+            HarnessEvent::BoardUpdated { items } => Some(items),
+            _ => None,
+        });
+        let items = board.expect("expected BoardUpdated event from update_steps");
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].title, "Inspect ACP adapter");
+        assert_eq!(items[0].status, BoardStatus::Done);
+        assert_eq!(items[1].title, "Wire transcript tailer");
+        assert_eq!(items[1].status, BoardStatus::InProgress);
+        assert_eq!(items[2].title, "Run cargo test");
+        assert_eq!(items[2].status, BoardStatus::Pending);
+        assert_eq!(items[3].title, "Blocked step");
+        assert_eq!(items[3].status, BoardStatus::Blocked);
+
+        // Follow-up tool_call_update repeating the same steps must not emit duplicate BoardUpdated.
+        let followup = parse_acp_session_update(
+            "t_plan",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_steps_1",
+                    "status": "completed",
+                    "rawInput": {
+                        "steps": [
+                            { "title": "Inspect ACP adapter", "status": "completed" }
+                        ]
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            !followup
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::BoardUpdated { .. }))
+        );
+
+        // If tool_call had empty rawInput and tool_call_update supplies steps, BoardUpdated emits on update.
+        let start_empty = parse_acp_session_update(
+            "t_plan",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc_steps_2",
+                    "title": "update_steps",
+                    "kind": "execute",
+                    "rawInput": {}
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            !start_empty
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::BoardUpdated { .. }))
+        );
+        let update_with_steps = parse_acp_session_update(
+            "t_plan",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_steps_2",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "steps": [{ "title": "Late step", "status": "working" }]
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert!(update_with_steps.iter().any(|e| matches!(
+            e,
+            HarnessEvent::BoardUpdated { items }
+                if items.len() == 1
+                    && items[0].title == "Late step"
+                    && items[0].status == BoardStatus::InProgress
+        )));
     }
 }

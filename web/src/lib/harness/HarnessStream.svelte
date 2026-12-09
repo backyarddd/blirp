@@ -42,6 +42,7 @@
   import SubagentBlock from './SubagentBlock.svelte';
   import {
     extractCodeExecDetails,
+    extractPlanSteps,
     extractShellCommand,
     formatDurationMs,
     formatSubagentToolLine,
@@ -1195,41 +1196,74 @@
         {:else if entry.item.kind === 'tool'}
           {@const t = entry.item}
           {@const open = expandedTools.has(t.id)}
-          {@const formatted = formatSubagentToolLine(t.name, t.inputPreview)}
-          <div class="tool-block" data-call-id={t.callId}>
-            <button
-              type="button"
-              class="tool-row"
-              aria-expanded={open}
-              onclick={() => toggleSet(expandedTools, t.id)}
-            >
-              {#if open}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
-              <span class="tool-dot" class:running={!t.finished} class:ok={t.ok === true} class:fail={t.ok === false}></span>
-              <span class="tool-verb">{formatted.verb}</span>
-              {#if formatted.target}
-                <span class="mono tool-target ellipsis" title={formatted.target}>{formatted.target}</span>
-              {/if}
-              <span class="spacer"></span>
-              {#if t.summary}
-                <span class="faint mono small ellipsis max-sum">{t.summary}</span>
-              {:else if !t.finished}
-                <span class="faint mono small">running…</span>
-              {/if}
-              {#if !isChildSession && t.durationMs !== null}
-                <span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>
-              {/if}
-            </button>
-            {#if open}
-              <div class="tool-detail mono">
-                {#if t.inputPreview !== null}
-                  <pre class="detail-pre hljs">{@html formatJsonHighlighted(t.inputPreview)}</pre>
+          {@const planSteps = extractPlanSteps(t.name, t.inputPreview)}
+          {#if planSteps}
+            {@const doneCount = planSteps.filter((s) => s.status === 'done').length}
+            {@const activeStep = planSteps.find((s) => s.status === 'in_progress')}
+            <div class="plan-card" data-call-id={t.callId}>
+              <button
+                type="button"
+                class="plan-head"
+                aria-expanded={open}
+                onclick={() => toggleSet(expandedTools, t.id)}
+              >
+                {#if open}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
+                <span class="plan-title">Plan</span>
+                <span class="plan-count mono num">{doneCount}/{planSteps.length} done</span>
+                {#if !open && activeStep}
+                  <span class="plan-active-preview ellipsis" title={activeStep.title}>· {activeStep.title}</span>
                 {/if}
-                {#if t.output}
-                  <pre class="detail-pre out hljs">{@html highlightToolOutput(t.output, t.inputPreview)}</pre>
+              </button>
+              {#if open}
+                <ul class="plan-steps">
+                  {#each planSteps as step, sIdx (sIdx)}
+                    <li class="plan-step status-{step.status}">
+                      <span class="plan-glyph mono" aria-hidden="true">
+                        {#if step.status === 'done'}✓{:else if step.status === 'in_progress'}●{:else if step.status === 'blocked'}×{:else}○{/if}
+                      </span>
+                      <span class="plan-step-text">{step.title}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {:else}
+            {@const formatted = formatSubagentToolLine(t.name, t.inputPreview)}
+            <div class="tool-block" data-call-id={t.callId}>
+              <button
+                type="button"
+                class="tool-row"
+                aria-expanded={open}
+                onclick={() => toggleSet(expandedTools, t.id)}
+              >
+                {#if open}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
+                <span class="tool-dot" class:running={!t.finished} class:ok={t.ok === true} class:fail={t.ok === false}></span>
+                <span class="tool-verb">{formatted.verb}</span>
+                {#if formatted.target}
+                  <span class="mono tool-target ellipsis" title={formatted.target}>{formatted.target}</span>
                 {/if}
-              </div>
-            {/if}
-          </div>
+                <span class="spacer"></span>
+                {#if t.summary}
+                  <span class="faint mono small ellipsis max-sum">{t.summary}</span>
+                {:else if !t.finished}
+                  <span class="faint mono small">running…</span>
+                {/if}
+                {#if !isChildSession && t.durationMs !== null}
+                  <span class="faint mono num small">{formatDurationMs(t.durationMs)}</span>
+                {/if}
+              </button>
+              {#if open}
+                <div class="tool-detail mono">
+                  {#if t.inputPreview !== null}
+                    <pre class="detail-pre hljs">{@html formatJsonHighlighted(t.inputPreview)}</pre>
+                  {/if}
+                  {#if t.output}
+                    <pre class="detail-pre out hljs">{@html highlightToolOutput(t.output, t.inputPreview)}</pre>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
         {:else if entry.item.kind === 'model_switch'}
           <div class="divider mono small">
             <span class="line"></span>
@@ -2160,6 +2194,95 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     border-top: 1px solid var(--border);
+  }
+
+  .plan-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .plan-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border: 0;
+    background: var(--panel-2);
+    color: var(--text-2);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    min-width: 0;
+    transition: background-color 0.12s ease;
+  }
+  .plan-head:hover {
+    background: var(--panel-3);
+  }
+  .plan-title {
+    font-weight: 600;
+    color: var(--text);
+    flex: none;
+  }
+  .plan-count {
+    font-size: 11px;
+    color: var(--text-3);
+    flex: none;
+  }
+  .plan-active-preview {
+    font-size: 11.5px;
+    color: var(--text-2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .plan-steps {
+    list-style: none;
+    margin: 0;
+    padding: 6px 10px 7px;
+    display: grid;
+    gap: 4px;
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .plan-step {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-2);
+    min-width: 0;
+  }
+  .plan-glyph {
+    width: 12px;
+    text-align: center;
+    flex: none;
+    font-size: 11px;
+    color: var(--text-3);
+  }
+  .plan-step-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .plan-step.status-done .plan-glyph {
+    color: var(--ok, var(--completed));
+  }
+  .plan-step.status-done .plan-step-text {
+    color: var(--text-3);
+  }
+  .plan-step.status-in_progress .plan-glyph {
+    color: var(--accent);
+  }
+  .plan-step.status-in_progress .plan-step-text {
+    color: var(--text);
+    font-weight: 500;
+  }
+  .plan-step.status-blocked .plan-glyph {
+    color: var(--failed);
+  }
+  .plan-step.status-blocked .plan-step-text {
+    color: var(--failed);
   }
 
   .tool-block,

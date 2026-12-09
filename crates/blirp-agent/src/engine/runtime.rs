@@ -20,6 +20,7 @@ use blirp_core::store::{Store, StoredTurn};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +44,7 @@ pub struct RuntimeTurnParams {
     pub external_subagent: Option<crate::runtimes::ExternalSubagentCallback>,
     pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
     pub extra_mcp_servers: Vec<blirp_core::config::McpServerConfig>,
+    pub active_attached_subagents: Option<Arc<AtomicUsize>>,
     pub skip_user_persist: bool,
     pub code_mode_active: bool,
 }
@@ -343,6 +345,7 @@ impl RuntimeEngine {
             resume_handoff,
             board_reader: Some(board_reader),
             extra_mcp_servers: params.extra_mcp_servers,
+            active_attached_subagents: params.active_attached_subagents,
         };
 
         let (

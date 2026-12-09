@@ -66,7 +66,27 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Run `cmd` with stdin closed, capture output (capped at `max_output` bytes per
 /// stream) and kill its whole process tree after `timeout`.
-pub fn run(mut cmd: Command, timeout: Duration, max_output: usize) -> Result<Output, RunError> {
+pub fn run(cmd: Command, timeout: Duration, max_output: usize) -> Result<Output, RunError> {
+    run_inner(cmd, timeout, max_output, false)
+}
+
+/// Like [`run`], but attaches a kill-on-close process tree on Windows and
+/// unconditionally force-kills any lingering grandchildren in the tree after
+/// the child exits and pipes are drained (as well as on timeout or wait error).
+pub fn run_isolated(
+    cmd: Command,
+    timeout: Duration,
+    max_output: usize,
+) -> Result<Output, RunError> {
+    run_inner(cmd, timeout, max_output, true)
+}
+
+fn run_inner(
+    mut cmd: Command,
+    timeout: Duration,
+    max_output: usize,
+    kill_tree_on_exit: bool,
+) -> Result<Output, RunError> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -74,7 +94,7 @@ pub fn run(mut cmd: Command, timeout: Duration, max_output: usize) -> Result<Out
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Its own group, so a timeout can kill everything it started.
+        // Its own group, so a timeout or exit cleanup can kill everything it started.
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
@@ -87,7 +107,11 @@ pub fn run(mut cmd: Command, timeout: Duration, max_output: usize) -> Result<Out
     #[cfg(windows)]
     let tree = {
         use std::os::windows::io::AsRawHandle;
-        ProcessTree::for_process_handle_detached(child.as_raw_handle())
+        if kill_tree_on_exit {
+            ProcessTree::for_process_handle(child.as_raw_handle())
+        } else {
+            ProcessTree::for_process_handle_detached(child.as_raw_handle())
+        }
     };
     #[cfg(unix)]
     let tree = ProcessTree::for_process_group(child.id());
@@ -114,16 +138,25 @@ pub fn run(mut cmd: Command, timeout: Duration, max_output: usize) -> Result<Out
                 });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(source) => return Err(RunError::Io { program, source }),
+            Err(source) => {
+                if kill_tree_on_exit {
+                    tree.force_kill();
+                }
+                return Err(RunError::Io { program, source });
+            }
         }
     };
     let drained = Instant::now() + DRAIN_GRACE;
     let collect = |d: Option<Drain>| d.map(|d| d.finish(drained)).unwrap_or_default();
-    Ok(Output {
+    let output = Output {
         status: status.code(),
         stdout: collect(out),
         stderr: collect(err),
-    })
+    };
+    if kill_tree_on_exit {
+        tree.force_kill();
+    }
+    Ok(output)
 }
 
 /// A pipe read to EOF on a thread into a shared buffer, so a reader that
@@ -360,5 +393,37 @@ mod tests {
         assert!(matches!(err, RunError::Timeout { .. }));
         std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "the grandchild outlived the timeout");
+    }
+
+    #[test]
+    fn run_isolated_captures_output_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("orphan_marker");
+        let cmd = if cfg!(windows) {
+            std::fs::write(
+                dir.path().join("orphan.cmd"),
+                "@ping -n 4 127.0.0.1 >nul\r\n@echo x>\"%~dp0orphan_marker\"\r\n",
+            )
+            .unwrap();
+            let mut c = command("cmd.exe");
+            c.current_dir(dir.path())
+                .args(["/d", "/c", "start /b orphan.cmd & echo isolated-ok"]);
+            c
+        } else {
+            let mut c = command("sh");
+            c.current_dir(dir.path())
+                .args(["-c", "(sleep 3; touch orphan_marker) & echo isolated-ok"]);
+            c
+        };
+
+        let out = run_isolated(cmd, Duration::from_secs(10), 1024).unwrap();
+        assert!(out.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("isolated-ok"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "grandchild survived run_isolated cleanup");
     }
 }

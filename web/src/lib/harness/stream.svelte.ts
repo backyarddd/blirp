@@ -85,17 +85,102 @@ export function nextPermissionMode(cur: PermissionMode): PermissionMode {
   return PERMISSION_ORDER[(idx + 1) % PERMISSION_ORDER.length] ?? 'ask';
 }
 
+export function effortLabel(effort: EffortLevel | string): string {
+  switch (effort.trim().toLowerCase()) {
+    case 'low':
+      return 'Low';
+    case 'medium':
+      return 'Medium';
+    case 'high':
+      return 'High';
+    case 'xhigh':
+      return 'Extra High';
+    case 'max':
+      return 'Max';
+    default:
+      return effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : '';
+  }
+}
+
 export function permissionLabel(mode: PermissionMode): string {
   switch (mode) {
     case 'ask':
-      return 'ask permissions';
+      return 'Ask Permissions';
     case 'auto_edit':
-      return 'auto-edit on';
+      return 'Auto-Edit On';
     case 'plan':
-      return 'plan mode';
+      return 'Plan Mode';
     case 'bypass':
-      return 'bypass permissions on';
+      return 'Bypass Permissions';
   }
+}
+
+export function compactPermissionLabel(mode: PermissionMode): string {
+  switch (mode) {
+    case 'ask':
+      return 'Ask';
+    case 'auto_edit':
+      return 'Auto Edit';
+    case 'plan':
+      return 'Plan';
+    case 'bypass':
+      return 'Bypass';
+  }
+}
+
+export interface PlanStepItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'blocked';
+}
+
+export function extractPlanSteps(name: string, inputPreview: JsonValue): PlanStepItem[] | null {
+  const lower = name.trim().toLowerCase().replace(/^run\s+/, '');
+  if (lower !== 'update_steps' && lower !== 'update_board' && lower !== 'todowrite' && lower !== 'plan') {
+    return null;
+  }
+  if (!inputPreview || typeof inputPreview !== 'object' || Array.isArray(inputPreview)) {
+    return null;
+  }
+  const obj = inputPreview as Record<string, JsonValue>;
+  const rawList = Array.isArray(obj.steps)
+    ? obj.steps
+    : Array.isArray(obj.Steps)
+      ? obj.Steps
+      : Array.isArray(obj.items)
+        ? obj.items
+        : Array.isArray(obj.Items)
+          ? obj.Items
+          : Array.isArray(obj.todos)
+            ? obj.todos
+            : Array.isArray(obj.Todos)
+              ? obj.Todos
+              : null;
+  if (!rawList || rawList.length === 0) return null;
+  const steps: PlanStepItem[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, JsonValue>;
+    const rawTitle =
+      rec.title ?? rec.Title ?? rec.content ?? rec.Content ?? rec.step ?? rec.Step ?? rec.activeForm;
+    const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+    if (!title) continue;
+    const rawStatusVal = rec.status ?? rec.Status;
+    const rawStatus = typeof rawStatusVal === 'string' ? rawStatusVal.trim().toLowerCase() : '';
+    const status: PlanStepItem['status'] =
+      rawStatus === 'done' || rawStatus === 'completed'
+        ? 'done'
+        : rawStatus === 'in_progress' ||
+            rawStatus === 'inprogress' ||
+            rawStatus === 'in-progress' ||
+            rawStatus === 'active' ||
+            rawStatus === 'working'
+          ? 'in_progress'
+          : rawStatus === 'blocked' || rawStatus === 'failed' || rawStatus === 'skipped'
+            ? 'blocked'
+            : 'pending';
+    steps.push({ title, status });
+  }
+  return steps.length > 0 ? steps : null;
 }
 
 export function formatTokens(n: number): string {
@@ -1839,7 +1924,7 @@ export class HarnessStreamStore {
           id: `aud-${seq}`,
           ts,
           kind: 'mode',
-          title: `Permission mode: ${ev.mode}`,
+          title: `Permission mode: ${compactPermissionLabel(ev.mode)}`,
           detail: permissionLabel(ev.mode),
           ok: true,
           durationMs: null,

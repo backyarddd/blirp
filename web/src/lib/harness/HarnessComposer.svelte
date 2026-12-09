@@ -72,6 +72,8 @@
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
+    compactPermissionLabel,
+    effortLabel,
     extractShellCommand,
     findModelSpec,
     formatCost,
@@ -82,6 +84,7 @@
     type HarnessStreamStore,
   } from './stream.svelte';
   import {
+    clampQuotaPct,
     formatCompactQuotaLabel,
     formatQuotaReset,
     quotaMaxPct,
@@ -315,12 +318,23 @@
   const activeQuotaLabel = $derived(
     activeQuota ? formatCompactQuotaLabel(activeQuota, activeModelId) : null,
   );
+  const activeQuotaWindows = $derived(
+    activeQuota ? selectQuotaWindows(activeQuota, activeModelId) : [],
+  );
+  let refreshingQuota = $state(false);
+  async function refreshQuota(): Promise<void> {
+    if (refreshingQuota) return;
+    refreshingQuota = true;
+    try {
+      await usageStore.refresh(true);
+    } finally {
+      refreshingQuota = false;
+    }
+  }
   const highestQuotaWindow: QuotaWindow | null = $derived.by(() => {
-    if (!activeQuota) return null;
-    const windows = selectQuotaWindows(activeQuota, activeModelId);
-    if (windows.length === 0) return null;
+    if (activeQuotaWindows.length === 0) return null;
     let best: QuotaWindow | null = null;
-    for (const w of windows) {
+    for (const w of activeQuotaWindows) {
       if (!best || w.used_percent > best.used_percent) best = w;
     }
     return best;
@@ -599,19 +613,6 @@
     return Math.round((stream.cacheRead / total) * 100);
   });
 
-  function compactPermissionLabel(mode: PermissionMode): string {
-    switch (mode) {
-      case 'bypass':
-        return 'bypass';
-      case 'auto_edit':
-        return 'auto edit';
-      case 'plan':
-        return 'plan';
-      case 'ask':
-        return 'ask';
-    }
-  }
-
   type SlashCommandOutcome = 'unhandled' | 'failed' | 'ui' | 'sent';
 
   function runSlashCommand(raw: string, attachmentPaths: string[] = []): SlashCommandOutcome {
@@ -773,12 +774,12 @@
           }
           const target = lower as EffortLevel;
           if (!stream.setEffort(target)) return 'failed';
-          app.toast(`Reasoning effort: ${target}`, 'info');
+          app.toast(`Reasoning effort: ${effortLabel(target)}`, 'info');
           return 'ui';
         }
         const target = nextEffort(stream.effort, allowedEfforts);
         if (!stream.setEffort(target)) return 'failed';
-        app.toast(`Reasoning effort: ${target}`, 'info');
+        app.toast(`Reasoning effort: ${effortLabel(target)}`, 'info');
         return 'ui';
       }
       case '/fast': {
@@ -808,8 +809,8 @@
         if (!stream.setEffort(target)) return 'failed';
         app.toast(
           target === fastLow
-            ? `Fast mode enabled (effort: ${fastLow})`
-            : `Fast mode disabled (effort: ${fastHigh})`,
+            ? `Fast mode enabled (effort: ${effortLabel(fastLow)})`
+            : `Fast mode disabled (effort: ${effortLabel(fastHigh)})`,
           'info',
         );
         return 'ui';
@@ -1543,25 +1544,114 @@
 {/snippet}
 
 {#snippet quotaPill()}
-  {#if activeQuotaLabel}
-    <button
-      type="button"
-      class="quota-mini-pill tone-{activeQuotaTone}"
-      title={activeQuotaTooltip}
-      onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
-    >
-      {#if highestQuotaWindow !== null}
-        <span class="quota-mini-track" aria-hidden="true">
-          <span
-            class="quota-mini-fill"
-            style:width="{Math.min(100, Math.round(activeQuotaMaxPct))}%"
-          ></span>
-        </span>
-      {:else}
-        <Gauge size={11} aria-hidden="true" />
-      {/if}
-      <span class="quota-mini-text num">{activeQuotaLabel}</span>
-    </button>
+  {#if activeQuota && activeQuotaLabel}
+    <div class="quota-anchor">
+      <button
+        type="button"
+        class="quota-mini-pill tone-{activeQuotaTone}"
+        aria-label={activeQuotaTooltip}
+        onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+      >
+        {#if highestQuotaWindow !== null}
+          <span class="quota-mini-track" aria-hidden="true">
+            <span
+              class="quota-mini-fill"
+              style:width="{Math.min(100, Math.round(activeQuotaMaxPct))}%"
+            ></span>
+          </span>
+        {:else}
+          <Gauge size={11} aria-hidden="true" />
+        {/if}
+        <span class="quota-mini-text num">{activeQuotaLabel}</span>
+      </button>
+      <div class="quota-popover" role="region" aria-label="Usage limits details">
+        <div class="ctx-popover-card">
+          <div class="ctx-pop-head">
+            <span class="ctx-pop-title ellipsis">{activeQuota.display_name || activeQuota.provider_id}</span>
+            {#if activeQuota.plan_type}
+              <span class="ctx-pop-badge tone-{activeQuotaTone}">{activeQuota.plan_type}</span>
+            {:else if activeQuotaWindows.length > 0}
+              <span class="ctx-pop-badge tone-{activeQuotaTone} num">{Math.round(activeQuotaMaxPct)}%</span>
+            {:else}
+              <span class="ctx-pop-badge tone-{activeQuotaTone}">{activeQuota.status}</span>
+            {/if}
+          </div>
+
+          {#if activeQuotaWindows.length > 0}
+            <div class="quota-pop-windows">
+              {#each activeQuotaWindows as w, wIdx (`${w.label}-${wIdx}`)}
+                {@const pct = Math.round(clampQuotaPct(w.used_percent))}
+                {@const wTone = quotaTone(activeQuota.status, w.used_percent)}
+                {@const resetText = formatQuotaReset(w.resets_at)}
+                <div class="quota-pop-win">
+                  <div class="quota-pop-win-head">
+                    <span class="quota-pop-win-label ellipsis">{w.label}</span>
+                    <span class="quota-pop-win-pct mono num tone-{wTone}">{pct}%</span>
+                  </div>
+                  <div class="ctx-pop-bar tone-{wTone}" aria-hidden="true">
+                    <span class="ctx-pop-bar-fill" style:width="{pct}%"></span>
+                  </div>
+                  {#if resetText}
+                    <span class="quota-pop-reset faint">{resetText}</span>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          {#if activeQuota.balance_usd !== null || activeQuota.limit_usd !== null || activeQuota.usage_daily_usd !== null || activeQuota.usage_weekly_usd !== null}
+            <div class="ctx-pop-grid">
+              {#if activeQuota.balance_usd !== null}
+                <div class="ctx-pop-metric">
+                  <span class="ctx-pop-label">Balance</span>
+                  <span class="ctx-pop-val mono num">{formatCost(activeQuota.balance_usd)}</span>
+                </div>
+              {/if}
+              {#if activeQuota.limit_usd !== null}
+                <div class="ctx-pop-metric">
+                  <span class="ctx-pop-label">Limit</span>
+                  <span class="ctx-pop-val mono num">{formatCost(activeQuota.limit_usd)}</span>
+                </div>
+              {/if}
+              {#if activeQuota.usage_daily_usd !== null}
+                <div class="ctx-pop-metric">
+                  <span class="ctx-pop-label">Daily spend</span>
+                  <span class="ctx-pop-val mono num">{formatCost(activeQuota.usage_daily_usd)}</span>
+                </div>
+              {/if}
+              {#if activeQuota.usage_weekly_usd !== null}
+                <div class="ctx-pop-metric">
+                  <span class="ctx-pop-label">Weekly spend</span>
+                  <span class="ctx-pop-val mono num">{formatCost(activeQuota.usage_weekly_usd)}</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if activeQuota.detail}
+            <div class="quota-pop-detail faint">{activeQuota.detail}</div>
+          {/if}
+
+          <div class="ctx-pop-foot">
+            <button
+              type="button"
+              class="btn sm ghost ctx-pop-btn"
+              disabled={refreshingQuota || usageStore.loading}
+              onclick={() => void refreshQuota()}
+            >
+              {refreshingQuota || usageStore.loading ? 'Refreshing…' : 'Refresh'}
+            </button>
+            <button
+              type="button"
+              class="btn sm ghost ctx-pop-btn"
+              onclick={() => onpopupchange({ kind: 'status', tab: 'cost' })}
+            >
+              Usage &amp; limits
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   {/if}
 {/snippet}
 
@@ -1998,7 +2088,7 @@
                 onclick={cycleEffort}
               >
                 <Gauge size={12} aria-hidden="true" />
-                <span>{stream.effort}</span>
+                <span>{effortLabel(stream.effort)}</span>
               </button>
             {/if}
 
@@ -2341,6 +2431,8 @@
   }
   .ended-bar {
     position: relative;
+    container-type: inline-size;
+    container-name: composer;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2660,8 +2752,9 @@
     color: var(--accent);
   }
 
-  .ctx-anchor {
-    position: static;
+  .ctx-anchor,
+  .quota-anchor {
+    position: relative;
     display: inline-flex;
     align-items: center;
     flex: none;
@@ -2720,33 +2813,51 @@
     color: var(--failed);
   }
 
-  .ctx-popover {
+  .ctx-popover,
+  .quota-popover {
     position: absolute;
-    right: 0;
-    left: auto;
-    bottom: calc(100% - 6px);
-    padding-bottom: 14px;
+    left: 50%;
+    right: auto;
+    bottom: calc(100% - 2px);
+    padding-bottom: 10px;
     width: 268px;
-    max-width: 100%;
+    max-width: calc(100vw - 24px);
     z-index: 45;
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
-    transform: translateY(4px);
+    transform: translateX(-50%) translateY(4px);
     transition:
       opacity 0.14s ease,
       transform 0.14s ease,
       visibility 0.14s ease;
   }
-  .ended-bar .ctx-popover {
-    bottom: calc(100% - 10px);
-    padding-bottom: 18px;
+  .ended-bar .ctx-anchor,
+  .ended-bar .quota-anchor {
+    position: static;
+  }
+  .ended-bar .ctx-popover,
+  .ended-bar .quota-popover {
+    left: auto;
+    right: 0;
+    bottom: calc(100% - 2px);
+    padding-bottom: 10px;
+    max-width: 100%;
+    transform: translateY(4px);
   }
   .ctx-anchor:hover .ctx-popover,
-  .ctx-anchor:focus-within .ctx-popover {
+  .ctx-anchor:focus-within .ctx-popover,
+  .quota-anchor:hover .quota-popover,
+  .quota-anchor:focus-within .quota-popover {
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+    transform: translateX(-50%) translateY(0);
+  }
+  .ended-bar .ctx-anchor:hover .ctx-popover,
+  .ended-bar .ctx-anchor:focus-within .ctx-popover,
+  .ended-bar .quota-anchor:hover .quota-popover,
+  .ended-bar .quota-anchor:focus-within .quota-popover {
     transform: translateY(0);
   }
   .ctx-popover-card {
@@ -2925,6 +3036,48 @@
   }
   .quota-mini-pill.tone-crit .quota-mini-fill {
     background: var(--failed);
+  }
+  .quota-pop-windows {
+    display: grid;
+    gap: 8px;
+  }
+  .quota-pop-win {
+    display: grid;
+    gap: 4px;
+  }
+  .quota-pop-win-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+  .quota-pop-win-label {
+    font-size: 11.5px;
+    color: var(--text-2);
+    min-width: 0;
+  }
+  .quota-pop-win-pct {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    flex: none;
+  }
+  .quota-pop-win-pct.tone-warn {
+    color: var(--waiting);
+  }
+  .quota-pop-win-pct.tone-crit {
+    color: var(--failed);
+  }
+  .quota-pop-reset {
+    font-size: 10.5px;
+  }
+  .quota-pop-detail {
+    font-size: 11px;
+    line-height: 1.4;
+    padding-top: 6px;
+    border-top: 1px solid var(--hairline-soft);
+    overflow-wrap: anywhere;
   }
 
   .bar-right :global(.icon-btn) {
@@ -3132,6 +3285,23 @@
     }
     .composer-shell:not(.compact) .quota-mini-pill {
       max-width: 115px;
+    }
+    .ctx-anchor,
+    .quota-anchor {
+      position: static;
+    }
+    .ctx-popover,
+    .quota-popover {
+      left: auto;
+      right: 0;
+      max-width: 100%;
+      transform: translateY(4px);
+    }
+    .ctx-anchor:hover .ctx-popover,
+    .ctx-anchor:focus-within .ctx-popover,
+    .quota-anchor:hover .quota-popover,
+    .quota-anchor:focus-within .quota-popover {
+      transform: translateY(0);
     }
   }
 

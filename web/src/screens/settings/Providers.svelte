@@ -31,6 +31,7 @@
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
+    effortLabel,
     formatCost,
     formatTokens,
     permissionLabel,
@@ -810,7 +811,7 @@
             }}
           >
             {#each EFFORT_ORDER as lvl (lvl)}
-              <option value={lvl}>{lvl}</option>
+              <option value={lvl}>{effortLabel(lvl)}</option>
             {/each}
           </select>
         </label>

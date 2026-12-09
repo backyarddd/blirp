@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use blirp_core::claude_token;
@@ -87,6 +88,7 @@ pub enum ExternalSubagentAction {
         agent_type: String,
         prompt: String,
         model_id: Option<String>,
+        started_at: Option<i64>,
     },
     Event {
         call_id: String,
@@ -96,6 +98,10 @@ pub enum ExternalSubagentAction {
         call_id: String,
         tokens_used: Option<i64>,
         tool_uses: Option<u32>,
+    },
+    AttachTranscript {
+        call_id: String,
+        transcript_path: PathBuf,
     },
     Finish {
         call_id: String,
@@ -171,6 +177,8 @@ pub struct RuntimeTurnRequest {
     /// Per-turn internal MCP servers (such as blirp's ephemeral `spawn_agent` bridge)
     /// merged on top of the effective user/project MCP servers.
     pub extra_mcp_servers: Vec<blirp_core::config::McpServerConfig>,
+    /// Shared counter of attached external subagent transcript tailers active on this session.
+    pub active_attached_subagents: Option<Arc<AtomicUsize>>,
 }
 
 impl std::fmt::Debug for RuntimeTurnRequest {
@@ -199,6 +207,13 @@ impl std::fmt::Debug for RuntimeTurnRequest {
             .field("resume_handoff", &self.resume_handoff.is_some())
             .field("board_reader", &self.board_reader.is_some())
             .field("extra_mcp_servers", &self.extra_mcp_servers.len())
+            .field(
+                "active_attached_subagents",
+                &self
+                    .active_attached_subagents
+                    .as_ref()
+                    .map(|c| c.load(Ordering::Relaxed)),
+            )
             .finish()
     }
 }
@@ -299,12 +314,13 @@ pub(crate) struct RuntimeChild {
     pub child: tokio::process::Child,
     tree: Arc<ProcessTree>,
     exited: bool,
+    tree_killed: bool,
 }
 
 impl RuntimeChild {
     /// Terminate the entire process tree and reap the direct child.
     pub(crate) async fn kill_tree(&mut self) {
-        if self.exited {
+        if self.exited && self.tree_killed {
             return;
         }
         let tree = self.tree.clone();
@@ -315,26 +331,38 @@ impl RuntimeChild {
         })
         .await
         .unwrap_or(false);
-        if !terminated {
-            let _ = self.child.start_kill();
+        self.tree_killed = true;
+        if !self.exited {
+            if !terminated {
+                let _ = self.child.start_kill();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+            self.exited = true;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        self.exited = true;
     }
 
     /// Wait briefly for a graceful exit after closing stdin, then force-kill the
-    /// remaining process tree so headless servers never linger after a turn.
+    /// remaining process tree so headless servers and grandchildren never linger
+    /// after a turn.
     pub(crate) async fn shutdown_gracefully(&mut self, grace: Duration) {
-        if self.exited {
-            return;
+        if !self.exited {
+            match tokio::time::timeout(grace, self.child.wait()).await {
+                Ok(Ok(_)) => {
+                    self.exited = true;
+                }
+                _ => {
+                    self.kill_tree().await;
+                    return;
+                }
+            }
         }
-        match tokio::time::timeout(grace, self.child.wait()).await {
-            Ok(Ok(_)) => {
-                self.exited = true;
-            }
-            _ => {
-                self.kill_tree().await;
-            }
+        if !self.tree_killed {
+            let tree = self.tree.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                tree.force_kill();
+            })
+            .await;
+            self.tree_killed = true;
         }
     }
 
@@ -348,7 +376,7 @@ impl RuntimeChild {
 
 impl Drop for RuntimeChild {
     fn drop(&mut self) {
-        if !self.exited {
+        if !self.tree_killed {
             // On Windows the job object carries JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             // and `terminate()` is synchronous and instantaneous. On Unix we send
             // a hard kill to the process group/tree as a safety net when dropped
@@ -602,6 +630,7 @@ pub(crate) fn spawn_runtime_stdio(
         child,
         tree: Arc::new(tree),
         exited: false,
+        tree_killed: false,
     })
 }
 
@@ -1248,7 +1277,7 @@ fn run_version_probe(path: &Path, timeout: Duration) -> VersionProbe {
     let Ok(cmd) = wrap_for_platform(path, vec!["--version".into()]) else {
         return VersionProbe::Failed;
     };
-    let out = match process::run(cmd.std_command(), timeout, 64 * 1024) {
+    let out = match process::run_isolated(cmd.std_command(), timeout, 64 * 1024) {
         Ok(out) => out,
         Err(process::RunError::Timeout { .. }) => {
             tracing::warn!(
@@ -1290,7 +1319,7 @@ fn probe_codex_auth(path: &Path) -> Option<bool> {
     for var in STRIP_ENV_VARS {
         std_cmd.env_remove(var);
     }
-    let out = process::run(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
+    let out = process::run_isolated(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
     parse_codex_login_status(&out)
 }
 
@@ -1323,7 +1352,7 @@ fn probe_claude_auth(path: &Path, token_env: Option<(String, String)>) -> Option
         std_cmd.env_remove(var);
     }
     std_cmd.envs(token_env);
-    let out = process::run(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
+    let out = process::run_isolated(std_cmd, Duration::from_secs(10), 64 * 1024).ok()?;
     parse_claude_auth_json(&out.stdout)
 }
 
@@ -1704,7 +1733,7 @@ fn probe_agy_models(paths: &Paths, binary_path: &Path, force_refresh: bool) -> V
         for var in STRIP_ENV_VARS {
             std_cmd.env_remove(var);
         }
-        if let Ok(out) = process::run(std_cmd, Duration::from_secs(8), 256 * 1024)
+        if let Ok(out) = process::run_isolated(std_cmd, Duration::from_secs(8), 256 * 1024)
             && out.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -1765,7 +1794,7 @@ fn probe_opencode_models(paths: &Paths, binary_path: &Path, force_refresh: bool)
         for var in STRIP_ENV_VARS {
             std_cmd.env_remove(var);
         }
-        if let Ok(out) = process::run(std_cmd, Duration::from_secs(6), 512 * 1024)
+        if let Ok(out) = process::run_isolated(std_cmd, Duration::from_secs(6), 512 * 1024)
             && out.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);

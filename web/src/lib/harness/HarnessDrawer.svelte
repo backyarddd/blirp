@@ -47,6 +47,7 @@
   import type { DrawerTab } from './HarnessHeader.svelte';
   import SubagentMiniSession from './SubagentMiniSession.svelte';
   import {
+    effortLabel,
     engineBadgeLabel,
     findModelSpec,
     formatCost,
@@ -1142,8 +1143,10 @@
     {:else if tab === 'agents'}
       <div class="agents-panel">
         <div class="agents-panel-head">
-          <span class="agents-panel-title">Agents</span>
-          <span class="agents-panel-count mono num">{stream.subagents.length}</span>
+          <div class="agents-panel-title-group">
+            <span class="agents-panel-title">Agents</span>
+            <span class="agents-panel-count mono num">{stream.subagents.length}</span>
+          </div>
           {#if stream.subagents.length > 1}
             <span class="spacer"></span>
             <button
@@ -1289,7 +1292,7 @@
             <dd class="mono ellipsis">{activeModelSpec?.display_name ?? (stream.modelId || session.model_id || '—')}</dd>
             {#if !activeModelSpec || activeModelSpec.effort_levels.length > 1}
               <dt>Effort</dt>
-              <dd class="mono">{stream.effort}</dd>
+              <dd class="mono">{effortLabel(stream.effort)}</dd>
             {/if}
             <dt>Permissions</dt>
             <dd class="mono">{permissionLabel(stream.permissionMode)}</dd>
@@ -1971,7 +1974,13 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 2px 8px 4px;
+  }
+  .agents-panel-title-group {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
   }
   .agents-panel-title {
     font-size: 12px;

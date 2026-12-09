@@ -46,6 +46,8 @@
 
   const knownSession = $derived(app.sessionById.get(subagent.id) ?? null);
   let childStream = $state.raw<HarnessStreamStore | null>(null);
+  let latchedEndedAt = $state<number | null>(null);
+  let lastLatchedId = untrack(() => subagent.id);
   let now = $state(Date.now());
   let draft = $state('');
   let feedEl: HTMLDivElement | undefined = $state();
@@ -140,8 +142,35 @@
   });
 
   $effect(() => {
+    const sid = subagent.id;
+    if (sid !== lastLatchedId) {
+      lastLatchedId = sid;
+      latchedEndedAt = null;
+    }
+  });
+
+  $effect(() => {
     if (childStream && knownSession) {
       childStream.updateSessionMeta(knownSession);
+    }
+  });
+
+  $effect(() => {
+    const s = childStream;
+    if (!s) return;
+    const st = s.hasSnapshot || s.conn === 'exited' ? s.status : null;
+    if (st && isLive(st)) {
+      untrack(() => {
+        if (latchedEndedAt !== null) {
+          latchedEndedAt = null;
+        }
+      });
+    } else if (st && !isLive(st)) {
+      untrack(() => {
+        if (latchedEndedAt === null) {
+          latchedEndedAt = s.session.ended_at ?? s.session.last_activity_at ?? Date.now();
+        }
+      });
     }
   });
 
@@ -165,7 +194,12 @@
   const modelLabel = $derived(shortModelLabel(subagent.model || knownSession?.model_id));
 
   const startedAt = $derived(subagent.startedAt || knownSession?.started_at || now);
-  const endedAt = $derived(subagent.endedAt ?? knownSession?.ended_at ?? null);
+  const endedAt = $derived(
+    subagent.endedAt ??
+      knownSession?.ended_at ??
+      latchedEndedAt ??
+      (!running ? (knownSession?.last_activity_at ?? null) : null),
+  );
   const elapsed = $derived.by(() => {
     if (running) return formatMinSec(Math.max(0, now - startedAt));
     if (endedAt !== null && endedAt >= startedAt) return formatMinSec(endedAt - startedAt);

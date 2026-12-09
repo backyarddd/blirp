@@ -36,7 +36,7 @@ use blirp_core::model::{
     PromptSource, ProviderInfo, ProviderKind, ProviderQuota, ProvidersOverview,
     RevertCheckpointResponse, RewindRequest, RewindResponse, SequencedHarnessEvent, ServerEvent,
     Session, SessionDiff, SessionDiffFile, SessionMcpOverview, SessionOrigin, SessionStatus,
-    StopReason, SwitchMode,
+    StopReason, SwitchMode, ToolCategory,
 };
 use blirp_core::paths::Paths;
 use blirp_core::redact::redact;
@@ -44,6 +44,7 @@ use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use blirp_core::store::{SessionFilter, Store, StoreError, StoredTurn};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -318,6 +319,7 @@ pub struct LiveHarnessSession {
     state: Mutex<SessionRuntimeState>,
     steering_queue: Arc<Mutex<Vec<SteeringMessage>>>,
     runtime_steer: crate::runtimes::RuntimeSteerQueue,
+    active_attached_subagents: Arc<AtomicUsize>,
     code_mode_runtime: Arc<crate::code_mode::CodeModeRuntime>,
     gate: Arc<ApprovalGate>,
     events_tx: broadcast::Sender<SequencedHarnessEvent>,
@@ -606,6 +608,7 @@ impl LiveHarnessSession {
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
+            active_attached_subagents: Arc::new(AtomicUsize::new(0)),
             code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
@@ -679,6 +682,7 @@ impl LiveHarnessSession {
             }),
             steering_queue: Arc::new(Mutex::new(Vec::new())),
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
+            active_attached_subagents: Arc::new(AtomicUsize::new(0)),
             code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
             gate,
             events_tx,
@@ -3294,6 +3298,7 @@ impl HarnessManager {
                             external_subagent: None,
                             external_shell: None,
                             extra_mcp_servers: Vec::new(),
+                            active_attached_subagents: None,
                             skip_user_persist: false,
                             code_mode_active: false,
                         },
@@ -3948,6 +3953,9 @@ impl HarnessManager {
                                     external_subagent: Some(external_subagent),
                                     external_shell: Some(live.make_external_shell_callback()),
                                     extra_mcp_servers,
+                                    active_attached_subagents: Some(
+                                        live.active_attached_subagents.clone(),
+                                    ),
                                     skip_user_persist: queued.already_persisted,
                                     code_mode_active: announced_code_mode,
                                 },
@@ -4468,20 +4476,50 @@ impl HarnessManager {
                         let child_fwd = child_live.clone();
                         let mgr_fwd = mgr.clone();
                         let child_id_fwd = child_id.clone();
+                        let role_label_fwd = role_label.clone();
+                        let call_id_fwd = call_id.clone();
+                        let description_fwd = description.clone();
+                        let agent_type_fwd = agent_type.clone();
+                        let model_fwd = model.clone();
+                        let started_at_fwd = now;
                         let fwd_task = tokio::spawn(async move {
                             let mut last_in: i64 = 0;
                             let mut last_out: i64 = 0;
                             let mut last_cr: i64 = 0;
                             let mut last_cw: i64 = 0;
                             let mut last_cost: f64 = 0.0;
+                            let mut last_emitted_tokens: i64 = 0;
                             let mut tool_uses: u32 = 0;
                             let mut last_error: Option<String> = None;
+
+                            let emit_progress = |cur_tokens: i64, cur_tools: u32| {
+                                parent_fwd.emit(HarnessEvent::SubagentSpawned {
+                                    child_session_id: child_id_fwd.clone(),
+                                    role: role_label_fwd.clone(),
+                                    status: SessionStatus::Working,
+                                    call_id: Some(call_id_fwd.clone()),
+                                    description: Some(description_fwd.clone()),
+                                    agent_type: Some(agent_type_fwd.clone()),
+                                    model_id: Some(model_fwd.clone()),
+                                    tokens_used: Some(cur_tokens),
+                                    tool_uses: Some(cur_tools),
+                                    summary: None,
+                                    started_at: Some(started_at_fwd),
+                                    ended_at: None,
+                                });
+                            };
 
                             while let Some(ev) = rx.recv().await {
                                 let _ = child_fwd.emit(ev.clone());
                                 match &ev {
                                     HarnessEvent::ToolCallStarted { .. } => {
                                         tool_uses = tool_uses.saturating_add(1);
+                                        let cur_tokens = last_in
+                                            .saturating_add(last_out)
+                                            .saturating_add(last_cr)
+                                            .saturating_add(last_cw);
+                                        last_emitted_tokens = last_emitted_tokens.max(cur_tokens);
+                                        emit_progress(cur_tokens, tool_uses);
                                     }
                                     HarnessEvent::Error { message, .. } => {
                                         last_error = Some(message.clone());
@@ -4514,6 +4552,14 @@ impl HarnessManager {
                                         last_cw = last_cw.max(*cache_write);
                                         if *cost_usd > last_cost {
                                             last_cost = *cost_usd;
+                                        }
+                                        let cur_tokens = last_in
+                                            .saturating_add(last_out)
+                                            .saturating_add(last_cr)
+                                            .saturating_add(last_cw);
+                                        if cur_tokens > last_emitted_tokens {
+                                            last_emitted_tokens = cur_tokens;
+                                            emit_progress(cur_tokens, tool_uses);
                                         }
                                         if d_in > 0
                                             || d_out > 0
@@ -4739,6 +4785,7 @@ impl HarnessManager {
                                                 child_live.make_external_shell_callback(),
                                             ),
                                             extra_mcp_servers,
+                                            active_attached_subagents: None,
                                             skip_user_persist: false,
                                             code_mode_active: false,
                                         },
@@ -4890,22 +4937,23 @@ impl HarnessManager {
         crate::runtimes::ExternalSubagentCallback,
         tokio::task::JoinHandle<()>,
     ) {
-        struct ExternalChildTrack {
-            child_id: String,
-            child_live: Arc<LiveHarnessSession>,
-            description: String,
-            agent_type: String,
-            role_label: String,
-            model_id: Option<String>,
-            started_at: i64,
-            tokens_used: i64,
-            tool_uses: u32,
-            finished: bool,
-        }
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<crate::runtimes::ExternalSubagentAction>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(
+            crate::runtimes::ExternalSubagentAction,
+            Option<AttachedSubagentGuard>,
+        )>();
+        let parent_cb = parent_live.clone();
         let callback: crate::runtimes::ExternalSubagentCallback = Arc::new(move |action| {
-            let _ = tx.send(action);
+            let attached_guard = if matches!(
+                action,
+                crate::runtimes::ExternalSubagentAction::AttachTranscript { .. }
+            ) {
+                Some(AttachedSubagentGuard::acquire(
+                    parent_cb.active_attached_subagents.clone(),
+                ))
+            } else {
+                None
+            };
+            let _ = tx.send((action, attached_guard));
         });
 
         let mgr = self.clone();
@@ -4914,7 +4962,7 @@ impl HarnessManager {
 
             let mut tracked: HashMap<String, ExternalChildTrack> = HashMap::new();
 
-            while let Some(action) = rx.recv().await {
+            while let Some((action, attached_guard)) = rx.recv().await {
                 match action {
                     ExternalSubagentAction::Start {
                         call_id,
@@ -4922,6 +4970,7 @@ impl HarnessManager {
                         agent_type,
                         prompt,
                         model_id,
+                        started_at,
                     } => {
                         if tracked.contains_key(&call_id) {
                             continue;
@@ -4952,7 +5001,7 @@ impl HarnessManager {
                             .filter(|&n| n > 0)
                             .unwrap_or(parent_session.context_limit);
                         let child_id = blirp_core::new_id();
-                        let now = blirp_core::now_ms();
+                        let now = started_at.unwrap_or_else(blirp_core::now_ms);
                         let child_session = Session {
                             id: child_id.clone(),
                             project_id: parent_session.project_id.clone(),
@@ -5136,6 +5185,27 @@ impl HarnessManager {
                             started_at: Some(track.started_at),
                             ended_at: None,
                         });
+                    }
+                    ExternalSubagentAction::AttachTranscript {
+                        call_id,
+                        transcript_path,
+                    } => {
+                        let Some(track) = tracked.remove(&call_id) else {
+                            continue;
+                        };
+                        let attached_guard = attached_guard.unwrap_or_else(|| {
+                            AttachedSubagentGuard::acquire(
+                                parent_live.active_attached_subagents.clone(),
+                            )
+                        });
+                        tokio::spawn(tail_acp_subagent_transcript(
+                            mgr.clone(),
+                            parent_live.clone(),
+                            call_id,
+                            track,
+                            transcript_path,
+                            attached_guard,
+                        ));
                     }
                     ExternalSubagentAction::Finish {
                         call_id,
@@ -5789,6 +5859,459 @@ fn render_session_diff_for_review(diff: &SessionDiff) -> String {
         }
     }
     out
+}
+
+struct ExternalChildTrack {
+    child_id: String,
+    child_live: Arc<LiveHarnessSession>,
+    description: String,
+    agent_type: String,
+    role_label: String,
+    model_id: Option<String>,
+    started_at: i64,
+    tokens_used: i64,
+    tool_uses: u32,
+    finished: bool,
+}
+
+fn unwrap_acp_transcript_args(raw: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(val) = raw else {
+        return serde_json::json!({});
+    };
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let unwrapped = match v {
+                    serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+                        .unwrap_or_else(|_| serde_json::Value::String(s.clone())),
+                    other => other.clone(),
+                };
+                out.insert(k.clone(), unwrapped);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|_| serde_json::json!({}))
+        }
+        other => other.clone(),
+    }
+}
+
+struct AttachedSubagentGuard(Arc<AtomicUsize>);
+
+impl AttachedSubagentGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for AttachedSubagentGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn tail_acp_subagent_transcript(
+    mgr: HarnessManager,
+    parent_live: Arc<LiveHarnessSession>,
+    call_id: String,
+    mut track: ExternalChildTrack,
+    transcript_path: PathBuf,
+    attached_guard: AttachedSubagentGuard,
+) {
+    let _attached_guard = attached_guard;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(300);
+    const MISSING_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+    const POST_SEND_IDLE_GRACE: Duration = Duration::from_secs(8);
+    const MAX_READ_CHUNK_BYTES: u64 = 256 * 1024;
+    const MAX_PARTIAL_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+    let sub_turn_id = format!("sub-{call_id}");
+    let mut pending_tool_calls: VecDeque<(String, String, ToolCategory, Instant)> = VecDeque::new();
+    let mut total_in: i64 = 0;
+    let mut total_out: i64 = 0;
+    let mut total_cache_read: i64 = 0;
+    let mut last_send_message: Option<String> = None;
+    let mut sent_message_to_parent = false;
+    let mut last_planner_text: Option<String> = None;
+    let mut seq_counter: u64 = 0;
+
+    let mut offset: u64 = 0;
+    let mut partial_line: Vec<u8> = Vec::new();
+    let mut discarding_oversized_line = false;
+    let mut file_seen = false;
+    let started_wait = Instant::now();
+    let mut last_progress = Instant::now();
+
+    let final_status = 'tail: loop {
+        match tokio::fs::File::open(&transcript_path).await {
+            Ok(mut file) => {
+                file_seen = true;
+                let meta_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                if meta_len > offset && file.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
+                    let mut chunk = Vec::new();
+                    if let Ok(n) = (&mut file)
+                        .take(MAX_READ_CHUNK_BYTES)
+                        .read_to_end(&mut chunk)
+                        .await
+                        && n > 0
+                    {
+                        offset = offset.saturating_add(u64::try_from(n).unwrap_or(0));
+                        last_progress = Instant::now();
+                        partial_line.extend_from_slice(&chunk);
+                        let mut pos = 0usize;
+                        while let Some(rel) = partial_line[pos..].iter().position(|&b| b == b'\n') {
+                            let end = pos + rel;
+                            let line_slice = &partial_line[pos..end];
+                            pos = end + 1;
+                            if discarding_oversized_line {
+                                discarding_oversized_line = false;
+                                continue;
+                            }
+                            let line_str = String::from_utf8_lossy(line_slice);
+                            let trimmed = line_str.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                                continue;
+                            };
+                            match val.get("type").and_then(serde_json::Value::as_str) {
+                                Some("PLANNER_RESPONSE") => {
+                                    let step_in = val
+                                        .get("input_tokens")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    let step_out = val
+                                        .get("output_tokens")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    let step_cr = val
+                                        .get("cache_read_tokens")
+                                        .and_then(serde_json::Value::as_i64)
+                                        .unwrap_or(0);
+                                    if step_in > 0 || step_out > 0 || step_cr > 0 {
+                                        total_in = total_in.saturating_add(step_in);
+                                        total_out = total_out.saturating_add(step_out);
+                                        total_cache_read = total_cache_read.saturating_add(step_cr);
+                                        let total = total_in
+                                            .saturating_add(total_out)
+                                            .saturating_add(total_cache_read);
+                                        track.tokens_used = track.tokens_used.max(total);
+                                        track.child_live.emit(HarnessEvent::UsageUpdated {
+                                            turn_id: sub_turn_id.clone(),
+                                            tokens_in: total_in,
+                                            tokens_out: total_out,
+                                            cache_read: total_cache_read,
+                                            cache_write: 0,
+                                            context_used: step_in.saturating_add(step_cr),
+                                            context_limit: 0,
+                                            cost_usd: 0.0,
+                                        });
+                                        let _ = mgr.store.modify_session(&track.child_id, |s| {
+                                            s.tokens_in = total_in;
+                                            s.tokens_out = total_out;
+                                            s.cache_read_tokens = total_cache_read;
+                                            s.last_activity_at = blirp_core::now_ms();
+                                        });
+                                    }
+
+                                    if let Some(thinking) = val
+                                        .get("thinking")
+                                        .and_then(serde_json::Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        track.child_live.emit(HarnessEvent::ThinkingDelta {
+                                            turn_id: sub_turn_id.clone(),
+                                            text: thinking.to_string(),
+                                        });
+                                        track.child_live.emit(HarnessEvent::ThinkingDone {
+                                            turn_id: sub_turn_id.clone(),
+                                            duration_ms: 0,
+                                        });
+                                    }
+
+                                    let tool_calls =
+                                        val.get("tool_calls").and_then(serde_json::Value::as_array);
+                                    let has_tool_calls =
+                                        tool_calls.is_some_and(|arr| !arr.is_empty());
+                                    if let Some(tcs) = tool_calls {
+                                        for tc in tcs {
+                                            let raw_name = tc
+                                                .get("name")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or("tool");
+                                            let clean_args =
+                                                unwrap_acp_transcript_args(tc.get("args"));
+                                            if raw_name.eq_ignore_ascii_case("send_message")
+                                                && let Some(msg) = clean_args
+                                                    .get("Message")
+                                                    .or_else(|| clean_args.get("message"))
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                            {
+                                                last_send_message = Some(msg.to_string());
+                                            }
+                                            let (canon_name, cat, norm_input) =
+                                                crate::runtimes::normalize_tool_call(
+                                                    raw_name, None, clean_args,
+                                                );
+                                            seq_counter = seq_counter.saturating_add(1);
+                                            let sub_call_id =
+                                                format!("acp-tr-{call_id}-{seq_counter}");
+                                            track.child_live.emit(HarnessEvent::ToolCallStarted {
+                                                turn_id: sub_turn_id.clone(),
+                                                call_id: sub_call_id.clone(),
+                                                name: canon_name,
+                                                category: cat,
+                                                input_preview: norm_input,
+                                            });
+                                            pending_tool_calls.push_back((
+                                                sub_call_id,
+                                                raw_name.to_string(),
+                                                cat,
+                                                Instant::now(),
+                                            ));
+                                            track.tool_uses = track.tool_uses.saturating_add(1);
+                                        }
+                                    }
+
+                                    parent_live.emit(HarnessEvent::SubagentSpawned {
+                                        child_session_id: track.child_id.clone(),
+                                        role: track.role_label.clone(),
+                                        status: SessionStatus::Working,
+                                        call_id: Some(call_id.clone()),
+                                        description: Some(track.description.clone()),
+                                        agent_type: Some(track.agent_type.clone()),
+                                        model_id: track.model_id.clone(),
+                                        tokens_used: Some(track.tokens_used),
+                                        tool_uses: Some(track.tool_uses),
+                                        summary: None,
+                                        started_at: Some(track.started_at),
+                                        ended_at: None,
+                                    });
+
+                                    let status = val
+                                        .get("status")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default();
+                                    if matches!(status, "FAILED" | "ERROR") {
+                                        if let Some(content) = val
+                                            .get("content")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            last_planner_text = Some(content.to_string());
+                                        }
+                                        break 'tail SessionStatus::Failed;
+                                    }
+                                    if matches!(status, "CANCELLED" | "CANCELED") {
+                                        break 'tail SessionStatus::Detached;
+                                    }
+                                    if status == "DONE" && !has_tool_calls {
+                                        if let Some(content) = val
+                                            .get("content")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            last_planner_text = Some(content.to_string());
+                                        }
+                                        if sent_message_to_parent
+                                            || last_send_message.is_some()
+                                            || last_planner_text.is_some()
+                                        {
+                                            break 'tail SessionStatus::Completed;
+                                        }
+                                    }
+                                }
+                                Some("GENERIC") => {
+                                    if let Some((tc_id, tc_name, tc_cat, tc_started)) =
+                                        pending_tool_calls.pop_front()
+                                    {
+                                        let content = val
+                                            .get("content")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default();
+                                        if tc_name.eq_ignore_ascii_case("send_message")
+                                            || content.starts_with("Message sent to ")
+                                            || content.contains("Message sent to")
+                                        {
+                                            sent_message_to_parent = true;
+                                        }
+                                        if !content.is_empty() {
+                                            let clipped: String =
+                                                content.chars().take(8192).collect();
+                                            track.child_live.emit(HarnessEvent::ToolOutputDelta {
+                                                turn_id: sub_turn_id.clone(),
+                                                call_id: tc_id.clone(),
+                                                stream: OutputStream::Stdout,
+                                                chunk: clipped,
+                                            });
+                                        }
+                                        let duration_ms =
+                                            i64::try_from(tc_started.elapsed().as_millis())
+                                                .unwrap_or(0);
+                                        let summary = crate::runtimes::compact_tool_summary(
+                                            tc_cat,
+                                            true,
+                                            (!content.is_empty()).then_some(content),
+                                            "ok",
+                                        );
+                                        track.child_live.emit(HarnessEvent::ToolCallFinished {
+                                            turn_id: sub_turn_id.clone(),
+                                            call_id: tc_id,
+                                            ok: true,
+                                            duration_ms,
+                                            summary,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    let status = val
+                                        .get("status")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default();
+                                    if matches!(status, "FAILED" | "ERROR") {
+                                        if let Some(content) = val
+                                            .get("content")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            last_planner_text = Some(content.to_string());
+                                        }
+                                        break 'tail SessionStatus::Failed;
+                                    }
+                                    if matches!(status, "CANCELLED" | "CANCELED") {
+                                        break 'tail SessionStatus::Detached;
+                                    }
+                                }
+                            }
+                        }
+                        if pos > 0 {
+                            partial_line.drain(..pos);
+                        }
+                        if partial_line.len() > MAX_PARTIAL_LINE_BYTES {
+                            partial_line.clear();
+                            discarding_oversized_line = true;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if !file_seen && started_wait.elapsed() >= MISSING_FILE_TIMEOUT {
+                    break 'tail SessionStatus::Detached;
+                }
+                if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
+                    break 'tail SessionStatus::Detached;
+                }
+            }
+        }
+
+        if sent_message_to_parent && last_progress.elapsed() >= POST_SEND_IDLE_GRACE {
+            break 'tail SessionStatus::Completed;
+        }
+        if file_seen && last_progress.elapsed() >= IDLE_TIMEOUT {
+            break 'tail if last_send_message.is_some() || last_planner_text.is_some() {
+                SessionStatus::Completed
+            } else {
+                SessionStatus::Detached
+            };
+        }
+
+        tokio::select! {
+            biased;
+            () = parent_live.session_cancel.cancelled() => {
+                break 'tail SessionStatus::Detached;
+            }
+            () = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
+    };
+
+    track.finished = true;
+    let ok_final = final_status == SessionStatus::Completed;
+    while let Some((tc_id, _tc_name, _tc_cat, tc_started)) = pending_tool_calls.pop_front() {
+        let duration_ms = i64::try_from(tc_started.elapsed().as_millis()).unwrap_or(0);
+        track.child_live.emit(HarnessEvent::ToolCallFinished {
+            turn_id: sub_turn_id.clone(),
+            call_id: tc_id,
+            ok: ok_final,
+            duration_ms,
+            summary: if ok_final { "ok" } else { "cancelled" }.to_string(),
+        });
+    }
+
+    let final_text = last_send_message.or(last_planner_text);
+    if let Some(ref text) = final_text
+        && !text.trim().is_empty()
+    {
+        track.child_live.emit(HarnessEvent::TextDelta {
+            turn_id: sub_turn_id.clone(),
+            text: text.clone(),
+        });
+    }
+    let summary = final_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::runtimes::truncate_summary(s, 16_000));
+
+    let end_now = blirp_core::now_ms();
+    let stop_reason = match final_status {
+        SessionStatus::Failed => StopReason::Error,
+        SessionStatus::Detached => StopReason::Cancelled,
+        _ => StopReason::EndTurn,
+    };
+    track.child_live.emit(HarnessEvent::TurnFinished {
+        turn_id: sub_turn_id,
+        stop_reason,
+        duration_ms: end_now.saturating_sub(track.started_at).max(0),
+    });
+    track.child_live.finish_turn();
+    track.child_live.flush_persisted_events().await;
+    if let Ok(updated) = mgr.store.modify_session(&track.child_id, |s| {
+        s.status = final_status;
+        if final_status == SessionStatus::Detached {
+            s.stopped_by_user = true;
+        }
+        if let Some(ref sum) = summary {
+            s.summary = Some(serde_json::Value::String(sum.clone()));
+        }
+        s.tokens_in = total_in;
+        s.tokens_out = total_out;
+        s.cache_read_tokens = total_cache_read;
+        s.ended_at = Some(end_now);
+        s.last_activity_at = end_now;
+    }) {
+        mgr.notify_session_updated(&updated);
+    }
+    {
+        let mut map = mgr.sessions.write().unwrap_or_else(PoisonError::into_inner);
+        map.remove(&track.child_id);
+    }
+    track.child_live.mark_closed();
+    parent_live.emit(HarnessEvent::SubagentSpawned {
+        child_session_id: track.child_id,
+        role: track.role_label,
+        status: final_status,
+        call_id: Some(call_id),
+        description: Some(track.description),
+        agent_type: Some(track.agent_type),
+        model_id: track.model_id,
+        tokens_used: Some(track.tokens_used),
+        tool_uses: Some(track.tool_uses),
+        summary,
+        started_at: Some(track.started_at),
+        ended_at: Some(end_now),
+    });
 }
 
 #[cfg(test)]
@@ -8885,6 +9408,7 @@ mod tests {
                     external_subagent: None,
                     external_shell: None,
                     extra_mcp_servers: Vec::new(),
+                    active_attached_subagents: None,
                     skip_user_persist: true,
                     code_mode_active: false,
                 },
@@ -9110,5 +9634,375 @@ mod tests {
                 "expected escalated notice to land in parent session queue"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tail_acp_subagent_transcript_streams_tools_tokens_and_completes() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.engine_kind = EngineKind::Runtime;
+        parent.provider_id = Some("antigravity".into());
+        parent.model_id = Some("gemini-3.1-pro".into());
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        let transcript_dir = tempfile::tempdir().unwrap();
+        let transcript_path = transcript_dir.path().join("transcript.jsonl");
+        let launch_ts = blirp_core::now_ms().saturating_sub(2_500);
+
+        let (cb, router_task) = mgr.spawn_external_subagent_router(parent_live.clone());
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_agy_tail_1".into(),
+            description: "Inspect ACP subagent".into(),
+            agent_type: "research".into(),
+            prompt: "Inspect src/main.rs".into(),
+            model_id: None,
+            started_at: Some(launch_ts),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_agy_tail_1".into(),
+            transcript_path: transcript_path.clone(),
+        });
+        // Fix #1: counter must increment synchronously inside the callback before
+        // the async router task even polls `rx.recv()`.
+        assert_eq!(
+            parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire),
+            1
+        );
+        // Dropping the router callback simulates the parent turn finishing immediately
+        // after invoke_subagent launched: the detached tailer must NOT be cancelled.
+        drop(cb);
+        router_task.await.unwrap();
+
+        // Write chunk 1: planner step with thinking, tokens, and read_file tool call + GENERIC result.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&transcript_path).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "thinking": "Reading src/main.rs first",
+                    "input_tokens": 1200,
+                    "output_tokens": 150,
+                    "cache_read_tokens": 300,
+                    "tool_calls": [{
+                        "name": "read_file",
+                        "args": {
+                            "Path": "\"src/main.rs\""
+                        }
+                    }]
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": "fn main() { println!(\"hello\"); }"
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+
+        // Wait for live Working progress update with tool_uses=1 and tokens_used=1650.
+        let working_ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let seq_ev = parent_rx.recv().await.unwrap();
+                if let HarnessEvent::SubagentSpawned {
+                    status: SessionStatus::Working,
+                    call_id: Some(ref cid),
+                    tokens_used: Some(tok),
+                    tool_uses: Some(uses),
+                    started_at: Some(st),
+                    ..
+                } = seq_ev.event
+                    && cid == "call_agy_tail_1"
+                    && uses >= 1
+                    && tok >= 1650
+                {
+                    assert_eq!(st, launch_ts);
+                    break seq_ev.event;
+                }
+            }
+        })
+        .await
+        .expect("expected live Working progress update from transcript tailer");
+        assert!(matches!(
+            working_ev,
+            HarnessEvent::SubagentSpawned {
+                tokens_used: Some(1650),
+                tool_uses: Some(1),
+                ..
+            }
+        ));
+
+        // Write chunk 2: send_message tool call + GENERIC ack + final DONE planner response.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "RUNNING",
+                    "input_tokens": 400,
+                    "output_tokens": 100,
+                    "cache_read_tokens": 200,
+                    "tool_calls": [{
+                        "name": "send_message",
+                        "args": {
+                            "Recipient": "\"parent\"",
+                            "Message": "\"Audit finished: main.rs looks clean.\""
+                        }
+                    }]
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "GENERIC",
+                    "content": "Message sent to parent"
+                })
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Done"
+                })
+            )
+            .unwrap();
+            f.flush().unwrap();
+        }
+
+        // Wait for terminal Completed SubagentSpawned event.
+        let completed_ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let seq_ev = parent_rx.recv().await.unwrap();
+                if let HarnessEvent::SubagentSpawned {
+                    status: SessionStatus::Completed,
+                    call_id: Some(ref cid),
+                    ..
+                } = seq_ev.event
+                    && cid == "call_agy_tail_1"
+                {
+                    break seq_ev.event;
+                }
+            }
+        })
+        .await
+        .expect("expected terminal Completed SubagentSpawned event");
+
+        let child_id = match completed_ev {
+            HarnessEvent::SubagentSpawned {
+                child_session_id,
+                status: SessionStatus::Completed,
+                tokens_used: Some(total_tokens),
+                tool_uses: Some(total_tools),
+                summary: Some(summary),
+                started_at: Some(st),
+                ended_at: Some(et),
+                ..
+            } => {
+                assert_eq!(total_tokens, 2350);
+                assert_eq!(total_tools, 2);
+                assert_eq!(summary, "Audit finished: main.rs looks clean.");
+                assert_eq!(st, launch_ts);
+                assert!(et > st, "expected positive duration: {et} > {st}");
+                child_session_id
+            }
+            other => panic!("unexpected completed event: {other:?}"),
+        };
+
+        let child = store.get_session(&child_id).unwrap().unwrap();
+        assert_eq!(child.status, SessionStatus::Completed);
+        assert_eq!(child.started_at, launch_ts);
+        assert!(child.ended_at.is_some());
+        assert_eq!(child.tokens_in, 1600);
+        assert_eq!(child.tokens_out, 250);
+        assert_eq!(child.cache_read_tokens, 500);
+        assert_eq!(
+            child.summary.as_ref().and_then(serde_json::Value::as_str),
+            Some("Audit finished: main.rs looks clean.")
+        );
+        assert!(mgr.get_live(&child_id).is_none());
+
+        let child_events = store.list_harness_events(&child_id).unwrap();
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ThinkingDelta { text, .. } if text == "Reading src/main.rs first"
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ToolCallStarted {
+                name,
+                category: ToolCategory::Read,
+                input_preview,
+                ..
+            } if name == "Read"
+                && input_preview.get("file_path").and_then(serde_json::Value::as_str)
+                    == Some("src/main.rs")
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::ToolOutputDelta { chunk, .. } if chunk.contains("fn main()")
+        )));
+        assert!(
+            child_events
+                .iter()
+                .any(|e| matches!(&e.event, HarnessEvent::ToolCallFinished { ok: true, .. }))
+        );
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TextDelta { text, .. } if text == "Audit finished: main.rs looks clean."
+        )));
+        assert!(child_events.iter().any(|e| matches!(
+            &e.event,
+            HarnessEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        )));
+
+        // Wait briefly for the tailer task to drop its AttachedSubagentGuard after emitting.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire)
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected active_attached_subagents counter to return to 0 after completion");
+    }
+
+    #[tokio::test]
+    async fn tail_acp_subagent_transcript_handles_failed_and_cancelled_statuses() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.engine_kind = EngineKind::Runtime;
+        parent.provider_id = Some("antigravity".into());
+        parent.model_id = Some("gemini-3.1-pro".into());
+        store.insert_session(&parent).unwrap();
+        let parent_live = mgr.ensure_live_session(&parent.id).unwrap();
+        let mut parent_rx = parent_live.subscribe();
+
+        let transcript_dir = tempfile::tempdir().unwrap();
+        let failed_path = transcript_dir.path().join("failed.jsonl");
+        let cancelled_path = transcript_dir.path().join("cancelled.jsonl");
+        std::fs::write(
+            &failed_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "FAILED",
+                    "content": "Upstream model error"
+                })
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &cancelled_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "status": "CANCELLED"
+                })
+            ),
+        )
+        .unwrap();
+
+        let (cb, router_task) = mgr.spawn_external_subagent_router(parent_live.clone());
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_failed".into(),
+            description: "Failing child".into(),
+            agent_type: "research".into(),
+            prompt: "Run".into(),
+            model_id: None,
+            started_at: Some(blirp_core::now_ms()),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_failed".into(),
+            transcript_path: failed_path,
+        });
+        cb(crate::runtimes::ExternalSubagentAction::Start {
+            call_id: "call_cancelled".into(),
+            description: "Cancelled child".into(),
+            agent_type: "research".into(),
+            prompt: "Run".into(),
+            model_id: None,
+            started_at: Some(blirp_core::now_ms()),
+        });
+        cb(crate::runtimes::ExternalSubagentAction::AttachTranscript {
+            call_id: "call_cancelled".into(),
+            transcript_path: cancelled_path,
+        });
+        assert_eq!(
+            parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire),
+            2
+        );
+        drop(cb);
+        router_task.await.unwrap();
+
+        let mut saw_failed = false;
+        let mut saw_cancelled = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(saw_failed && saw_cancelled) {
+                let seq_ev = parent_rx.recv().await.unwrap();
+                if let HarnessEvent::SubagentSpawned {
+                    status,
+                    call_id: Some(ref cid),
+                    summary,
+                    ..
+                } = seq_ev.event
+                {
+                    if cid == "call_failed" && status == SessionStatus::Failed {
+                        assert_eq!(summary.as_deref(), Some("Upstream model error"));
+                        saw_failed = true;
+                    } else if cid == "call_cancelled" && status == SessionStatus::Detached {
+                        saw_cancelled = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected Failed and Detached terminal SubagentSpawned events");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while parent_live
+                .active_attached_subagents
+                .load(Ordering::Acquire)
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected active_attached_subagents counter to return to 0");
     }
 }

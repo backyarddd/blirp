@@ -47,6 +47,7 @@ pub struct PendingClaudeSubagent {
     pub agent_type: Option<String>,
     pub prompt: String,
     pub model_id: Option<String>,
+    pub started_at: i64,
 }
 
 /// Mutable parser state for one Claude Code child subagent keyed by `parent_tool_use_id`.
@@ -481,6 +482,10 @@ fn record_pending_claude_subagent(
     if is_empty_json_object(input) && state.pending_subagents.contains_key(call_id) {
         return;
     }
+    let started_at = state
+        .pending_subagents
+        .get(call_id)
+        .map_or_else(blirp_core::now_ms, |p| p.started_at);
     state.pending_subagents.insert(
         call_id.to_string(),
         PendingClaudeSubagent {
@@ -488,6 +493,7 @@ fn record_pending_claude_subagent(
             agent_type,
             prompt: prompt.clone(),
             model_id,
+            started_at,
         },
     );
     if !prompt.is_empty()
@@ -570,6 +576,11 @@ fn ensure_claude_subagent_started(
         .unwrap_or_default()
         .to_string();
     sub.has_prompt = !prompt.is_empty();
+    let started_at = Some(
+        pending
+            .as_ref()
+            .map_or_else(blirp_core::now_ms, |p| p.started_at),
+    );
     let model_id = pending.and_then(|p| p.model_id).or(default_model);
 
     actions.push(ExternalSubagentAction::Start {
@@ -578,6 +589,7 @@ fn ensure_claude_subagent_started(
         agent_type,
         prompt,
         model_id,
+        started_at,
     });
 }
 
@@ -2765,6 +2777,7 @@ mod tests {
             resume_handoff: None,
             board_reader: None,
             extra_mcp_servers: Vec::new(),
+            active_attached_subagents: None,
         };
         let mcp_path = std::path::PathBuf::from("/tmp/claude-mcp.json");
         let args = build_claude_args(&req, &[], Some(&mcp_path));
@@ -2814,6 +2827,7 @@ mod tests {
             resume_handoff: None,
             board_reader: None,
             extra_mcp_servers: Vec::new(),
+            active_attached_subagents: None,
         };
         let sys_file = std::path::PathBuf::from("/tmp/claude-system-prompt.md");
         let args = build_claude_args_with_settings(&req, &[], None, None, Some(&sys_file));
