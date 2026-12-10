@@ -313,6 +313,12 @@ impl Drop for ManagedChildGuard {
         }
         if let Some(child_live) = removed {
             child_live.mark_closed();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let rt = child_live.code_mode_runtime.clone();
+                handle.spawn(async move {
+                    rt.reset().await;
+                });
+            }
         }
     }
 }
@@ -3318,6 +3324,7 @@ impl HarnessManager {
                             active_attached_subagents: None,
                             skip_user_persist: false,
                             code_mode_active: false,
+                            ask_user_mcp_active: false,
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -3898,7 +3905,11 @@ impl HarnessManager {
                         let providers_hint = format_connected_providers_hint(
                             &mgr.connected_providers_catalog(&cfg).await,
                         );
-                        let code_mode_executor = if code_mode {
+                        let code_exec_denied = crate::engine::runtime::is_code_exec_denied(
+                            &cfg.harness.deny_rules,
+                            None,
+                        );
+                        let code_mode_executor = if code_mode && !code_exec_denied {
                             Some(mgr.make_runtime_code_mode_executor(
                                 live.clone(),
                                 &cfg,
@@ -3907,16 +3918,31 @@ impl HarnessManager {
                                 permission_mode,
                                 tx.clone(),
                                 mcp_cancel.clone(),
-                                spawner.clone(),
+                                Some(spawner.clone()),
+                                None,
                             ))
                         } else {
                             None
                         };
+                        let ask_user_denied = crate::engine::runtime::is_ask_user_denied(
+                            &cfg.harness.deny_rules,
+                            None,
+                        );
+                        let ask_user_executor = (provider_id != "claude_code" && !ask_user_denied)
+                            .then(|| {
+                                mgr.make_runtime_ask_user_executor(
+                                    live.clone(),
+                                    tx.clone(),
+                                    mcp_cancel.clone(),
+                                    cfg.harness.deny_rules.clone(),
+                                )
+                            });
                         let blirp_mcp =
-                            match crate::runtimes::blirp_mcp::BlirpMcpServer::start_with_code_mode(
-                                spawner,
+                            match crate::runtimes::blirp_mcp::BlirpMcpServer::start_with_tools(
+                                Some(spawner),
                                 providers_hint.clone(),
                                 code_mode_executor,
+                                ask_user_executor,
                                 mcp_cancel,
                             )
                             .await
@@ -3934,7 +3960,11 @@ impl HarnessManager {
                             .as_ref()
                             .map(|server| vec![server.mcp_config()])
                             .unwrap_or_default();
-                        let announced_code_mode = code_mode && blirp_mcp.is_some();
+                        let announced_code_mode =
+                            code_mode && !code_exec_denied && blirp_mcp.is_some();
+                        let has_ask_user_mcp =
+                            provider_id != "claude_code" && !ask_user_denied && blirp_mcp.is_some();
+                        let ask_user_native = !ask_user_denied && provider_id == "claude_code";
                         let had_external_session = external_session_id.is_some();
                         let code_mode_delta_prompt = if had_external_session
                             && acp_code_mode_announced != Some(code_mode)
@@ -3967,6 +3997,8 @@ impl HarnessManager {
                                 (!providers_hint.is_empty()).then_some(providers_hint.as_str()),
                             ),
                             announced_code_mode,
+                            has_ask_user_mcp,
+                            ask_user_native,
                         );
                         let extra_env = mgr.claude_proxy_extra_env(&provider_id, Vec::new()).await;
                         let runtime_provider = provider_id.clone();
@@ -3999,6 +4031,7 @@ impl HarnessManager {
                                     ),
                                     skip_user_persist: queued.already_persisted,
                                     code_mode_active: announced_code_mode,
+                                    ask_user_mcp_active: has_ask_user_mcp,
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -4069,7 +4102,8 @@ impl HarnessManager {
         permission_mode: PermissionMode,
         tx: mpsc::UnboundedSender<HarnessEvent>,
         cancel: CancellationToken,
-        subagent_spawner: SubagentSpawner,
+        subagent_spawner: Option<SubagentSpawner>,
+        allowed_tools: Option<Vec<String>>,
     ) -> crate::runtimes::blirp_mcp::CodeModeExecutor {
         let mgr = self.clone();
         let cfg = cfg.clone();
@@ -4092,8 +4126,13 @@ impl HarnessManager {
             let policy = policy.clone();
             let registry = registry.clone();
             let subagent_spawner = subagent_spawner.clone();
+            let allowed_tools = allowed_tools.clone();
 
             Box::pin(async move {
+                if crate::engine::runtime::is_code_exec_denied(&deny_rules, None) {
+                    return Err("code_exec is blocked by harness deny_rules".to_string());
+                }
+
                 // Cancel any lingering inner shell/tool calls if this MCP request
                 // is dropped early (client timeout) or after eval returns.
                 struct CancelOnDrop(CancellationToken);
@@ -4106,7 +4145,15 @@ impl HarnessManager {
                 let _cancel_guard = CancelOnDrop(eval_cancel.clone());
 
                 mgr.mcp.sync_project_mcp_json(&live.cwd, &cfg).await;
-                let specs = Arc::new(registry.specs_for_cwd(Some(&live.cwd)).await);
+                let mut specs = registry.specs_for_cwd(Some(&live.cwd)).await;
+                if let Some(ref allowed) = allowed_tools {
+                    specs.retain(|spec| allowed.iter().any(|name| name == &spec.name));
+                }
+                if subagent_spawner.is_none() {
+                    specs
+                        .retain(|spec| spec.name != "spawn_agent" && spec.name != "spawn_subagent");
+                }
+                let specs = Arc::new(specs);
                 let host =
                     crate::code_mode::build_code_mode_host(crate::code_mode::CodeModeHostConfig {
                         cwd: live.cwd.clone(),
@@ -4119,7 +4166,7 @@ impl HarnessManager {
                         allow_rules,
                         deny_rules,
                         hooks,
-                        allowed_tools: None,
+                        allowed_tools,
                         specs,
                         registry,
                         policy,
@@ -4128,7 +4175,7 @@ impl HarnessManager {
                         gate: live.gate.clone(),
                         tx,
                         cancel: eval_cancel.clone(),
-                        subagent_spawner: Some(subagent_spawner),
+                        subagent_spawner,
                         external_shell: Some(live.make_external_shell_callback()),
                         register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
                     });
@@ -4141,6 +4188,36 @@ impl HarnessManager {
                 } else {
                     Err(outcome.text)
                 }
+            })
+        })
+    }
+
+    fn make_runtime_ask_user_executor(
+        &self,
+        live: Arc<LiveHarnessSession>,
+        tx: mpsc::UnboundedSender<HarnessEvent>,
+        cancel: CancellationToken,
+        deny_rules: Vec<String>,
+    ) -> crate::runtimes::blirp_mcp::AskUserExecutor {
+        Arc::new(move |args| {
+            let live = live.clone();
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            let deny_rules = deny_rules.clone();
+            Box::pin(async move {
+                if crate::engine::runtime::is_ask_user_denied(&deny_rules, None) {
+                    return Err("ask_user is blocked by harness deny_rules".to_string());
+                }
+                let call_id = format!("blirp-ask-{}", blirp_core::new_id());
+                crate::tools::prompt_user_questions(
+                    &live.session_id,
+                    &call_id,
+                    &args,
+                    &live.gate,
+                    &tx,
+                    &cancel,
+                )
+                .await
             })
         })
     }
@@ -4260,7 +4337,7 @@ impl HarnessManager {
                 };
                 let cfg = mgr.current_config();
                 let max_sub = cfg.harness.max_subagents as usize;
-                let (parent_mode, _subagent_guard) = {
+                let (parent_mode, parent_code_mode, _subagent_guard) = {
                     let mut st = parent.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if st.active_subagents >= max_sub {
                         return Err(format!(
@@ -4270,6 +4347,7 @@ impl HarnessManager {
                     st.active_subagents += 1;
                     (
                         st.permission_mode,
+                        st.code_mode,
                         ActiveSubagentGuard {
                             parent: parent.clone(),
                         },
@@ -4394,7 +4472,7 @@ impl HarnessManager {
                     cache_write_tokens: 0,
                     spawned_by_tool_call_id: Some(call_id.clone()),
                     agent_type: Some(agent_type.clone()),
-                    code_mode: false,
+                    code_mode: parent_code_mode,
                 };
                 mgr.store
                     .insert_session(&child_session)
@@ -4732,6 +4810,10 @@ impl HarnessManager {
                             (total_tokens, tool_uses, last_error)
                         });
 
+                        let code_exec_denied = crate::engine::runtime::is_code_exec_denied(
+                            &cfg.harness.deny_rules,
+                            None,
+                        );
                         let (final_text, stop_reason) = match child_engine {
                             EngineKind::Native | EngineKind::Pty => {
                                 let engine = NativeEngine::new(
@@ -4769,8 +4851,10 @@ impl HarnessManager {
                                             ),
                                             allowed_tools,
                                             system_prompt_override,
-                                            code_mode: false,
-                                            code_mode_runtime: None,
+                                            code_mode: parent_code_mode && !code_exec_denied,
+                                            code_mode_runtime: (parent_code_mode
+                                                && !code_exec_denied)
+                                                .then(|| child_live.code_mode_runtime.clone()),
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -4791,12 +4875,30 @@ impl HarnessManager {
                                 } else {
                                     (None, None)
                                 };
-                                let blirp_mcp = if can_spawn_children
-                                    && let Some(spawner) = nested_spawner
+                                let child_spawner =
+                                    can_spawn_children.then_some(nested_spawner).flatten();
+                                let child_code_mode_executor =
+                                    (parent_code_mode && !code_exec_denied).then(|| {
+                                        mgr.make_runtime_code_mode_executor(
+                                            child_live.clone(),
+                                            &cfg,
+                                            child_turn_id.clone(),
+                                            0,
+                                            child_mode,
+                                            tx.clone(),
+                                            nested_mcp_cancel.clone(),
+                                            child_spawner.clone(),
+                                            allowed_tools.clone(),
+                                        )
+                                    });
+                                let blirp_mcp = if child_spawner.is_some()
+                                    || child_code_mode_executor.is_some()
                                 {
-                                    match crate::runtimes::blirp_mcp::BlirpMcpServer::start(
-                                        spawner,
+                                    match crate::runtimes::blirp_mcp::BlirpMcpServer::start_with_tools(
+                                        child_spawner,
                                         child_providers_hint.clone(),
+                                        child_code_mode_executor,
+                                        None,
                                         nested_mcp_cancel,
                                     )
                                     .await
@@ -4812,6 +4914,18 @@ impl HarnessManager {
                                     }
                                 } else {
                                     None
+                                };
+                                let child_code_mode_active =
+                                    parent_code_mode && !code_exec_denied && blirp_mcp.is_some();
+                                let child_system_prompt = if child_code_mode_active {
+                                    system_prompt_override.map(|base| {
+                                        format!(
+                                            "{base}\n\n## Code Mode (blirp MCP `code_exec`)\nPrefer `blirp`'s `code_exec` MCP tool over calling individual file/search/shell tools one by one.\n\n{}",
+                                            crate::code_mode::CODE_MODE_SYSTEM_RULES
+                                        )
+                                    })
+                                } else {
+                                    system_prompt_override
                                 };
                                 let extra_mcp_servers = blirp_mcp
                                     .as_ref()
@@ -4829,7 +4943,7 @@ impl HarnessManager {
                                             effort: EffortLevel::Medium,
                                             permission_mode: child_mode,
                                             prompt,
-                                            system_prompt: system_prompt_override,
+                                            system_prompt: child_system_prompt,
                                             code_mode_delta_prompt: None,
                                             external_session_id: None,
                                             extra_env,
@@ -4843,7 +4957,8 @@ impl HarnessManager {
                                             extra_mcp_servers,
                                             active_attached_subagents: None,
                                             skip_user_persist: false,
-                                            code_mode_active: false,
+                                            code_mode_active: child_code_mode_active,
+                                            ask_user_mcp_active: false,
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -4865,6 +4980,7 @@ impl HarnessManager {
                         let (total_tokens, tool_uses, last_error) =
                             fwd_task.await.unwrap_or((0, 0, None));
                         child_live.finish_turn();
+                        child_live.code_mode_runtime.reset().await;
                         for leftover in child_live.take_leftover_subagent_notices() {
                             mgr.deliver_background_subagent_notice(parent.clone(), leftover);
                         }
@@ -5846,6 +5962,8 @@ fn build_runtime_system_prompt(
     inject_memory: bool,
     providers_hint: Option<&str>,
     code_mode: bool,
+    ask_user_mcp: bool,
+    ask_user_native: bool,
 ) -> Option<String> {
     let mut sections = Vec::new();
     if let Some(rules) =
@@ -5881,6 +5999,19 @@ fn build_runtime_system_prompt(
              Prefer `blirp`'s `code_exec` MCP tool over calling individual file/search/shell tools one by one.\n\n{}",
             crate::code_mode::CODE_MODE_SYSTEM_RULES
         ));
+    }
+    if ask_user_mcp {
+        sections.push(
+            "## Interactive Questions (blirp MCP `ask_user`)\n\
+             When asking the user clarifying or multiple-choice questions, prefer calling `blirp`'s `ask_user` MCP tool with structured `questions` and `options` so blirp opens an interactive picker UI instead of plain-text option lists."
+                .to_string(),
+        );
+    } else if ask_user_native {
+        sections.push(
+            "## Interactive Questions (`AskUserQuestion`)\n\
+             When asking the user clarifying or multiple-choice questions, prefer calling `AskUserQuestion` with structured `questions` and `options` so blirp opens an interactive picker UI instead of plain-text option lists."
+                .to_string(),
+        );
     }
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
@@ -9769,6 +9900,7 @@ mod tests {
                     active_attached_subagents: None,
                     skip_user_persist: true,
                     code_mode_active: false,
+                    ask_user_mcp_active: false,
                 },
                 Arc::new(ApprovalGate::new()),
                 tx,
@@ -11070,5 +11202,412 @@ mod tests {
         })
         .await
         .expect("expected active_attached_subagents counter to return to 0");
+    }
+
+    #[test]
+    fn runtime_system_prompt_interactive_questions_respects_flags() {
+        let (_dir, paths, store, work, _mgr) = make_manager();
+        let cfg = Config::default();
+
+        // Both flags false -> Interactive Questions omitted
+        let none_prompt = build_runtime_system_prompt(
+            &store,
+            &cfg,
+            "s1",
+            "p1",
+            &work,
+            paths.home(),
+            false,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            !none_prompt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Interactive Questions"),
+            "expected Interactive Questions to be omitted when both flags are false"
+        );
+
+        // ask_user_mcp == true -> includes blirp MCP `ask_user`
+        let mcp_prompt = build_runtime_system_prompt(
+            &store,
+            &cfg,
+            "s1",
+            "p1",
+            &work,
+            paths.home(),
+            false,
+            None,
+            false,
+            true,
+            false,
+        )
+        .expect("expected prompt when ask_user_mcp is true");
+        assert!(
+            mcp_prompt.contains("blirp MCP `ask_user`"),
+            "expected blirp MCP `ask_user` section in prompt: {mcp_prompt}"
+        );
+        assert!(!mcp_prompt.contains("AskUserQuestion"));
+
+        // ask_user_native == true -> includes AskUserQuestion
+        let native_prompt = build_runtime_system_prompt(
+            &store,
+            &cfg,
+            "s1",
+            "p1",
+            &work,
+            paths.home(),
+            false,
+            None,
+            false,
+            false,
+            true,
+        )
+        .expect("expected prompt when ask_user_native is true");
+        assert!(
+            native_prompt.contains("AskUserQuestion"),
+            "expected AskUserQuestion section in prompt: {native_prompt}"
+        );
+        assert!(!native_prompt.contains("blirp MCP `ask_user`"));
+    }
+
+    #[tokio::test]
+    async fn runtime_ask_user_executor_enforces_deny_rules() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::Ask);
+        store.insert_session(&session).unwrap();
+        let live = Arc::new(LiveHarnessSession::new(
+            &store,
+            &session,
+            work.clone(),
+            false,
+            None,
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        for deny_rules in [
+            vec!["tool:ask_user".to_string()],
+            vec!["mcp:blirp__ask_user".to_string()],
+        ] {
+            let exec = mgr.make_runtime_ask_user_executor(
+                live.clone(),
+                tx.clone(),
+                cancel.clone(),
+                deny_rules.clone(),
+            );
+            let err = (exec)(serde_json::json!({
+                "question": "Pick one?",
+                "options": ["A", "B"]
+            }))
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("deny_rules"),
+                "expected deny_rules error for {deny_rules:?}, got: {err}"
+            );
+            assert!(
+                live.gate.pending_approvals().is_empty(),
+                "denied ask_user must not register anything on live.gate"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "denied ask_user must not emit any HarnessEvent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_code_mode_executor_enforces_deny_rules_and_filters_specs() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::Ask);
+        store.insert_session(&session).unwrap();
+        let live = Arc::new(LiveHarnessSession::new(
+            &store,
+            &session,
+            work.clone(),
+            false,
+            None,
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        // (a) deny_rules targeting tool:code_exec / mcp:blirp__code_exec / mcp:* reject immediately
+        for deny_rules in [
+            vec!["tool:code_exec".to_string()],
+            vec!["mcp:blirp__code_exec".to_string()],
+            vec!["mcp:*".to_string()],
+        ] {
+            let mut cfg = Config::default();
+            cfg.harness.deny_rules = deny_rules.clone();
+            let exec = mgr.make_runtime_code_mode_executor(
+                live.clone(),
+                &cfg,
+                "turn-deny".into(),
+                0,
+                PermissionMode::Ask,
+                tx.clone(),
+                cancel.clone(),
+                None,
+                None,
+            );
+            let err = (exec)("1 + 1".into(), None, Some(5_000)).await.unwrap_err();
+            assert!(
+                err.contains("deny_rules"),
+                "expected deny_rules error for {deny_rules:?}, got: {err}"
+            );
+        }
+
+        // (b) searchTools() respects allowed_tools and drops spawn_agent when subagent_spawner is None
+        let cfg = Config::default();
+        let restricted_exec = mgr.make_runtime_code_mode_executor(
+            live.clone(),
+            &cfg,
+            "turn-filter".into(),
+            1,
+            PermissionMode::Ask,
+            tx.clone(),
+            cancel.clone(),
+            None,
+            Some(vec!["read_file".into(), "grep".into()]),
+        );
+        let out = (restricted_exec)(
+            r#"(await searchTools("", 50)).map(t => t.name)"#.into(),
+            Some("List visible tools".into()),
+            Some(15_000),
+        )
+        .await;
+        match out {
+            Ok(text) => {
+                let names: Vec<String> = serde_json::from_str(&text).unwrap_or_else(|e| {
+                    panic!("expected JSON array of tool names, got `{text}`: {e}")
+                });
+                assert!(
+                    names.iter().any(|n| n == "read_file"),
+                    "expected read_file in searchTools output: {names:?}"
+                );
+                assert!(
+                    names.iter().any(|n| n == "grep"),
+                    "expected grep in searchTools output: {names:?}"
+                );
+                for forbidden in [
+                    "edit_file",
+                    "write_file",
+                    "run_shell",
+                    "spawn_agent",
+                    "spawn_subagent",
+                    "ask_user",
+                ] {
+                    assert!(
+                        !names.iter().any(|n| n == forbidden),
+                        "expected `{forbidden}` to be filtered out, got: {names:?}"
+                    );
+                }
+
+                // Also verify subagent_spawner = None drops spawn_agent even when allowed_tools is None
+                let no_spawner_exec = mgr.make_runtime_code_mode_executor(
+                    live.clone(),
+                    &cfg,
+                    "turn-nospawner".into(),
+                    2,
+                    PermissionMode::Ask,
+                    tx.clone(),
+                    cancel.clone(),
+                    None,
+                    None,
+                );
+                let out_all = (no_spawner_exec)(
+                    r#"(await searchTools("", 100)).map(t => t.name)"#.into(),
+                    Some("List tools without spawner".into()),
+                    Some(15_000),
+                )
+                .await
+                .expect("expected searchTools without spawner to succeed");
+                let all_names: Vec<String> = serde_json::from_str(&out_all).unwrap();
+                assert!(
+                    !all_names
+                        .iter()
+                        .any(|n| n == "spawn_agent" || n == "spawn_subagent"),
+                    "expected spawn_agent/spawn_subagent to be omitted when subagent_spawner is None: {all_names:?}"
+                );
+            }
+            Err(err) if err.contains("requires Node.js") => {
+                // Skip JS eval portion only if neither node nor bun is installed on PATH.
+            }
+            Err(err) => panic!("unexpected code_exec error: {err}"),
+        }
+
+        live.code_mode_runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_inherits_parent_code_mode_flag() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut session = make_session(&project.id, &work, PermissionMode::Ask);
+        session.code_mode = true;
+        store.insert_session(&session).unwrap();
+
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        assert!(live.state.lock().unwrap().code_mode);
+
+        // 1. Parent with code_mode == true -> spawned child inherits code_mode == true
+        //    and ManagedChildGuard cleans up the live child entry after exit.
+        let cancel_on = CancellationToken::new();
+        cancel_on.cancel();
+        let spawner_on =
+            mgr.make_subagent_spawner(live.clone(), "anthropic", "claude-sonnet-4-6", cancel_on, 0);
+        let res_on = (spawner_on)(SubagentRequest {
+            description: "Code mode child".into(),
+            agent_type: "research".into(),
+            prompt: "inspect repo".into(),
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            isolated_worktree: false,
+            run_in_background: false,
+            permission_mode: None,
+            call_id: "call-cm-on".into(),
+        })
+        .await;
+        assert_eq!(res_on.unwrap(), "Subagent was stopped by user.");
+        let child_on_id = live.state.lock().unwrap().subagent_ids[0].clone();
+        let child_on_sess = store.get_session(&child_on_id).unwrap().unwrap();
+        assert!(
+            child_on_sess.code_mode,
+            "expected child session to inherit code_mode == true"
+        );
+        assert!(
+            mgr.get_live(&child_on_id).is_none(),
+            "expected ManagedChildGuard to remove live child session"
+        );
+        assert_eq!(live.state.lock().unwrap().active_subagents, 0);
+
+        // 2. Parent with code_mode == false -> spawned child inherits code_mode == false
+        live.state.lock().unwrap().code_mode = false;
+        let cancel_off = CancellationToken::new();
+        cancel_off.cancel();
+        let spawner_off = mgr.make_subagent_spawner(
+            live.clone(),
+            "anthropic",
+            "claude-sonnet-4-6",
+            cancel_off,
+            0,
+        );
+        let res_off = (spawner_off)(SubagentRequest {
+            description: "Standard child".into(),
+            agent_type: "research".into(),
+            prompt: "inspect repo".into(),
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            isolated_worktree: false,
+            run_in_background: false,
+            permission_mode: None,
+            call_id: "call-cm-off".into(),
+        })
+        .await;
+        assert_eq!(res_off.unwrap(), "Subagent was stopped by user.");
+        let child_off_id = live.state.lock().unwrap().subagent_ids[1].clone();
+        let child_off_sess = store.get_session(&child_off_id).unwrap().unwrap();
+        assert!(
+            !child_off_sess.code_mode,
+            "expected child session to inherit code_mode == false"
+        );
+        assert!(
+            mgr.get_live(&child_off_id).is_none(),
+            "expected ManagedChildGuard to remove live child session"
+        );
+        assert_eq!(live.state.lock().unwrap().active_subagents, 0);
+
+        // 3. ManagedChildGuard resets child's CodeModeRuntime when dropped
+        let mut child_guard_sess = make_session(&project.id, &work, PermissionMode::Ask);
+        child_guard_sess.parent_session_id = Some(session.id.clone());
+        child_guard_sess.code_mode = true;
+        store.insert_session(&child_guard_sess).unwrap();
+        let child_live = Arc::new(LiveHarnessSession::new_managed_child(
+            &store,
+            &child_guard_sess,
+            work.clone(),
+            CancellationToken::new(),
+            live.gate.clone(),
+        ));
+        let child_rt = child_live.code_mode_runtime.clone();
+        let cfg = Config::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let exec = mgr.make_runtime_code_mode_executor(
+            child_live.clone(),
+            &cfg,
+            "turn-guard-reset".into(),
+            0,
+            PermissionMode::Ask,
+            tx.clone(),
+            CancellationToken::new(),
+            None,
+            Some(vec!["read_file".into()]),
+        );
+        let seeded = (exec)(
+            "var guardMarker = 99; guardMarker".into(),
+            None,
+            Some(15_000),
+        )
+        .await;
+        mgr.sessions
+            .write()
+            .unwrap()
+            .insert(child_guard_sess.id.clone(), child_live.clone());
+        let child_closed = child_live.subscribe_closed();
+        {
+            let mut guard = ManagedChildGuard {
+                sessions: mgr.sessions.clone(),
+                child_id: child_guard_sess.id.clone(),
+                completed: false,
+                store: store.clone(),
+                parent: live.clone(),
+                role_label: "research (anthropic/claude-sonnet-4-6)".into(),
+                description: "Reset check".into(),
+                agent_type: "research".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                started_at: child_guard_sess.started_at,
+                call_id: "call-cm-reset".into(),
+                server_events: mgr.server_events.clone(),
+            };
+            guard.completed = true;
+        }
+        assert!(*child_closed.borrow());
+        assert!(mgr.get_live(&child_guard_sess.id).is_none());
+
+        if seeded.is_ok() {
+            // Wait briefly for ManagedChildGuard's spawned `rt.reset().await` task to complete.
+            let mut reset_observed = false;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let check_exec = mgr.make_runtime_code_mode_executor(
+                    child_live.clone(),
+                    &cfg,
+                    "turn-guard-check".into(),
+                    1,
+                    PermissionMode::Ask,
+                    tx.clone(),
+                    CancellationToken::new(),
+                    None,
+                    Some(vec!["read_file".into()]),
+                );
+                if let Ok(val) = (check_exec)("typeof guardMarker".into(), None, Some(10_000)).await
+                    && val.trim().trim_matches('"') == "undefined"
+                {
+                    reset_observed = true;
+                    break;
+                }
+            }
+            assert!(
+                reset_observed,
+                "expected ManagedChildGuard drop to reset child code_mode_runtime"
+            );
+            child_rt.reset().await;
+        }
     }
 }

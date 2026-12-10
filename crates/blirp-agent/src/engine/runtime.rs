@@ -47,6 +47,7 @@ pub struct RuntimeTurnParams {
     pub active_attached_subagents: Option<Arc<AtomicUsize>>,
     pub skip_user_persist: bool,
     pub code_mode_active: bool,
+    pub ask_user_mcp_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +195,7 @@ impl RuntimeEngine {
         let approve_allow_rules = config.harness.allow_rules.clone();
         let approve_deny_rules = config.harness.deny_rules.clone();
         let approve_code_mode_active = params.code_mode_active;
+        let approve_ask_user_mcp_active = params.ask_user_mcp_active;
 
         let responder: Arc<ApprovalResponder> = Arc::new(Box::new(
             move |mut approval: PendingApproval| {
@@ -211,7 +213,8 @@ impl RuntimeEngine {
                 let allow_rules = approve_allow_rules.clone();
                 let deny_rules = approve_deny_rules.clone();
                 Box::pin(async move {
-                    let is_ask_user = approval.tool.eq_ignore_ascii_case("ask_user");
+                    let is_ask_user = approval.tool.eq_ignore_ascii_case("ask_user")
+                        && (!approval.questions.is_empty() || provider == "claude_code");
 
                     // Claude Code already executes projected PreToolUse hooks via `--settings`.
                     if !is_ask_user && provider != "claude_code" && !hooks.is_empty() {
@@ -255,6 +258,7 @@ impl RuntimeEngine {
                             &allow_rules,
                             &deny_rules,
                             approve_code_mode_active,
+                            approve_ask_user_mcp_active,
                         ) {
                             PolicyDecision::Allow => {
                                 return (ApprovalDecision::AllowOnce, None);
@@ -264,6 +268,11 @@ impl RuntimeEngine {
                             }
                             PolicyDecision::Prompt { .. } => {}
                         }
+                    } else if is_ask_user_denied(&deny_rules, Some(&approval.tool)) {
+                        return (
+                            ApprovalDecision::Deny,
+                            Some("ask_user is blocked by harness deny_rules".to_string()),
+                        );
                     }
 
                     let req_id = approval.request_id.clone();
@@ -753,6 +762,25 @@ impl RuntimeEngine {
     }
 }
 
+pub(crate) fn is_ask_user_denied(deny_rules: &[String], tool_name: Option<&str>) -> bool {
+    deny_rules.iter().any(|r| {
+        crate::policy::matches_rule(r, "ask_user", None)
+            || crate::policy::matches_rule(r, "AskUserQuestion", None)
+            || crate::policy::matches_rule(r, "mcp__blirp__ask_user", None)
+            || crate::policy::matches_rule(r, "mcp__blirp_harness__ask_user", None)
+            || tool_name.is_some_and(|t| crate::policy::matches_rule(r, t, None))
+    })
+}
+
+pub(crate) fn is_code_exec_denied(deny_rules: &[String], tool_name: Option<&str>) -> bool {
+    deny_rules.iter().any(|r| {
+        crate::policy::matches_rule(r, "code_exec", None)
+            || crate::policy::matches_rule(r, "mcp__blirp__code_exec", None)
+            || crate::policy::matches_rule(r, "mcp__blirp_harness__code_exec", None)
+            || tool_name.is_some_and(|t| crate::policy::matches_rule(r, t, None))
+    })
+}
+
 /// Evaluate an outer CLI runtime tool approval request against `PolicyEngine`,
 /// carving out `code_exec` (which authorizes every inner side-effecting op via
 /// `PolicyEngine` + `ApprovalGate` inside `build_code_mode_host`) while still
@@ -769,12 +797,10 @@ fn evaluate_runtime_approval_policy(
     allow_rules: &[String],
     deny_rules: &[String],
     code_mode_active: bool,
+    ask_user_mcp_active: bool,
 ) -> PolicyDecision {
     if code_mode_active && crate::runtimes::is_blirp_code_exec_tool_name(&approval.tool) {
-        if deny_rules.iter().any(|r| {
-            crate::policy::matches_rule(r, "code_exec", None)
-                || crate::policy::matches_rule(r, &approval.tool, None)
-        }) {
+        if is_code_exec_denied(deny_rules, Some(&approval.tool)) {
             return PolicyDecision::Deny {
                 reason: "code_exec is blocked by harness deny_rules".to_string(),
             };
@@ -782,7 +808,19 @@ fn evaluate_runtime_approval_policy(
         return PolicyDecision::Allow;
     }
 
-    let category = classify_tool_category(&approval.tool);
+    if ask_user_mcp_active && crate::runtimes::is_blirp_ask_user_tool_name(&approval.tool) {
+        if is_ask_user_denied(deny_rules, Some(&approval.tool)) {
+            return PolicyDecision::Deny {
+                reason: "ask_user is blocked by harness deny_rules".to_string(),
+            };
+        }
+        return PolicyDecision::Allow;
+    }
+
+    let mut category = classify_tool_category(&approval.tool);
+    if !ask_user_mcp_active && crate::runtimes::is_blirp_ask_user_tool_name(&approval.tool) {
+        category = ToolCategory::Mcp;
+    }
     let target_path = if category == ToolCategory::Edit {
         approval
             .command_or_path
@@ -954,6 +992,7 @@ mod tests {
                         &[],
                         &[],
                         true,
+                        false,
                     ),
                     PolicyDecision::Allow,
                     "expected `{tool}` to be allowed in {mode:?} when code_mode_active is true"
@@ -970,6 +1009,7 @@ mod tests {
                             "sess_1",
                             &[],
                             &[],
+                            false,
                             false,
                         ),
                         PolicyDecision::Allow
@@ -995,6 +1035,7 @@ mod tests {
                             &[],
                             &[],
                             true,
+                            false,
                         ),
                         PolicyDecision::Allow
                     ),
@@ -1017,25 +1058,204 @@ mod tests {
                 &[],
                 &deny_tool,
                 true,
+                false,
             ),
             PolicyDecision::Deny { .. }
         ));
 
-        let deny_mcp = vec!["mcp:blirp__code_exec".to_string()];
+        for deny_rules in [
+            vec!["mcp:blirp__code_exec".to_string()],
+            vec!["mcp:*".to_string()],
+        ] {
+            for tool in [
+                "mcp__blirp__code_exec",
+                "Run code_exec",
+                "MCP Tool code_exec",
+                "code_exec",
+            ] {
+                assert!(
+                    matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            PermissionMode::Plan,
+                            &make_approval(tool),
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &deny_rules,
+                            true,
+                            false,
+                        ),
+                        PolicyDecision::Deny { .. }
+                    ),
+                    "expected `{tool}` to be denied by {deny_rules:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_approval_policy_carves_out_blirp_ask_user_unless_explicitly_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = blirp_core::paths::Paths::at(dir.path().join("blirp"));
+        std::fs::create_dir_all(paths.home()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let policy = PolicyEngine::new(&paths);
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let make_approval = |tool: &str| PendingApproval {
+            request_id: "req_1".into(),
+            call_id: "call_1".into(),
+            tool: tool.into(),
+            summary: "ask user".into(),
+            command_or_path: None,
+            risk: blirp_core::model::RiskLevel::Low,
+            created_at: 0,
+            questions: Vec::new(),
+            session_id: Some("sess_1".into()),
+        };
+
+        for mode in [PermissionMode::Plan, PermissionMode::Ask] {
+            for tool in [
+                "ask_user",
+                "Run ask_user",
+                "MCP Tool ask_user",
+                "blirp:ask_user",
+                "mcp__blirp__ask_user",
+            ] {
+                let approval = make_approval(tool);
+                assert_eq!(
+                    evaluate_runtime_approval_policy(
+                        &policy,
+                        &store,
+                        mode,
+                        &approval,
+                        &cwd,
+                        "proj_1",
+                        "sess_1",
+                        &[],
+                        &[],
+                        false,
+                        true,
+                    ),
+                    PolicyDecision::Allow,
+                    "expected `{tool}` to be allowed in {mode:?} when ask_user_mcp_active is true"
+                );
+                assert!(
+                    !matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            mode,
+                            &approval,
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &[],
+                            false,
+                            false,
+                        ),
+                        PolicyDecision::Allow
+                    ),
+                    "expected `{tool}` NOT to be allowed in {mode:?} when ask_user_mcp_active is false"
+                );
+            }
+
+            // Third-party MCP `ask_user` must never be carved out.
+            for untrusted in [
+                "mcp__thirdparty__ask_user",
+                "mcp_thirdparty_ask_user",
+                "MCP Tool other:ask_user",
+                "other:ask_user",
+                "evil.ask_user",
+                "thirdparty/ask_user",
+            ] {
+                let approval = make_approval(untrusted);
+                assert!(
+                    !matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            mode,
+                            &approval,
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &[],
+                            false,
+                            true,
+                        ),
+                        PolicyDecision::Allow
+                    ),
+                    "expected `{untrusted}` NOT to be carved out in {mode:?}"
+                );
+            }
+        }
+
+        // Explicit deny_rules targeting ask_user or the MCP tool name still deny.
+        let deny_tool = vec!["tool:ask_user".to_string()];
         assert!(matches!(
             evaluate_runtime_approval_policy(
                 &policy,
                 &store,
-                PermissionMode::Plan,
-                &make_approval("mcp__blirp__code_exec"),
+                PermissionMode::Ask,
+                &make_approval("Run ask_user"),
                 &cwd,
                 "proj_1",
                 "sess_1",
                 &[],
-                &deny_mcp,
+                &deny_tool,
+                false,
                 true,
             ),
             PolicyDecision::Deny { .. }
+        ));
+
+        for deny_rules in [
+            vec!["mcp:blirp__ask_user".to_string()],
+            vec!["mcp:*".to_string()],
+        ] {
+            for tool in [
+                "mcp__blirp__ask_user",
+                "MCP Tool ask_user",
+                "Run ask_user",
+                "blirp:ask_user",
+                "ask_user",
+            ] {
+                assert!(
+                    matches!(
+                        evaluate_runtime_approval_policy(
+                            &policy,
+                            &store,
+                            PermissionMode::Plan,
+                            &make_approval(tool),
+                            &cwd,
+                            "proj_1",
+                            "sess_1",
+                            &[],
+                            &deny_rules,
+                            false,
+                            true,
+                        ),
+                        PolicyDecision::Deny { .. }
+                    ),
+                    "expected `{tool}` to be denied by {deny_rules:?}"
+                );
+            }
+        }
+
+        assert!(is_ask_user_denied(
+            &["tool:AskUserQuestion".to_string()],
+            Some("ask_user")
+        ));
+        assert!(is_ask_user_denied(
+            &["tool:AskUserQuestion".to_string()],
+            None
         ));
     }
 }

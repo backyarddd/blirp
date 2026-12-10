@@ -453,54 +453,110 @@ pub(crate) fn summarize_user_questions(questions: &[UserQuestion]) -> String {
     }
 }
 
-async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
+pub async fn prompt_user_questions(
+    session_id: &str,
+    call_id: &str,
+    args: &JsonValue,
+    gate: &ApprovalGate,
+    tx: &mpsc::UnboundedSender<HarnessEvent>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("ask_user cancelled".to_string());
+    }
     let questions = parse_user_questions(args);
     if questions.is_empty() {
-        return ToolOutput::err("missing required `question` or `questions` argument");
+        return Err("missing required `question` or `questions` argument".to_string());
     }
-    let Some(gate) = ctx.gate.as_ref() else {
-        return ToolOutput::err("interactive user prompts are unavailable in this context");
-    };
 
     let summary = summarize_user_questions(&questions);
-
     let request_id = blirp_core::new_id();
     let approval = PendingApproval {
         request_id: request_id.clone(),
-        call_id: ctx.call_id.clone(),
+        call_id: call_id.to_string(),
         tool: "ask_user".into(),
         summary,
         command_or_path: None,
         risk: RiskLevel::Low,
         created_at: blirp_core::now_ms(),
         questions,
-        session_id: Some(ctx.session_id.clone()),
+        session_id: Some(session_id.to_string()),
     };
     let rx = gate.register(approval.clone());
-    let _ = ctx.tx.send(HarnessEvent::ApprovalRequested { approval });
+
+    struct PendingAskGuard<'a> {
+        gate: &'a ApprovalGate,
+        tx: &'a mpsc::UnboundedSender<HarnessEvent>,
+        request_id: String,
+        resolved: bool,
+    }
+    impl Drop for PendingAskGuard<'_> {
+        fn drop(&mut self) {
+            if !self.resolved {
+                self.gate.resolve(
+                    &self.request_id,
+                    ApprovalDecision::Deny,
+                    Some("ask_user cancelled".into()),
+                );
+                let _ = self.tx.send(HarnessEvent::ApprovalResolved {
+                    request_id: self.request_id.clone(),
+                    decision: ApprovalDecision::Deny,
+                });
+            }
+        }
+    }
+
+    let mut guard = PendingAskGuard {
+        gate,
+        tx,
+        request_id: request_id.clone(),
+        resolved: false,
+    };
+
+    let _ = tx.send(HarnessEvent::ApprovalRequested { approval });
 
     let (decision, reply) = tokio::select! {
-        _ = ctx.cancel.cancelled() => {
+        biased;
+        _ = cancel.cancelled() => {
             gate.resolve(&request_id, ApprovalDecision::Deny, Some("Turn cancelled".into()));
             (ApprovalDecision::Deny, Some("Turn cancelled".into()))
         }
         res = rx => res.unwrap_or((ApprovalDecision::Deny, Some("Prompt channel closed".into()))),
     };
 
-    let _ = ctx.tx.send(HarnessEvent::ApprovalResolved {
+    guard.resolved = true;
+    let _ = tx.send(HarnessEvent::ApprovalResolved {
         request_id,
         decision,
     });
 
-    if ctx.cancel.is_cancelled() {
-        return ToolOutput::err("ask_user cancelled");
+    if cancel.is_cancelled() {
+        return Err("ask_user cancelled".to_string());
     }
 
-    let answer = reply
+    Ok(reply
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| format!("User responded with decision: {}", decision.as_str()));
-    ToolOutput::ok(answer, "user answered question".into())
+        .unwrap_or_else(|| format!("User responded with decision: {}", decision.as_str())))
+}
+
+async fn execute_ask_user(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
+    let Some(gate) = ctx.gate.as_ref() else {
+        return ToolOutput::err("interactive user prompts are unavailable in this context");
+    };
+    match prompt_user_questions(
+        &ctx.session_id,
+        &ctx.call_id,
+        args,
+        gate,
+        &ctx.tx,
+        &ctx.cancel,
+    )
+    .await
+    {
+        Ok(answer) => ToolOutput::ok(answer, "user answered question".into()),
+        Err(msg) => ToolOutput::err(msg),
+    }
 }
 
 /// Static schema definitions for all built-in native harness tools.
@@ -670,44 +726,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask_user".into(),
-            description: "Ask the user one or more clarifying questions interactively with optional structured choices and wait for their reply.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "questions": {
-                        "type": "array",
-                        "description": "Structured list of questions for the user.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "question": { "type": "string", "description": "Concise question for the user." },
-                                "header": { "type": "string", "description": "Optional short label for the question." },
-                                "options": {
-                                    "type": "array",
-                                    "description": "Optional suggested choices (strings or `{ label, description? }` objects).",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "label": { "type": "string" },
-                                            "description": { "type": "string" }
-                                        },
-                                        "required": ["label"]
-                                    }
-                                },
-                                "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices." }
-                            },
-                            "required": ["question"]
-                        }
-                    },
-                    "question": { "type": "string", "description": "Legacy single question string." },
-                    "options": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of suggested choices for legacy single-question form."
-                    },
-                    "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices for legacy single-question form." }
-                }
-            }),
+            description: ask_user_description().into(),
+            input_schema: ask_user_input_schema(),
         },
         ToolSpec {
             name: "spawn_agent".into(),
@@ -715,6 +735,53 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             input_schema: spawn_agent_input_schema(),
         },
     ]
+}
+
+/// Tool description for `ask_user` shared by `NativeEngine` and `BlirpMcpServer`.
+pub fn ask_user_description() -> &'static str {
+    "Ask the user one or more clarifying questions interactively with optional structured choices and wait for their reply."
+}
+
+/// JSON Schema for the `ask_user` tool shared by `NativeEngine` and
+/// `BlirpMcpServer`.
+pub fn ask_user_input_schema() -> JsonValue {
+    json!({
+        "type": "object",
+        "properties": {
+            "questions": {
+                "type": "array",
+                "description": "Structured list of questions for the user.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "Concise question for the user." },
+                        "header": { "type": "string", "description": "Optional short label for the question." },
+                        "options": {
+                            "type": "array",
+                            "description": "Optional suggested choices (strings or `{ label, description? }` objects).",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["label"]
+                            }
+                        },
+                        "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices." }
+                    },
+                    "required": ["question"]
+                }
+            },
+            "question": { "type": "string", "description": "Legacy single question string." },
+            "options": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional list of suggested choices for legacy single-question form."
+            },
+            "multi_select": { "type": "boolean", "description": "Allow selecting multiple choices for legacy single-question form." }
+        }
+    })
 }
 
 const SPAWN_AGENT_BASE_DESCRIPTION: &str = "Spawn a focused child agent session with a fresh isolated history to handle a research, review, or implementation subtask and return only its final answer. Multiple `spawn_agent` calls in the same turn run concurrently.";
@@ -1031,5 +1098,90 @@ mod tests {
         let out2 = task2.await.unwrap();
         assert!(!out2.is_error);
         assert_eq!(out2.content, "Yes");
+    }
+
+    #[tokio::test]
+    async fn prompt_user_questions_drop_cleans_up_pending_approval() {
+        let gate = ApprovalGate::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        // Empty/missing questions returns Err before registering anything on gate.
+        let err = prompt_user_questions("s1", "c0", &json!({}), &gate, &tx, &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("question"));
+        assert!(gate.pending_approvals().is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let args = json!({
+            "question": "Continue?",
+            "options": ["Yes", "No"]
+        });
+
+        let req_id = {
+            let mut fut = std::pin::pin!(prompt_user_questions(
+                "s1", "c1", &args, &gate, &tx, &cancel
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+            let pending = gate.pending_approvals();
+            assert_eq!(pending.len(), 1);
+
+            match rx.try_recv().expect("expected ApprovalRequested event") {
+                HarnessEvent::ApprovalRequested { approval } => {
+                    assert_eq!(approval.request_id, pending[0].request_id);
+                    approval.request_id
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+            // Drop `fut` early without resolving.
+        };
+
+        assert!(
+            gate.pending_approvals().is_empty(),
+            "dropping prompt_user_questions must remove pending approval from gate"
+        );
+        match rx.try_recv().expect("expected ApprovalResolved event") {
+            HarnessEvent::ApprovalResolved {
+                request_id,
+                decision,
+            } => {
+                assert_eq!(request_id, req_id);
+                assert_eq!(decision, ApprovalDecision::Deny);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "expected ApprovalResolved to be emitted exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_user_questions_precancelled_skips_gate_and_events() {
+        let gate = ApprovalGate::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let args = json!({
+            "question": "Continue?",
+            "options": ["Yes", "No"]
+        });
+
+        let err = prompt_user_questions("s1", "c1", &args, &gate, &tx, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "ask_user cancelled");
+        assert!(
+            gate.pending_approvals().is_empty(),
+            "precancelled prompt_user_questions must not register on ApprovalGate"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "precancelled prompt_user_questions must not emit any events"
+        );
     }
 }

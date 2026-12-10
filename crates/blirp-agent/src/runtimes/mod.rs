@@ -858,10 +858,55 @@ pub(crate) fn is_blirp_code_exec_tool_name(name: &str) -> bool {
     )
 }
 
+/// Match any `ask_user` tool name (bare or server-prefixed) so third-party
+/// MCP `ask_user` tools classify as `ToolCategory::Mcp` instead of `Other`.
+pub(crate) fn is_ask_user_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    if stripped == "ask_user" {
+        return true;
+    }
+    if let Some(prefix) = stripped.strip_suffix("ask_user") {
+        return prefix.ends_with([' ', '_', '/', ':', '.', '-']);
+    }
+    false
+}
+
+/// Strict matcher for blirp's own `ask_user` MCP tool.
+/// Rejects third-party MCP servers exposing an `ask_user` tool (e.g.
+/// `mcp__thirdparty__ask_user`, `other:ask_user`).
+pub(crate) fn is_blirp_ask_user_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    matches!(
+        stripped,
+        "ask_user"
+            | "mcp tool ask_user"
+            | "mcp__blirp__ask_user"
+            | "mcp__blirp_harness__ask_user"
+            | "mcp_blirp_ask_user"
+            | "mcp_blirp_harness_ask_user"
+            | "blirp:ask_user"
+            | "blirp_harness:ask_user"
+            | "blirp.ask_user"
+            | "blirp_harness.ask_user"
+            | "blirp/ask_user"
+            | "blirp_harness/ask_user"
+            | "blirp_ask_user"
+            | "blirp_harness_ask_user"
+    )
+}
+
 /// Classify a runtime tool name into a canonical `ToolCategory`.
 pub(crate) fn classify_tool_category(name: &str) -> ToolCategory {
     let lower = name.trim().to_ascii_lowercase();
     let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    if is_blirp_ask_user_tool_name(stripped) {
+        return ToolCategory::Plan;
+    }
+    if is_ask_user_tool_name(stripped) {
+        return ToolCategory::Mcp;
+    }
     if stripped.starts_with("mcp__") || stripped.contains("mcp") {
         return ToolCategory::Mcp;
     }
@@ -3392,5 +3437,69 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
                 "expected `{rejected}` NOT to match is_blirp_code_exec_tool_name"
             );
         }
+    }
+
+    #[test]
+    fn is_blirp_ask_user_tool_name_and_category_classification() {
+        for allowed in [
+            "ask_user",
+            "Run ask_user",
+            "MCP Tool ask_user",
+            "mcp__blirp__ask_user",
+            "mcp__blirp_harness__ask_user",
+            "mcp_blirp_ask_user",
+            "mcp_blirp_harness_ask_user",
+            "blirp:ask_user",
+            "blirp_harness:ask_user",
+            "blirp.ask_user",
+            "blirp_harness.ask_user",
+            "blirp/ask_user",
+            "blirp_harness/ask_user",
+            "blirp_ask_user",
+            "blirp_harness_ask_user",
+        ] {
+            assert!(
+                is_blirp_ask_user_tool_name(allowed),
+                "expected `{allowed}` to match is_blirp_ask_user_tool_name"
+            );
+            assert_eq!(
+                classify_tool_category(allowed),
+                ToolCategory::Plan,
+                "expected `{allowed}` to classify as ToolCategory::Plan"
+            );
+        }
+
+        for rejected in [
+            "mcp__thirdparty__ask_user",
+            "other:ask_user",
+            "evil.ask_user",
+            "thirdparty/ask_user",
+            "ask_question",
+            "run_shell",
+        ] {
+            assert!(
+                !is_blirp_ask_user_tool_name(rejected),
+                "expected `{rejected}` NOT to match is_blirp_ask_user_tool_name"
+            );
+        }
+
+        for third_party in [
+            "other:ask_user",
+            "evil.ask_user",
+            "thirdparty/ask_user",
+            "mcp__thirdparty__ask_user",
+        ] {
+            assert!(
+                is_ask_user_tool_name(third_party),
+                "expected `{third_party}` to match is_ask_user_tool_name"
+            );
+            assert_eq!(
+                classify_tool_category(third_party),
+                ToolCategory::Mcp,
+                "expected `{third_party}` to classify as ToolCategory::Mcp"
+            );
+        }
+        assert!(!is_ask_user_tool_name("ask_question"));
+        assert!(!is_ask_user_tool_name("run_shell"));
     }
 }
