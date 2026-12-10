@@ -323,17 +323,42 @@ export function highlightLines(code: string, lang?: string | null): string[] {
   return out;
 }
 
+const MAX_LINE_CACHE = 4000;
+const MAX_CACHED_LINE_CHARS = 512;
+const lineHighlightCache = new Map<string, string>();
+
 export function highlightLine(line: string, lang?: string | null): string {
   if (!line) return '';
   const language = normalizeLang(lang);
   if (line.length > MAX_LINE_BYTES || !language || language === 'plaintext') {
     return escapeHtml(line);
   }
-  try {
-    return hljs.highlight(line, { language, ignoreIllegals: true }).value;
-  } catch {
-    return escapeHtml(line);
+  const cacheable = line.length <= MAX_CACHED_LINE_CHARS;
+  const key = cacheable ? `${language}\0${line}` : '';
+  if (cacheable) {
+    const cached = lineHighlightCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
   }
+  let out: string;
+  try {
+    out = hljs.highlight(line, { language, ignoreIllegals: true }).value;
+  } catch {
+    out = escapeHtml(line);
+  }
+  if (cacheable) {
+    if (lineHighlightCache.size >= MAX_LINE_CACHE) {
+      // Evict oldest quarter to stay O(1) amortized.
+      let drop = MAX_LINE_CACHE >> 2;
+      for (const k of lineHighlightCache.keys()) {
+        lineHighlightCache.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+    lineHighlightCache.set(key, out);
+  }
+  return out;
 }
 
 export function formatJsonHighlighted(value: unknown): string {

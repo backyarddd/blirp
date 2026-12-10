@@ -797,6 +797,9 @@ export class HarnessStreamStore {
   #lastSeq = 0;
   #attempt = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  #pendingLive: SequencedHarnessEvent[] = [];
+  #rafId: number | null = null;
+  #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #disposed = false;
   #started = false;
   #gen = 0;
@@ -906,6 +909,7 @@ export class HarnessStreamStore {
     this.#started = false;
     this.#gen++;
     clearTimeout(this.#timer);
+    this.#cancelPendingLive();
     if (this.#ws) {
       this.#ws.close(1000);
       this.#ws = null;
@@ -913,9 +917,73 @@ export class HarnessStreamStore {
     this.conn = 'closed';
   }
 
+  #cancelPendingLive(): void {
+    if (this.#rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.#rafId);
+    }
+    this.#rafId = null;
+    if (this.#flushTimer !== undefined) {
+      clearTimeout(this.#flushTimer);
+      this.#flushTimer = undefined;
+    }
+    this.#pendingLive.length = 0;
+  }
+
+  #flushPendingLive(): void {
+    if (this.#rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.#rafId);
+    }
+    this.#rafId = null;
+    if (this.#flushTimer !== undefined) {
+      clearTimeout(this.#flushTimer);
+      this.#flushTimer = undefined;
+    }
+    if (this.#pendingLive.length === 0) return;
+    const batch = this.#pendingLive;
+    this.#pendingLive = [];
+    this.#applyBatch(batch);
+  }
+
+  #enqueueLiveEvent(entry: SequencedHarnessEvent): void {
+    const immediate =
+      typeof requestAnimationFrame !== 'function' ||
+      entry.event.type === 'approval_requested' ||
+      entry.event.type === 'approval_resolved' ||
+      entry.event.type === 'turn_finished' ||
+      entry.event.type === 'error';
+    this.#pendingLive.push(entry);
+    if (immediate) {
+      this.#flushPendingLive();
+      return;
+    }
+    if (this.#rafId === null) {
+      this.#rafId = requestAnimationFrame(() => {
+        this.#rafId = null;
+        if (this.#disposed) {
+          this.#cancelPendingLive();
+          return;
+        }
+        this.#flushPendingLive();
+      });
+    }
+    // Backup timer ensures background tabs (where browsers pause rAF) still
+    // drain queued live events within ~100ms instead of buffering unboundedly.
+    if (this.#flushTimer === undefined) {
+      this.#flushTimer = setTimeout(() => {
+        this.#flushTimer = undefined;
+        if (this.#disposed) {
+          this.#cancelPendingLive();
+          return;
+        }
+        this.#flushPendingLive();
+      }, 100);
+    }
+  }
+
   #reconnectFresh(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
+    this.#cancelPendingLive();
     if (this.#ws) {
       const old = this.#ws;
       this.#ws = null;
@@ -991,6 +1059,7 @@ export class HarnessStreamStore {
     if (!isServerMessage(parsed)) return;
     switch (parsed.type) {
       case 'snapshot': {
+        this.#cancelPendingLive();
         this.hasSnapshot = true;
         this.#syncFromSession(parsed.session);
         this.board = parsed.board;
@@ -1226,13 +1295,14 @@ export class HarnessStreamStore {
         break;
       }
       case 'replay': {
+        this.#flushPendingLive();
         this.#applyBatch(parsed.events);
         if (parsed.last_seq > this.#lastSeq) this.#lastSeq = parsed.last_seq;
         break;
       }
       case 'event': {
         if (parsed.entry.seq === 0 || parsed.entry.seq > this.#lastSeq) {
-          this.#applyBatch([parsed.entry]);
+          this.#enqueueLiveEvent(parsed.entry);
           if (parsed.entry.seq > this.#lastSeq) this.#lastSeq = parsed.entry.seq;
         }
         break;
@@ -1243,10 +1313,12 @@ export class HarnessStreamStore {
       }
       case 'lag_reset': {
         // Server immediately follows `lag_reset` with a full `snapshot` on the same socket.
+        this.#cancelPendingLive();
         this.#lastSeq = 0;
         break;
       }
       case 'exit': {
+        this.#flushPendingLive();
         this.status = parsed.status;
         this.activeTurnId = null;
         this.turnStartedAt = null;

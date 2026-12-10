@@ -1932,7 +1932,11 @@ fn parse_user_tool_results(
                     turn_id: turn_id.to_string(),
                     call_id: call_id.clone(),
                     path: edit.path,
-                    hunks: diff.hunks,
+                    hunks: crate::diff::cap_hunks_for_stream(
+                        diff.hunks,
+                        crate::diff::STREAM_DIFF_MAX_LINES,
+                        crate::diff::STREAM_DIFF_MAX_BYTES,
+                    ),
                     checkpoint_id: String::new(),
                     lines_added: diff.lines_added,
                     lines_removed: diff.lines_removed,

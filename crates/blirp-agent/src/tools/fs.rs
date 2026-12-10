@@ -1,7 +1,9 @@
 //! Built-in filesystem tools (`read_file`, `edit_file`, `write_file`) and
 //! pre-edit checkpoint revert support.
 
-use crate::diff::compute_diff_default;
+use crate::diff::{
+    STREAM_DIFF_MAX_BYTES, STREAM_DIFF_MAX_LINES, cap_hunks_for_stream, compute_diff_default,
+};
 use crate::policy::{
     is_protected_git_path, is_safe_local_target, is_within_dir, normalize_lexical,
     resolve_against_cwd,
@@ -234,11 +236,19 @@ pub fn edit_file(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
     }
 
     let diff = compute_diff_default(&pre_text, &post_text);
+    // Keep emitting FileDiff (with empty hunks for paths outside `cwd`) so
+    // PostEdit hooks and checkpoint Revert stay intact without flooding SQLite
+    // or the browser DOM with large scratch/external diffs.
+    let hunks = if is_within_cwd(&ctx.cwd, &resolved) {
+        cap_hunks_for_stream(diff.hunks, STREAM_DIFF_MAX_LINES, STREAM_DIFF_MAX_BYTES)
+    } else {
+        Vec::new()
+    };
     let _ = ctx.tx.send(HarnessEvent::FileDiff {
         turn_id: ctx.turn_id.clone(),
         call_id: ctx.call_id.clone(),
         path: rel_path.clone(),
-        hunks: diff.hunks,
+        hunks,
         checkpoint_id: checkpoint_id.clone(),
         lines_added: diff.lines_added,
         lines_removed: diff.lines_removed,
@@ -304,11 +314,16 @@ pub fn write_file(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
     }
 
     let diff = compute_diff_default(&pre_text, content);
+    let hunks = if is_within_cwd(&ctx.cwd, &resolved) {
+        cap_hunks_for_stream(diff.hunks, STREAM_DIFF_MAX_LINES, STREAM_DIFF_MAX_BYTES)
+    } else {
+        Vec::new()
+    };
     let _ = ctx.tx.send(HarnessEvent::FileDiff {
         turn_id: ctx.turn_id.clone(),
         call_id: ctx.call_id.clone(),
         path: rel_path.clone(),
-        hunks: diff.hunks,
+        hunks,
         checkpoint_id: checkpoint_id.clone(),
         lines_added: diff.lines_added,
         lines_removed: diff.lines_removed,
@@ -326,6 +341,23 @@ pub fn write_file(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
             diff.lines_added, diff.lines_removed
         ),
     )
+}
+
+/// Return true when `target` resolves inside `cwd` (excluding out-of-workspace
+/// scratch/temp paths so writing large scratch artifacts does not flood the
+/// project's Live Diffs and chat stream).
+fn is_within_cwd(cwd: &Path, target: &Path) -> bool {
+    let cwd_canon = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let target_canon = dunce::canonicalize(target).unwrap_or_else(|_| {
+        target
+            .parent()
+            .and_then(|p| dunce::canonicalize(p).ok())
+            .and_then(|p| target.file_name().map(|n| p.join(n)))
+            .unwrap_or_else(|| target.to_path_buf())
+    });
+    let cwd_key = blirp_core::paths::path_key(&cwd_canon);
+    let target_key = blirp_core::paths::path_key(&target_canon);
+    target_key.starts_with(&cwd_key)
 }
 
 /// Validate that `raw_path` is safe to restore (write or remove) under `cwd`.
@@ -674,5 +706,53 @@ mod tests {
         let bin_err = read_file(&ctx, &json!({"path": "bin.dat"}));
         assert!(bin_err.is_error);
         assert!(bin_err.content.contains("binary"));
+    }
+
+    #[test]
+    fn write_outside_cwd_skips_file_diff_and_large_in_cwd_write_caps_hunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let (ctx, mut rx, _store) = make_ctx(dir.path());
+
+        let outside_path = scratch.path().join("huge.diff");
+        let out = write_file(
+            &ctx,
+            &json!({"path": outside_path.to_string_lossy(), "content": "a\nb\nc"}),
+        );
+        assert!(!out.is_error);
+        let out_ev = rx
+            .try_recv()
+            .expect("outside-cwd write should still emit FileDiff metadata for hooks/revert");
+        match out_ev {
+            HarnessEvent::FileDiff {
+                hunks,
+                lines_added,
+                checkpoint_id,
+                ..
+            } => {
+                assert!(hunks.is_empty(), "outside-cwd FileDiff should omit hunks");
+                assert_eq!(lines_added, 3);
+                assert!(!checkpoint_id.is_empty());
+            }
+            other => panic!("expected FileDiff, got {other:?}"),
+        }
+
+        let big: String = (0..600)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out_in = write_file(&ctx, &json!({"path": "big.txt", "content": big}));
+        assert!(!out_in.is_error);
+        let ev = rx.try_recv().expect("in-cwd write should emit FileDiff");
+        match ev {
+            HarnessEvent::FileDiff {
+                hunks, lines_added, ..
+            } => {
+                assert_eq!(lines_added, 600);
+                let streamed_lines: usize = hunks.iter().map(|h| h.lines.len()).sum();
+                assert_eq!(streamed_lines, crate::diff::STREAM_DIFF_MAX_LINES);
+            }
+            other => panic!("expected FileDiff, got {other:?}"),
+        }
     }
 }

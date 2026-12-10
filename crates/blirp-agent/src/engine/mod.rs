@@ -784,6 +784,7 @@ impl LiveHarnessSession {
         );
 
         let mut coalesced = false;
+        let mut updated_subagent_in_place = false;
         if !matches!(entry.event, HarnessEvent::QueueUpdated { .. }) {
             coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
                 (
@@ -852,13 +853,65 @@ impl LiveHarnessSession {
                     *back_ts = entry.ts;
                     true
                 }
+                (
+                    Some(SequencedHarnessEvent {
+                        seq: back_seq,
+                        ts: back_ts,
+                        event: existing @ HarnessEvent::UsageUpdated { .. },
+                        ..
+                    }),
+                    incoming @ HarnessEvent::UsageUpdated { .. },
+                ) if matches!(
+                    (&*existing, incoming),
+                    (
+                        HarnessEvent::UsageUpdated { turn_id: t1, .. },
+                        HarnessEvent::UsageUpdated { turn_id: t2, .. }
+                    ) if t1 == t2
+                ) =>
+                {
+                    *existing = incoming.clone();
+                    *back_seq = entry.seq;
+                    *back_ts = entry.ts;
+                    true
+                }
                 _ => false,
             };
             if !coalesced {
-                if st.snapshot_events.len() >= RING_BUFFER_CAPACITY {
-                    let _ = st.snapshot_events.pop_front();
+                // Keep snapshot_events bounded per subagent by updating any
+                // existing SubagentSpawned snapshot entry in place while still
+                // persisting initial + terminal transitions below.
+                updated_subagent_in_place = if let HarnessEvent::SubagentSpawned {
+                    child_session_id: ref incoming_cid,
+                    ..
+                } = entry.event
+                {
+                    st.snapshot_events
+                        .iter_mut()
+                        .rev()
+                        .find(|existing| {
+                            matches!(
+                                &existing.event,
+                                HarnessEvent::SubagentSpawned {
+                                    child_session_id,
+                                    ..
+                                } if child_session_id == incoming_cid
+                            )
+                        })
+                        .map(|slot| {
+                            slot.seq = entry.seq;
+                            slot.ts = entry.ts;
+                            slot.event = entry.event.clone();
+                        })
+                        .is_some()
+                } else {
+                    false
+                };
+                if !updated_subagent_in_place {
+                    if st.snapshot_events.len() >= RING_BUFFER_CAPACITY {
+                        let _ = st.snapshot_events.pop_front();
+                    }
+                    st.snapshot_events.push_back(entry.clone());
                 }
-                st.snapshot_events.push_back(entry.clone());
             }
         }
 
@@ -876,7 +929,13 @@ impl LiveHarnessSession {
                 }
                 ev
             } else {
-                st.last_persisted_seq = Some(entry.seq);
+                // `last_persisted_seq` tracks the DB row of `snapshot_events.back()`.
+                // When a SubagentSpawned updates an older slot in place, `back()` did
+                // not change, so leaving `last_persisted_seq` pointing at `back()`'s
+                // row prevents the next coalesced event from overwriting this row.
+                if !updated_subagent_in_place {
+                    st.last_persisted_seq = Some(entry.seq);
+                }
                 entry.clone()
             };
             let _ = self
@@ -895,6 +954,75 @@ impl LiveHarnessSession {
     pub fn emit(&self, event: HarnessEvent) -> SequencedHarnessEvent {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.emit_locked(&mut st, event)
+    }
+
+    /// Broadcast an ephemeral live subagent progress update without persisting
+    /// intermediate ticks to SQLite `harness_events`. Updates the existing
+    /// `SubagentSpawned` entry in `snapshot_events` in place so reconnecting
+    /// clients still see up-to-date `tokens_used` and `tool_uses`.
+    pub fn emit_subagent_progress(&self, event: HarnessEvent) -> SequencedHarnessEvent {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Never let a late Working progress tick overwrite an already-terminal
+        // subagent entry in `snapshot_events` or broadcast stale Working status.
+        if let HarnessEvent::SubagentSpawned {
+            child_session_id: ref incoming_cid,
+            status: incoming_status,
+            ..
+        } = event
+            && incoming_status.is_live()
+            && let Some(existing) = st.snapshot_events.iter().rev().find(|existing| {
+                matches!(
+                    &existing.event,
+                    HarnessEvent::SubagentSpawned {
+                        child_session_id,
+                        status,
+                        ..
+                    } if child_session_id == incoming_cid && !status.is_live()
+                )
+            })
+        {
+            return existing.clone();
+        }
+        let seq = st.next_seq;
+        st.next_seq = seq.saturating_add(1);
+        let entry = SequencedHarnessEvent {
+            session_id: self.session_id.clone(),
+            seq,
+            ts: blirp_core::now_ms(),
+            event,
+        };
+        if st.ring.len() >= REPLAY_RING_CAPACITY {
+            let _ = st.ring.pop_front();
+        }
+        st.ring.push_back(entry.clone());
+
+        if let HarnessEvent::SubagentSpawned {
+            child_session_id: ref incoming_cid,
+            ..
+        } = entry.event
+        {
+            if let Some(slot) = st.snapshot_events.iter_mut().rev().find(|existing| {
+                matches!(
+                    &existing.event,
+                    HarnessEvent::SubagentSpawned {
+                        child_session_id,
+                        ..
+                    } if child_session_id == incoming_cid
+                )
+            }) {
+                slot.seq = entry.seq;
+                slot.ts = entry.ts;
+                slot.event = entry.event.clone();
+            } else {
+                if st.snapshot_events.len() >= RING_BUFFER_CAPACITY {
+                    let _ = st.snapshot_events.pop_front();
+                }
+                st.snapshot_events.push_back(entry.clone());
+            }
+        }
+
+        let _ = self.events_tx.send(entry.clone());
+        entry
     }
 
     /// Build a full initial [`HarnessServerMessage::Snapshot`] for a connecting WS client.
@@ -4625,9 +4753,17 @@ impl HarnessManager {
                             let mut last_emitted_tokens: i64 = 0;
                             let mut tool_uses: u32 = 0;
                             let mut last_error: Option<String> = None;
+                            let mut last_progress_emit: Option<tokio::time::Instant> = None;
+                            let mut progress_dirty = false;
+                            let mut progress_tick =
+                                tokio::time::interval(std::time::Duration::from_millis(750));
+                            progress_tick
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            // Consume the immediate first tick so trailing-edge flushes wait 750ms.
+                            progress_tick.tick().await;
 
                             let emit_progress = |cur_tokens: i64, cur_tools: u32| {
-                                parent_fwd.emit(HarnessEvent::SubagentSpawned {
+                                parent_fwd.emit_subagent_progress(HarnessEvent::SubagentSpawned {
                                     child_session_id: child_id_fwd.clone(),
                                     role: role_label_fwd.clone(),
                                     status: SessionStatus::Working,
@@ -4643,7 +4779,44 @@ impl HarnessManager {
                                 });
                             };
 
-                            while let Some(ev) = rx.recv().await {
+                            let maybe_emit_progress =
+                                |cur_tokens: i64,
+                                 cur_tools: u32,
+                                 last_emit: &mut Option<tokio::time::Instant>,
+                                 dirty: &mut bool| {
+                                    let now_inst = tokio::time::Instant::now();
+                                    let due = last_emit.is_none_or(|prev| {
+                                        now_inst.duration_since(prev)
+                                            >= std::time::Duration::from_millis(750)
+                                    });
+                                    if due {
+                                        emit_progress(cur_tokens, cur_tools);
+                                        *last_emit = Some(now_inst);
+                                        *dirty = false;
+                                    } else {
+                                        *dirty = true;
+                                    }
+                                };
+
+                            loop {
+                                let ev = tokio::select! {
+                                    biased;
+                                    maybe_ev = rx.recv() => match maybe_ev {
+                                        Some(ev) => ev,
+                                        None => break,
+                                    },
+                                    _ = progress_tick.tick(), if progress_dirty => {
+                                        let cur_tokens = last_in
+                                            .saturating_add(last_out)
+                                            .saturating_add(last_cr)
+                                            .saturating_add(last_cw);
+                                        last_emitted_tokens = last_emitted_tokens.max(cur_tokens);
+                                        emit_progress(last_emitted_tokens, tool_uses);
+                                        last_progress_emit = Some(tokio::time::Instant::now());
+                                        progress_dirty = false;
+                                        continue;
+                                    }
+                                };
                                 let _ = child_fwd.emit(ev.clone());
                                 match &ev {
                                     HarnessEvent::ToolCallStarted { .. } => {
@@ -4653,7 +4826,12 @@ impl HarnessManager {
                                             .saturating_add(last_cr)
                                             .saturating_add(last_cw);
                                         last_emitted_tokens = last_emitted_tokens.max(cur_tokens);
-                                        emit_progress(cur_tokens, tool_uses);
+                                        maybe_emit_progress(
+                                            cur_tokens,
+                                            tool_uses,
+                                            &mut last_progress_emit,
+                                            &mut progress_dirty,
+                                        );
                                     }
                                     HarnessEvent::Error { message, .. } => {
                                         last_error = Some(message.clone());
@@ -4693,7 +4871,12 @@ impl HarnessManager {
                                             .saturating_add(last_cw);
                                         if cur_tokens > last_emitted_tokens {
                                             last_emitted_tokens = cur_tokens;
-                                            emit_progress(cur_tokens, tool_uses);
+                                            maybe_emit_progress(
+                                                cur_tokens,
+                                                tool_uses,
+                                                &mut last_progress_emit,
+                                                &mut progress_dirty,
+                                            );
                                         }
                                         if d_in > 0
                                             || d_out > 0
@@ -5343,7 +5526,7 @@ impl HarnessManager {
                         if let Some(uses) = tool_uses {
                             track.tool_uses = track.tool_uses.max(uses);
                         }
-                        parent_live.emit(HarnessEvent::SubagentSpawned {
+                        parent_live.emit_subagent_progress(HarnessEvent::SubagentSpawned {
                             child_session_id: track.child_id.clone(),
                             role: track.role_label.clone(),
                             status: SessionStatus::Working,
@@ -6547,20 +6730,22 @@ async fn tail_acp_subagent_transcript(
                                             }
                                         }
 
-                                        parent_live.emit(HarnessEvent::SubagentSpawned {
-                                            child_session_id: track.child_id.clone(),
-                                            role: track.role_label.clone(),
-                                            status: SessionStatus::Working,
-                                            call_id: Some(call_id.clone()),
-                                            description: Some(track.description.clone()),
-                                            agent_type: Some(track.agent_type.clone()),
-                                            model_id: track.model_id.clone(),
-                                            tokens_used: Some(track.tokens_used),
-                                            tool_uses: Some(track.tool_uses),
-                                            summary: None,
-                                            started_at: Some(track.started_at),
-                                            ended_at: None,
-                                        });
+                                        parent_live.emit_subagent_progress(
+                                            HarnessEvent::SubagentSpawned {
+                                                child_session_id: track.child_id.clone(),
+                                                role: track.role_label.clone(),
+                                                status: SessionStatus::Working,
+                                                call_id: Some(call_id.clone()),
+                                                description: Some(track.description.clone()),
+                                                agent_type: Some(track.agent_type.clone()),
+                                                model_id: track.model_id.clone(),
+                                                tokens_used: Some(track.tokens_used),
+                                                tool_uses: Some(track.tool_uses),
+                                                summary: None,
+                                                started_at: Some(track.started_at),
+                                                ended_at: None,
+                                            },
+                                        );
 
                                         let status = val
                                             .get("status")
@@ -11609,5 +11794,185 @@ mod tests {
             );
             child_rt.reset().await;
         }
+    }
+
+    #[tokio::test]
+    async fn in_place_subagent_update_preserves_distinct_db_rows_and_blocks_late_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("blirp.db")).unwrap());
+        let sess = Session {
+            id: "parent-coalesce".into(),
+            project_id: "proj".into(),
+            machine_id: "m1".into(),
+            agent: "native".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: dir.path().display().to_string(),
+            title: None,
+            status: SessionStatus::Working,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 1,
+            ended_at: None,
+            last_activity_at: 1,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Native,
+            provider_id: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4-6".into()),
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+        store.insert_session(&sess).unwrap();
+
+        let live = LiveHarnessSession::new(&store, &sess, dir.path().to_path_buf(), false, None);
+
+        // 1. Initial SubagentSpawned (Working) persisted.
+        live.emit(HarnessEvent::SubagentSpawned {
+            child_session_id: "child-1".into(),
+            role: "research".into(),
+            status: SessionStatus::Working,
+            call_id: Some("c1".into()),
+            description: Some("Research".into()),
+            agent_type: Some("research".into()),
+            model_id: None,
+            tokens_used: Some(0),
+            tool_uses: Some(0),
+            summary: None,
+            started_at: Some(10),
+            ended_at: None,
+        });
+        // 2. Ephemeral progress tick should NOT persist to SQLite.
+        live.emit_subagent_progress(HarnessEvent::SubagentSpawned {
+            child_session_id: "child-1".into(),
+            role: "research".into(),
+            status: SessionStatus::Working,
+            call_id: Some("c1".into()),
+            description: Some("Research".into()),
+            agent_type: Some("research".into()),
+            model_id: None,
+            tokens_used: Some(500),
+            tool_uses: Some(3),
+            summary: None,
+            started_at: Some(10),
+            ended_at: None,
+        });
+        // 3. Parent emits UsageUpdated (now snapshot_events.back()).
+        live.emit(HarnessEvent::UsageUpdated {
+            turn_id: "t1".into(),
+            tokens_in: 100,
+            tokens_out: 20,
+            cache_read: 0,
+            cache_write: 0,
+            context_used: 120,
+            context_limit: 1000,
+            cost_usd: 0.01,
+        });
+        // 4. Child completes (updates older slot in place, persisted at its own seq).
+        live.emit(HarnessEvent::SubagentSpawned {
+            child_session_id: "child-1".into(),
+            role: "research".into(),
+            status: SessionStatus::Completed,
+            call_id: Some("c1".into()),
+            description: Some("Research".into()),
+            agent_type: Some("research".into()),
+            model_id: None,
+            tokens_used: Some(900),
+            tool_uses: Some(5),
+            summary: Some("Done".into()),
+            started_at: Some(10),
+            ended_at: Some(20),
+        });
+        // 5. Parent emits another UsageUpdated (coalesces into back(), must NOT overwrite row from #4!).
+        live.emit(HarnessEvent::UsageUpdated {
+            turn_id: "t1".into(),
+            tokens_in: 200,
+            tokens_out: 40,
+            cache_read: 0,
+            cache_write: 0,
+            context_used: 240,
+            context_limit: 1000,
+            cost_usd: 0.02,
+        });
+        // 6. Late Working progress tick must NOT overwrite Completed in snapshot_events.
+        live.emit_subagent_progress(HarnessEvent::SubagentSpawned {
+            child_session_id: "child-1".into(),
+            role: "research".into(),
+            status: SessionStatus::Working,
+            call_id: Some("c1".into()),
+            description: Some("Research".into()),
+            agent_type: Some("research".into()),
+            model_id: None,
+            tokens_used: Some(600),
+            tool_uses: Some(4),
+            summary: None,
+            started_at: Some(10),
+            ended_at: None,
+        });
+
+        live.flush_persisted_events().await;
+        let persisted = store.list_harness_events("parent-coalesce").unwrap();
+
+        let sub_rows: Vec<_> = persisted
+            .iter()
+            .filter(|e| matches!(e.event, HarnessEvent::SubagentSpawned { .. }))
+            .collect();
+        // Exactly 2 persisted SubagentSpawned rows: initial Working + terminal Completed (NOT ephemeral progress).
+        assert_eq!(sub_rows.len(), 2, "got {sub_rows:?}");
+        assert!(matches!(
+            sub_rows[1].event,
+            HarnessEvent::SubagentSpawned {
+                status: SessionStatus::Completed,
+                tokens_used: Some(900),
+                ..
+            }
+        ));
+
+        let usage_rows: Vec<_> = persisted
+            .iter()
+            .filter(|e| matches!(e.event, HarnessEvent::UsageUpdated { .. }))
+            .collect();
+        // Coalesced into 1 UsageUpdated row with latest tokens_in=200.
+        assert_eq!(usage_rows.len(), 1, "got {usage_rows:?}");
+        assert!(matches!(
+            usage_rows[0].event,
+            HarnessEvent::UsageUpdated { tokens_in: 200, .. }
+        ));
+
+        // Live snapshot must still show Completed (late Working tick ignored).
+        let snap = live.snapshot(&store).unwrap();
+        let HarnessServerMessage::Snapshot { events, .. } = snap else {
+            panic!("expected snapshot");
+        };
+        let snap_subs: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e.event, HarnessEvent::SubagentSpawned { .. }))
+            .collect();
+        assert_eq!(snap_subs.len(), 1);
+        assert!(matches!(
+            snap_subs[0].event,
+            HarnessEvent::SubagentSpawned {
+                status: SessionStatus::Completed,
+                ..
+            }
+        ));
     }
 }

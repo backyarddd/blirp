@@ -2932,4 +2932,69 @@ describe('usage quota helpers', () => {
 
     store.dispose();
   });
+
+  it('coalesces rapid live events into one batch per animation frame and flushes interactive events immediately', async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    const cancelSpy = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', cancelSpy);
+    try {
+      const sess = makeSession({ id: 'sess-raf' });
+      const store = new HarnessStreamStore(sess);
+      store.connect();
+      await Promise.resolve();
+      const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+      ws.open();
+
+      // Send 5 rapid deltas; none should mutate items until the single rAF fires.
+      for (let i = 1; i <= 5; i++) {
+        ws.receive({
+          type: 'event',
+          entry: seqEvent(i, 1000 + i, {
+            type: 'text_delta',
+            turn_id: 't1',
+            text: `chunk-${i} `,
+          }),
+        });
+      }
+      expect(rafQueue).toHaveLength(1);
+      expect(store.items).toHaveLength(0);
+
+      rafQueue.shift()!(16);
+      expect(store.items).toHaveLength(1);
+      expect(store.items[0]).toMatchObject({
+        kind: 'assistant',
+        text: 'chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 ',
+      });
+
+      // Interactive/terminal events flush queued deltas immediately without waiting for rAF.
+      ws.receive({
+        type: 'event',
+        entry: seqEvent(6, 1010, { type: 'text_delta', turn_id: 't1', text: 'done' }),
+      });
+      expect(rafQueue).toHaveLength(1);
+      ws.receive({
+        type: 'event',
+        entry: seqEvent(7, 1011, {
+          type: 'turn_finished',
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          duration_ms: 10,
+        }),
+      });
+      expect(cancelSpy).toHaveBeenCalled();
+      expect(store.items[0]).toMatchObject({
+        kind: 'assistant',
+        text: 'chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 done',
+      });
+
+      store.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+    }
+  });
 });

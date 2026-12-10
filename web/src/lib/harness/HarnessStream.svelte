@@ -156,7 +156,101 @@
   const expandedShells = new SvelteSet<string>();
   const expandedGroups = new SvelteSet<string>();
   const expandedCompactions = new SvelteSet<string>();
+  const expandedDiffs = new SvelteSet<string>();
+  const collapsedDiffs = new SvelteSet<string>();
+  const fullDiffs = new SvelteSet<string>();
   let copiedScriptId: string | null = $state(null);
+
+  const DIFF_AUTO_COLLAPSE_LINES = 40;
+  const DIFF_PREVIEW_MAX_LINES = 120;
+
+  interface DiffRenderSlice {
+    totalLines: number;
+    shownLines: number;
+    truncated: boolean;
+    hunks: {
+      old_start: number;
+      old_lines: number;
+      new_start: number;
+      new_lines: number;
+      lines: { kind: string; old_line: number | null; new_line: number | null; text: string }[];
+    }[];
+  }
+
+  function countDiffLines(hunks: readonly { lines: readonly unknown[] }[]): number {
+    let total = 0;
+    for (const h of hunks) total += h.lines.length;
+    return total;
+  }
+
+  function countDiffChangedLines(
+    hunks: readonly { lines: readonly { kind: string }[] }[],
+  ): number {
+    let total = 0;
+    for (const h of hunks) {
+      for (const l of h.lines) {
+        if (l.kind === 'added' || l.kind === 'removed') total++;
+      }
+    }
+    return total;
+  }
+
+  function sliceDiffHunks(
+    hunks: readonly {
+      old_start: number;
+      old_lines: number;
+      new_start: number;
+      new_lines: number;
+      lines: readonly { kind: string; old_line: number | null; new_line: number | null; text: string }[];
+    }[],
+    limit: number,
+  ): DiffRenderSlice {
+    let totalLines = 0;
+    for (const h of hunks) totalLines += h.lines.length;
+    if (totalLines <= limit) {
+      return {
+        totalLines,
+        shownLines: totalLines,
+        truncated: false,
+        hunks: hunks as DiffRenderSlice['hunks'],
+      };
+    }
+    const out: DiffRenderSlice['hunks'] = [];
+    let remaining = limit;
+    for (const h of hunks) {
+      if (remaining <= 0) break;
+      if (h.lines.length <= remaining) {
+        out.push({
+          old_start: h.old_start,
+          old_lines: h.old_lines,
+          new_start: h.new_start,
+          new_lines: h.new_lines,
+          lines: h.lines as DiffRenderSlice['hunks'][number]['lines'],
+        });
+        remaining -= h.lines.length;
+      } else {
+        out.push({
+          old_start: h.old_start,
+          old_lines: h.old_lines,
+          new_start: h.new_start,
+          new_lines: h.new_lines,
+          lines: h.lines.slice(0, remaining),
+        });
+        remaining = 0;
+      }
+    }
+    return {
+      totalLines,
+      shownLines: limit,
+      truncated: true,
+      hunks: out,
+    };
+  }
+
+  function toggleDiffOpen(id: string, defaultOpen: boolean): void {
+    if (defaultOpen) toggleSet(collapsedDiffs, id);
+    else toggleSet(expandedDiffs, id);
+  }
 
   async function copyCodeScript(id: string, code: string): Promise<void> {
     try {
@@ -349,6 +443,9 @@
       prevScrollSessionId = sid;
       restoredForSessionId = null;
       pinnedToBottom = true;
+      expandedDiffs.clear();
+      collapsedDiffs.clear();
+      fullDiffs.clear();
     }
     if (!el || restoredForSessionId === sid) return;
     if (itemCount === 0 && !hasSnap) return;
@@ -1062,14 +1159,46 @@
         {:else if entry.item.kind === 'file_diff'}
           {@const diff = entry.item}
           {@const diffLang = langFromPath(diff.path)}
+          {@const totalDiffLines = countDiffLines(diff.hunks)}
+          {@const serverTruncated =
+            diff.linesAdded + diff.linesRemoved > countDiffChangedLines(diff.hunks)}
+          {@const diffDefaultOpen = totalDiffLines > 0 && totalDiffLines <= DIFF_AUTO_COLLAPSE_LINES}
+          {@const diffOpen =
+            totalDiffLines > 0 &&
+            (diffDefaultOpen ? !collapsedDiffs.has(diff.id) : expandedDiffs.has(diff.id))}
+          {@const diffSlice = diffOpen
+            ? sliceDiffHunks(diff.hunks, fullDiffs.has(diff.id) ? totalDiffLines : DIFF_PREVIEW_MAX_LINES)
+            : null}
           <section class="diff-card" class:reverted={diff.reverted} aria-label="File diff {diff.path}">
-            <header class="diff-head">
-              <FileCode size={13} class="faint" aria-hidden="true" />
-              <span class="mono diff-path ellipsis" title={diff.path}>{diff.path}</span>
-              <span class="diff-stats mono num">
-                <span class="add">+{diff.linesAdded}</span>
-                <span class="del">-{diff.linesRemoved}</span>
-              </span>
+            <header class="diff-head" class:collapsed={!diffOpen}>
+              {#if totalDiffLines > 0}
+                <button
+                  type="button"
+                  class="diff-toggle"
+                  aria-expanded={diffOpen}
+                  onclick={() => toggleDiffOpen(diff.id, diffDefaultOpen)}
+                >
+                  {#if diffOpen}<ChevronDown size={13} aria-hidden="true" />{:else}<ChevronRight size={13} aria-hidden="true" />{/if}
+                  <FileCode size={13} class="faint" aria-hidden="true" />
+                  <span class="mono diff-path ellipsis" title={diff.path}>{diff.path}</span>
+                  <span class="diff-stats mono num">
+                    <span class="add">+{diff.linesAdded}</span>
+                    <span class="del">-{diff.linesRemoved}</span>
+                  </span>
+                  {#if !diffOpen}
+                    <span class="faint mono small">{totalDiffLines}L</span>
+                  {/if}
+                </button>
+              {:else}
+                <div class="diff-toggle">
+                  <FileCode size={13} class="faint" aria-hidden="true" />
+                  <span class="mono diff-path ellipsis" title={diff.path}>{diff.path}</span>
+                  <span class="diff-stats mono num">
+                    <span class="add">+{diff.linesAdded}</span>
+                    <span class="del">-{diff.linesRemoved}</span>
+                  </span>
+                </div>
+              {/if}
               <span class="spacer"></span>
               {#if diff.reverted}
                 <span class="badge small">Reverted</span>
@@ -1085,21 +1214,39 @@
                 </button>
               {/if}
             </header>
-            <div class="diff-body mono">
-              {#each diff.hunks as hunk, hIdx (hIdx)}
-                <div class="hunk-hdr faint">
-                  @@ -{hunk.old_start},{hunk.old_lines} +{hunk.new_start},{hunk.new_lines} @@
-                </div>
-                {#each hunk.lines as line, lIdx (lIdx)}
-                  <div class="dline kind-{line.kind}">
-                    <span class="ln num">{line.old_line ?? ''}</span>
-                    <span class="ln num">{line.new_line ?? ''}</span>
-                    <span class="sig">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
-                    <span class="code hljs">{@html highlightLine(line.text, diffLang)}</span>
+            {#if diffOpen && diffSlice}
+              <div class="diff-body mono">
+                {#each diffSlice.hunks as hunk, hIdx (hIdx)}
+                  <div class="hunk-hdr faint">
+                    @@ -{hunk.old_start},{hunk.old_lines} +{hunk.new_start},{hunk.new_lines} @@
                   </div>
+                  {#each hunk.lines as line, lIdx (lIdx)}
+                    <div class="dline kind-{line.kind}">
+                      <span class="ln num">{line.old_line ?? ''}</span>
+                      <span class="ln num">{line.new_line ?? ''}</span>
+                      <span class="sig">{line.kind === 'added' ? '+' : line.kind === 'removed' ? '-' : ' '}</span>
+                      <span class="code hljs">{@html highlightLine(line.text, diffLang)}</span>
+                    </div>
+                  {/each}
                 {/each}
-              {/each}
-            </div>
+                {#if diffSlice.truncated}
+                  <div class="diff-more">
+                    <span class="faint small">Showing {diffSlice.shownLines} of {diffSlice.totalLines} streamed lines</span>
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      onclick={() => fullDiffs.add(diff.id)}
+                    >
+                      Show all {diffSlice.totalLines} lines
+                    </button>
+                  </div>
+                {:else if serverTruncated}
+                  <div class="diff-more">
+                    <span class="faint small">Diff truncated in stream (open Review drawer for full diff)</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
           </section>
         {:else if entry.item.kind === 'tool' && isCodeExecTool(entry.item.name)}
           {@const ce = entry.item}
@@ -1951,6 +2098,31 @@
     background: var(--panel-2);
     border-bottom: 1px solid var(--border);
     font-size: 12px;
+  }
+  .diff-head.collapsed {
+    border-bottom: none;
+  }
+  .diff-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+  .diff-more {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--panel-2);
+    border-top: 1px solid var(--border);
   }
   .diff-path {
     font-weight: 600;

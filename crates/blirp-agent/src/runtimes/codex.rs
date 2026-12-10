@@ -2592,7 +2592,11 @@ fn emit_codex_file_diffs(
                 turn_id: turn_id.to_string(),
                 call_id: call_id.to_string(),
                 path: path.to_string(),
-                hunks: diff.hunks,
+                hunks: crate::diff::cap_hunks_for_stream(
+                    diff.hunks,
+                    crate::diff::STREAM_DIFF_MAX_LINES,
+                    crate::diff::STREAM_DIFF_MAX_BYTES,
+                ),
                 checkpoint_id: String::new(),
                 lines_added: diff.lines_added,
                 lines_removed: diff.lines_removed,

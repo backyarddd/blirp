@@ -6,6 +6,13 @@ use blirp_core::model::{DiffHunk, DiffLine, DiffLineKind};
 /// Default number of unchanged context lines surrounding each diff hunk.
 pub const DEFAULT_CONTEXT_LINES: usize = 3;
 
+/// Maximum diff lines included in a streamed/persisted `HarnessEvent::FileDiff`.
+/// Full diffs remain available on demand via `git diff` / Review drawer.
+pub const STREAM_DIFF_MAX_LINES: usize = 400;
+
+/// Maximum UTF-8 bytes of diff line text included in a streamed `FileDiff`.
+pub const STREAM_DIFF_MAX_BYTES: usize = 48 * 1024;
+
 /// Maximum Myers edit distance before falling back to a single replacement hunk
 /// so huge generated files never stall the harness.
 const MAX_MYERS_D: usize = 4096;
@@ -38,6 +45,82 @@ fn split_lines(text: &str) -> Vec<&str> {
 /// Compute a line-level diff with [`DEFAULT_CONTEXT_LINES`] (3) lines of context.
 pub fn compute_diff_default(old: &str, new: &str) -> DiffResult {
     compute_diff(old, new, DEFAULT_CONTEXT_LINES)
+}
+
+/// Cap streamed `FileDiff` hunks by total line count and UTF-8 byte budget so
+/// huge generated/scratch diffs never bloat SQLite `harness_events` or stall
+/// the browser DOM. Always returns a contiguous prefix of the diff, truncates
+/// any single oversized line on a UTF-8 char boundary, and preserves valid
+/// `old_lines`/`new_lines` counts on any partially kept hunk.
+pub fn cap_hunks_for_stream(
+    hunks: Vec<DiffHunk>,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Vec<DiffHunk> {
+    if max_lines == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut used_lines = 0usize;
+    let mut used_bytes = 0usize;
+    let mut hit_cap = false;
+
+    for hunk in hunks {
+        if hit_cap || used_lines >= max_lines || used_bytes >= max_bytes {
+            break;
+        }
+        let mut kept = Vec::new();
+        let mut old_lines = 0u32;
+        let mut new_lines = 0u32;
+        for mut line in hunk.lines {
+            if used_lines >= max_lines || used_bytes >= max_bytes {
+                hit_cap = true;
+                break;
+            }
+            let remaining = max_bytes.saturating_sub(used_bytes);
+            let line_bytes = line.text.len().saturating_add(1);
+            if line_bytes > remaining {
+                if used_lines == 0 {
+                    // Always admit at least a UTF-8-safe prefix of the first line
+                    // even if it is a single multi-megabyte minified line.
+                    let cut = line.text.floor_char_boundary(remaining.saturating_sub(1));
+                    line.text.truncate(cut);
+                    hit_cap = true;
+                } else {
+                    hit_cap = true;
+                    break;
+                }
+            }
+            match line.kind {
+                DiffLineKind::Context => {
+                    old_lines = old_lines.saturating_add(1);
+                    new_lines = new_lines.saturating_add(1);
+                }
+                DiffLineKind::Removed => {
+                    old_lines = old_lines.saturating_add(1);
+                }
+                DiffLineKind::Added => {
+                    new_lines = new_lines.saturating_add(1);
+                }
+            }
+            used_lines += 1;
+            used_bytes = used_bytes.saturating_add(line.text.len().saturating_add(1));
+            kept.push(line);
+            if hit_cap {
+                break;
+            }
+        }
+        if !kept.is_empty() {
+            out.push(DiffHunk {
+                old_start: hunk.old_start,
+                old_lines,
+                new_start: hunk.new_start,
+                new_lines,
+                lines: kept,
+            });
+        }
+    }
+    out
 }
 
 /// Compute a Myers line-level diff producing grouped [`DiffHunk`]s with
@@ -417,5 +500,37 @@ mod tests {
         assert_eq!(res.lines_removed, 2);
         assert_eq!(res.hunks[0].old_start, 1);
         assert!(res.hunks[1].old_start > 10);
+    }
+
+    #[test]
+    fn cap_hunks_for_stream_enforces_line_and_byte_limits() {
+        let big_new: String = (0..600)
+            .map(|i| format!("line-{i:04}-payload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let res = compute_diff_default("", &big_new);
+        assert_eq!(res.lines_added, 600);
+
+        let capped_lines = cap_hunks_for_stream(res.hunks.clone(), 50, 1024 * 1024);
+        let kept_lines: usize = capped_lines.iter().map(|h| h.lines.len()).sum();
+        assert_eq!(kept_lines, 50);
+        assert_eq!(capped_lines[0].new_lines, 50);
+
+        let capped_bytes = cap_hunks_for_stream(res.hunks, 500, 200);
+        let kept_bytes: usize = capped_bytes
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .map(|l| l.text.len() + 1)
+            .sum();
+        assert!(kept_bytes <= 200);
+        assert!(!capped_bytes.is_empty());
+
+        // Single huge multi-byte UTF-8 line must be truncated within max_bytes.
+        let huge_single = "🦀".repeat(50_000);
+        let single_res = compute_diff_default("", &huge_single);
+        let capped_single = cap_hunks_for_stream(single_res.hunks, 100, 128);
+        assert_eq!(capped_single.len(), 1);
+        assert_eq!(capped_single[0].lines.len(), 1);
+        assert!(capped_single[0].lines[0].text.len() < 128);
     }
 }
