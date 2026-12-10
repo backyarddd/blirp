@@ -51,6 +51,7 @@ pub(crate) const STRIP_ENV_VARS: &[&str] = &[
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_SANDBOX",
+    "BLIRP_MCP_CONTROL",
 ];
 
 /// Built-in runtime provider ids handled natively by this module.
@@ -609,6 +610,22 @@ pub fn resolve_runtime_binary(binary: &str) -> Option<PathBuf> {
     process::which_in(binary, dirs)
 }
 
+fn apply_runtime_env(std_cmd: &mut std::process::Command, extra_env: &[(String, String)]) {
+    for var in STRIP_ENV_VARS {
+        std_cmd.env_remove(var);
+    }
+    // Always mark runtime CLI child processes as running inside a blirp-managed
+    // session so any nested `blirp mcp` invocation disables opt-in control tools.
+    // Callers may override with a concrete session id via `extra_env`.
+    std_cmd.env("BLIRP_SESSION_ID", "blirp-harness");
+    for (k, v) in extra_env {
+        if k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL") {
+            continue;
+        }
+        std_cmd.env(k, v);
+    }
+}
+
 /// Resolve `binary` via `PATH` or common user install dirs, unwrap Windows
 /// `.cmd` shims, strip nested agent env vars, and spawn with piped
 /// stdin/stdout/stderr, `kill_on_drop(true)`, and a `ProcessTree` handle.
@@ -625,12 +642,7 @@ pub(crate) fn spawn_runtime_stdio(
 
     let mut std_cmd = wrapped.std_command();
     std_cmd.current_dir(cwd);
-    for var in STRIP_ENV_VARS {
-        std_cmd.env_remove(var);
-    }
-    for (k, v) in extra_env {
-        std_cmd.env(k, v);
-    }
+    apply_runtime_env(&mut std_cmd, extra_env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -3501,5 +3513,35 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
         }
         assert!(!is_ask_user_tool_name("ask_question"));
         assert!(!is_ask_user_tool_name("run_shell"));
+    }
+
+    #[test]
+    fn apply_runtime_env_sets_session_guardrail_and_strips_control() {
+        let mut cmd = blirp_core::process::command("demo");
+        apply_runtime_env(
+            &mut cmd,
+            &[
+                ("BLIRP_MCP_CONTROL".to_string(), "1".to_string()),
+                ("CUSTOM_KEY".to_string(), "val".to_string()),
+            ],
+        );
+        let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("BLIRP_MCP_CONTROL"), Some(&None));
+        assert_eq!(
+            envs.get("BLIRP_SESSION_ID").and_then(|v| v.as_deref()),
+            Some("blirp-harness")
+        );
+        assert_eq!(
+            envs.get("CUSTOM_KEY").and_then(|v| v.as_deref()),
+            Some("val")
+        );
     }
 }

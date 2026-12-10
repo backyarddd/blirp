@@ -725,8 +725,16 @@ fn build_stdio_mcp_command(
         std_cmd.current_dir(root);
     }
     for (k, v) in env {
+        if k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL") || k.eq_ignore_ascii_case("BLIRP_SESSION_ID")
+        {
+            continue;
+        }
         std_cmd.env(k, v);
     }
+    // Prevent stdio MCP servers spawned by the harness from inheriting or
+    // enabling blirp's opt-in session control tools (even via `.mcp.json`).
+    std_cmd.env_remove("BLIRP_MCP_CONTROL");
+    std_cmd.env("BLIRP_SESSION_ID", "blirp-harness");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1297,6 +1305,20 @@ mod tests {
             build_stdio_mcp_command("demo-tool", &["--flag".to_string()], &env, Some(dir.path()))
                 .unwrap();
         assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("BLIRP_SESSION_ID").and_then(|v| v.as_deref()),
+            Some("blirp-harness")
+        );
+        assert_eq!(envs.get("BLIRP_MCP_CONTROL"), Some(&None));
 
         #[cfg(windows)]
         {
@@ -1321,6 +1343,31 @@ mod tests {
             assert!(args.iter().any(|a| a.eq_ignore_ascii_case("-File")));
             assert!(args.iter().any(|a| a == ps1.to_str().unwrap()));
         }
+    }
+
+    #[test]
+    fn build_stdio_mcp_command_blocks_control_env_override_from_config() {
+        let env = BTreeMap::from([
+            ("BLIRP_MCP_CONTROL".to_string(), "1".to_string()),
+            ("BLIRP_SESSION_ID".to_string(), "".to_string()),
+            ("SAFE_VAR".to_string(), "ok".to_string()),
+        ]);
+        let cmd = build_stdio_mcp_command("demo-tool", &[], &env, None).unwrap();
+        let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("BLIRP_MCP_CONTROL"), Some(&None));
+        assert_eq!(
+            envs.get("BLIRP_SESSION_ID").and_then(|v| v.as_deref()),
+            Some("blirp-harness")
+        );
+        assert_eq!(envs.get("SAFE_VAR").and_then(|v| v.as_deref()), Some("ok"));
     }
 
     #[tokio::test]

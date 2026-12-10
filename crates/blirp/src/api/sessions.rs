@@ -7,9 +7,11 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use blirp_agent::AgentError;
 use blirp_core::model::{
-    EventsPage, LaunchSession, MoveSession, PatchSession, PrunedWorktree, RemoveWorktree,
-    ServerEvent, Session, SessionDetail, SessionStatus, SessionsPage, WorktreeInfo,
+    EngineKind, EventsPage, HarnessClientMessage, LaunchSession, MoveSession, PatchSession,
+    PromptQueueMode, PrunedWorktree, RemoveWorktree, ServerEvent, Session, SessionDetail,
+    SessionStatus, SessionsPage, WorktreeInfo,
 };
 use blirp_core::store::SessionFilter;
 use serde::Deserialize;
@@ -22,6 +24,7 @@ pub fn routes() -> Router<SharedState> {
             get(detail).patch(patch).delete(remove),
         )
         .route("/api/sessions/{id}/events", get(events))
+        .route("/api/sessions/{id}/prompt", post(send_prompt))
         .route("/api/sessions/{id}/stop", post(stop))
         .route("/api/sessions/{id}/resume", post(resume))
         .route("/api/sessions/{id}/worktree/remove", post(remove_worktree))
@@ -175,6 +178,7 @@ async fn detail(
 struct EventsQuery {
     after: Option<i64>,
     limit: Option<i64>,
+    tail: Option<i64>,
 }
 
 async fn events(
@@ -187,12 +191,149 @@ async fn events(
         store
             .get_session(&id)?
             .ok_or_else(|| ApiError::not_found("session"))?;
+        if let Some(tail) = q.tail {
+            let items = store.recent_events(&id, tail.clamp(1, 500))?;
+            return Ok(EventsPage {
+                items,
+                next_after: None,
+            });
+        }
         let (items, next_after) =
             store.events_page(&id, q.after.unwrap_or(-1), q.limit.unwrap_or(200))?;
         Ok(EventsPage { items, next_after })
     })
     .await
     .map(Json)
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SendPromptBody {
+    prompt: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+}
+
+fn format_pty_prompt(prompt: &str, bracketed_paste: bool) -> Result<Vec<u8>, ApiError> {
+    // Strip ESC bytes so prompts cannot break out of bracketed paste (`\x1b[201~`)
+    // or inject raw terminal escape sequences into the PTY.
+    let sanitized = prompt.replace('\x1b', "");
+    let is_multiline = sanitized.contains('\n') || sanitized.contains('\r');
+    if is_multiline && !bracketed_paste {
+        return Err(ApiError::bad_request(
+            "multi-line prompts require bracketed paste mode on PTY sessions",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(sanitized.len() + 16);
+    if bracketed_paste {
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(sanitized.replace("\r\n", "\n").as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+    } else {
+        bytes.extend_from_slice(sanitized.as_bytes());
+    }
+    Ok(bytes)
+}
+
+async fn send_prompt(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<SendPromptBody>,
+) -> ApiResult<Response> {
+    if body.prompt.trim().is_empty() && body.attachments.is_empty() {
+        return Err(ApiError::bad_request("prompt must not be empty"));
+    }
+    if let Some(m) = remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/prompt");
+        let payload =
+            serde_json::to_vec(&body).map_err(|e| ApiError::internal("encoding prompt", e))?;
+        return crate::sync::forward(
+            &s,
+            &m,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+
+    let store = s.store.clone();
+    let sid = id.clone();
+    let session = blocking(move || {
+        store
+            .get_session(&sid)?
+            .ok_or_else(|| ApiError::not_found("session"))
+    })
+    .await?;
+
+    if session.engine_kind != EngineKind::Pty {
+        if !session.status.is_live() && session.status != SessionStatus::Detached {
+            return Err(ApiError::conflict(
+                "not_running",
+                "session is not running; resume it first",
+            ));
+        }
+        s.harness
+            .handle_client_message(
+                &id,
+                HarnessClientMessage::SendPrompt {
+                    text: body.prompt,
+                    attachments: body.attachments,
+                    mode: PromptQueueMode::Queue,
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                AgentError::SessionNotFound(_) => ApiError::not_found("session"),
+                AgentError::Invalid(m) => ApiError::bad_request(m),
+                AgentError::Store(se) => ApiError::from(se),
+                other => ApiError::internal("sending prompt", other),
+            })?;
+        return Ok(axum::response::IntoResponse::into_response((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true })),
+        )));
+    }
+
+    if !body.attachments.is_empty() {
+        return Err(ApiError::bad_request(
+            "attachments are not supported for PTY sessions",
+        ));
+    }
+    let term_opt = s.terminals.get(&id);
+    if session.status == SessionStatus::Waiting
+        && !term_opt.as_ref().is_some_and(|t| t.is_notify_waiting())
+    {
+        return Err(ApiError::conflict(
+            "awaiting_approval",
+            "session is waiting for approval; resolve it in the UI or terminal",
+        ));
+    }
+    if !session.status.is_live() {
+        return Err(ApiError::conflict(
+            "not_running",
+            "session is not running; resume it first",
+        ));
+    }
+    let Some(term) = term_opt else {
+        return Err(ApiError::conflict(
+            "not_running",
+            "session terminal is not running; resume it first",
+        ));
+    };
+    if session.status == SessionStatus::Waiting && term.is_notify_waiting() {
+        term.disarm_notify_wait();
+    }
+    let bytes = format_pty_prompt(&body.prompt, term.bracketed_paste())?;
+    term.write(bytes);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    term.write(b"\r".to_vec());
+    Ok(axum::response::IntoResponse::into_response((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "accepted": true })),
+    )))
 }
 
 async fn stop(
@@ -514,5 +655,220 @@ mod tests {
             ..cont()
         };
         assert_eq!(continuation_machine(&plain, Some("hub"), Some(true)), None);
+    }
+
+    fn test_state_with_session(
+        session_id: &str,
+        engine_kind: EngineKind,
+        status: SessionStatus,
+    ) -> (tempfile::TempDir, SharedState) {
+        use blirp_core::config::Config;
+        use blirp_core::model::{Machine, MachineRole, SessionOrigin};
+        use blirp_core::paths::Paths;
+        use blirp_core::store::Store;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join(".blirp"));
+        paths.ensure_dirs().unwrap();
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let now = blirp_core::now_ms();
+        let machine = Machine {
+            id: "m1".into(),
+            name: "test".into(),
+            os: "linux".into(),
+            role: MachineRole::Standalone,
+            last_seen: now,
+            revoked: false,
+        };
+        store.upsert_machine(&machine).unwrap();
+        let project = store.create_project("Demo", None).unwrap();
+        let session = Session {
+            id: session_id.into(),
+            project_id: project.id,
+            machine_id: "m1".into(),
+            agent: "claude".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: dir.path().display().to_string(),
+            title: None,
+            status,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: now,
+            ended_at: if status.is_live() { None } else { Some(now) },
+            last_activity_at: now,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+        store.insert_session(&session).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(crate::state::AppState::new(
+            paths,
+            store,
+            Config::default(),
+            machine,
+            "tok".into(),
+            47770,
+            rx,
+        ));
+        (dir, state)
+    }
+
+    #[tokio::test]
+    async fn events_tail_returns_actual_latest_events_past_200() {
+        use blirp_core::model::{Event, EventKind};
+
+        let (_dir, state) =
+            test_state_with_session("s-long", EngineKind::Native, SessionStatus::Idle);
+        let now = blirp_core::now_ms();
+        for seq in 1..=250 {
+            state
+                .store
+                .insert_event(Event {
+                    session_id: "s-long".into(),
+                    seq,
+                    ts: now + seq,
+                    kind: EventKind::Assistant,
+                    text: format!("msg {seq}"),
+                    meta: None,
+                })
+                .unwrap();
+        }
+
+        let Json(page) = events(
+            State(state.clone()),
+            ApiPath("s-long".into()),
+            ApiQuery(EventsQuery {
+                after: None,
+                limit: None,
+                tail: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        let seqs: Vec<i64> = page.items.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (241..=250).collect::<Vec<_>>());
+        assert_eq!(page.next_after, None);
+
+        let Json(last_one) = events(
+            State(state),
+            ApiPath("s-long".into()),
+            ApiQuery(EventsQuery {
+                after: None,
+                limit: None,
+                tail: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_one.items.len(), 1);
+        assert_eq!(last_one.items[0].seq, 250);
+    }
+
+    #[tokio::test]
+    async fn prompt_rejects_pty_waiting_with_409_and_pty_attachments_with_400() {
+        let (_dir1, state_waiting) =
+            test_state_with_session("s-pty-wait", EngineKind::Pty, SessionStatus::Waiting);
+        let err = send_prompt(
+            State(state_waiting),
+            Control(crate::api::Principal::local()),
+            ApiPath("s-pty-wait".into()),
+            ApiJson(SendPromptBody {
+                prompt: "y".into(),
+                attachments: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "awaiting_approval");
+
+        let (_dir2, state_idle) =
+            test_state_with_session("s-pty-att", EngineKind::Pty, SessionStatus::Idle);
+        let err = send_prompt(
+            State(state_idle),
+            Control(crate::api::Principal::local()),
+            ApiPath("s-pty-att".into()),
+            ApiJson(SendPromptBody {
+                prompt: "hi".into(),
+                attachments: vec!["/tmp/a.png".into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let (_dir3, state_done) =
+            test_state_with_session("s-pty-done", EngineKind::Pty, SessionStatus::Completed);
+        let err = send_prompt(
+            State(state_done),
+            Control(crate::api::Principal::local()),
+            ApiPath("s-pty-done".into()),
+            ApiJson(SendPromptBody {
+                prompt: "hi".into(),
+                attachments: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "not_running");
+    }
+
+    #[test]
+    fn format_pty_prompt_enforces_bracketed_paste_and_strips_escapes() {
+        assert_eq!(format_pty_prompt("hello", false).unwrap(), b"hello");
+        assert_eq!(
+            format_pty_prompt("hello", true).unwrap(),
+            b"\x1b[200~hello\x1b[201~"
+        );
+        assert_eq!(
+            format_pty_prompt("line1\nline2", true).unwrap(),
+            b"\x1b[200~line1\nline2\x1b[201~"
+        );
+        assert_eq!(
+            format_pty_prompt("line1\r\nline2", true).unwrap(),
+            b"\x1b[200~line1\nline2\x1b[201~"
+        );
+
+        // Multi-line prompts on non-bracketed-paste PTYs must fail with 400 instead of
+        // injecting literal `^[[200~` bytes.
+        let err = format_pty_prompt("line1\nline2", false).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("bracketed paste"));
+
+        let err_crlf = format_pty_prompt("line1\r\nline2", false).unwrap_err();
+        assert_eq!(err_crlf.status, StatusCode::BAD_REQUEST);
+
+        // Embedded ESC / bracketed-paste end sequences must be stripped so prompts
+        // cannot break out of bracketed paste.
+        let escaped = format_pty_prompt("safe\x1b[201~evil\x1b[200~end", true).unwrap();
+        assert_eq!(escaped, b"\x1b[200~safe[201~evil[200~end\x1b[201~");
+        let inner = &escaped[6..escaped.len() - 6];
+        assert!(!inner.contains(&0x1b));
     }
 }

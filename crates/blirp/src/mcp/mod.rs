@@ -4,10 +4,12 @@
 //! stdio reads SQLite read-only and sends writes (`mem_record`) through the
 //! daemon API; the HTTP server lives in the daemon and uses the store directly.
 
+use crate::cli::session_ctl::{WaitOutcome, WaitTarget, evaluate_wait, validate_session_id};
 use crate::memory::render::{clip, date, parse_summary};
 use crate::state::SharedState;
 use blirp_core::model::{
-    CreateRecord, MemoryPart, Record, RecordKind, RecordStatus, SearchHitKind, ServerEvent,
+    CreateRecord, EventsPage, LaunchSession, MemoryPart, PermissionMode, Record, RecordKind,
+    RecordStatus, SearchHitKind, ServerEvent, Session, SessionDetail, SessionStatus, SessionsPage,
 };
 use blirp_core::paths::{Paths, RuntimeInfo};
 use blirp_core::store::{RecordFilter, Store, StoreError};
@@ -100,6 +102,91 @@ pub struct RecordArgs {
     pub body: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionListArgs {
+    /// Optional project id filter.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Maximum sessions to return, 1-100 (default 20).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Include subagent child sessions (default false).
+    #[serde(default)]
+    pub include_children: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionNewArgs {
+    /// Project id to launch in.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Working directory (absolute path; defaults to current directory if project is omitted).
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Agent id (e.g. "claude", "codex", "shell").
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Provider id for native/runtime harness sessions.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Model id within provider.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Permission mode ("plan", "ask", "auto_edit", "bypass").
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional initial prompt to send on launch.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Create a git worktree for the session.
+    #[serde(default)]
+    pub worktree: Option<bool>,
+    /// Target machine id.
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionPromptArgs {
+    /// Target session id (alphanumeric, '_' or '-').
+    pub session_id: String,
+    /// Prompt text to send to the running session.
+    pub prompt: String,
+    /// Optional attachment paths (harness sessions only).
+    #[serde(default)]
+    pub attachments: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionReadArgs {
+    /// Target session id (alphanumeric, '_' or '-').
+    pub session_id: String,
+    /// Number of newest events to return, 1-500 (default 50).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionWaitArgs {
+    /// Target session id (alphanumeric, '_' or '-').
+    pub session_id: String,
+    /// Target state: "idle" (default), "waiting", or "ended".
+    #[serde(default)]
+    pub until: Option<String>,
+    /// Require latest event seq > after_seq before matching (unless session ended).
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+    /// Timeout in seconds, clamped to 1-600 (default 120).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionStopArgs {
+    /// Target session id (alphanumeric, '_' or '-').
+    pub session_id: String,
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -126,18 +213,23 @@ fn record_block(r: &Record) -> String {
 }
 
 impl BlirpMcp {
-    fn new(store: Arc<Store>, project: Option<String>, writer: Writer) -> Self {
+    fn new(store: Arc<Store>, project: Option<String>, writer: Writer, control: bool) -> Self {
+        let tool_router = if control {
+            Self::mem_tool_router() + Self::control_tool_router()
+        } else {
+            Self::mem_tool_router()
+        };
         Self {
             store,
             project,
             writer,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
-    /// Server for the daemon's `/mcp` endpoint.
+    /// Server for the daemon's `/mcp` endpoint (memory tools only).
     pub fn for_daemon(state: SharedState) -> Self {
-        Self::new(state.store.clone(), None, Writer::Direct(state))
+        Self::new(state.store.clone(), None, Writer::Direct(state), false)
     }
 
     /// Server for `blirp mcp` (stdio): read-only store, project from env or cwd.
@@ -145,6 +237,16 @@ impl BlirpMcp {
         paths: Paths,
         project_env: Option<String>,
         cwd: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        Self::for_stdio_with_control(paths, project_env, cwd, false)
+    }
+
+    /// Server for `blirp mcp [--control]` (stdio).
+    pub fn for_stdio_with_control(
+        paths: Paths,
+        project_env: Option<String>,
+        cwd: Option<&Path>,
+        control: bool,
     ) -> anyhow::Result<Self> {
         let store = Arc::new(Store::open_read_only(&paths.db_file())?);
         let project = match project_env.filter(|p| !p.is_empty()) {
@@ -156,7 +258,68 @@ impl BlirpMcp {
                 _ => None,
             },
         };
-        Ok(Self::new(store, project, Writer::Daemon(paths)))
+        Ok(Self::new(store, project, Writer::Daemon(paths), control))
+    }
+
+    fn daemon_runtime(&self) -> Result<(RuntimeInfo, reqwest::Client), String> {
+        let Writer::Daemon(paths) = &self.writer else {
+            return Err(
+                "session control tools are only available via `blirp mcp --control`".into(),
+            );
+        };
+        let info = RuntimeInfo::read(paths)
+            .ok()
+            .flatten()
+            .ok_or("the blirp daemon is not running; start it with `blirp daemon --detach`")?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok((info, http))
+    }
+
+    async fn daemon_get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let (info, http) = self.daemon_runtime()?;
+        let resp = http
+            .get(format!("{}{path}", info.base_url()))
+            .bearer_auth(&info.token)
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach the blirp daemon: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "daemon request failed: {} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        resp.json::<T>().await.map_err(|e| e.to_string())
+    }
+
+    async fn daemon_post(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, String> {
+        let (info, http) = self.daemon_runtime()?;
+        let mut req = http
+            .post(format!("{}{path}", info.base_url()))
+            .bearer_auth(&info.token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach the blirp daemon: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "daemon request failed: {} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        Ok(resp)
     }
 
     /// `project` query parameter of an HTTP request (Streamable HTTP clients).
@@ -209,7 +372,7 @@ impl BlirpMcp {
     }
 }
 
-#[tool_router(router = tool_router)]
+#[tool_router(router = mem_tool_router)]
 impl BlirpMcp {
     #[tool(
         name = "mem_search",
@@ -504,6 +667,213 @@ impl BlirpMcp {
     }
 }
 
+#[tool_router(router = control_tool_router)]
+impl BlirpMcp {
+    #[tool(
+        name = "session_list",
+        description = "List blirp sessions (running first, then most recently active) with id, status, agent, title and cwd."
+    )]
+    async fn session_list(
+        &self,
+        Parameters(a): Parameters<SessionListArgs>,
+    ) -> Result<String, String> {
+        let limit = a.limit.unwrap_or(20).clamp(1, 100);
+        let mut url =
+            reqwest::Url::parse("http://blirp.local/api/sessions").map_err(|e| e.to_string())?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(p) = a
+                .project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("project", p);
+            }
+            if a.include_children.unwrap_or(false) {
+                pairs.append_pair("include_children", "true");
+            }
+        }
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let page: SessionsPage = self.daemon_get(&path).await?;
+        serde_json::to_string_pretty(&page).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "session_new",
+        description = "Launch a new blirp session in a project or directory. Returns the created session JSON."
+    )]
+    async fn session_new(
+        &self,
+        Parameters(a): Parameters<SessionNewArgs>,
+    ) -> Result<String, String> {
+        let permission_mode = match a.mode.as_deref() {
+            Some(m) => Some(m.parse::<PermissionMode>().map_err(|_| {
+                format!("invalid permission mode {m:?} (expected plan, ask, auto_edit, or bypass)")
+            })?),
+            None => None,
+        };
+        let cwd = match (a.project.as_ref(), a.cwd) {
+            (_, Some(c)) => Some(c),
+            (None, None) => std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string()),
+            (Some(_), None) => None,
+        };
+        let agent = match (a.agent, a.provider.as_ref(), a.model.as_ref()) {
+            (Some(ag), _, _) => ag,
+            (None, Some(_), _) | (None, None, Some(_)) => String::new(),
+            (None, None, None) => "claude".to_string(),
+        };
+        let body = LaunchSession {
+            project_id: a.project,
+            cwd,
+            agent,
+            provider_id: a.provider,
+            model_id: a.model,
+            permission_mode,
+            prompt: a.prompt,
+            worktree: a.worktree,
+            machine: a.machine,
+            ..Default::default()
+        };
+        let val = serde_json::to_value(&body).map_err(|e| e.to_string())?;
+        let resp = self.daemon_post("/api/sessions", Some(val)).await?;
+        let session: Session = resp.json().await.map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&session).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "session_prompt",
+        description = "Send a prompt to a running blirp session. Snapshots baseline_seq before sending and returns it so you can pass after_seq=baseline_seq to session_wait for race-free waiting."
+    )]
+    async fn session_prompt(
+        &self,
+        Parameters(a): Parameters<SessionPromptArgs>,
+    ) -> Result<String, String> {
+        let id = validate_session_id(&a.session_id)?;
+        let tail: EventsPage = self
+            .daemon_get(&format!("/api/sessions/{id}/events?tail=1"))
+            .await?;
+        let baseline_seq = tail.items.last().map_or(-1, |e| e.seq);
+        let payload = serde_json::json!({
+            "prompt": a.prompt,
+            "attachments": a.attachments.unwrap_or_default(),
+        });
+        let _ = self
+            .daemon_post(&format!("/api/sessions/{id}/prompt"), Some(payload))
+            .await?;
+        serde_json::to_string_pretty(&serde_json::json!({
+            "session_id": id,
+            "baseline_seq": baseline_seq,
+            "accepted": true,
+        }))
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "session_read",
+        description = "Read the newest transcript events from a blirp session using tail pagination (default 50, max 500)."
+    )]
+    async fn session_read(
+        &self,
+        Parameters(a): Parameters<SessionReadArgs>,
+    ) -> Result<String, String> {
+        let id = validate_session_id(&a.session_id)?;
+        let limit = a.limit.unwrap_or(50).clamp(1, 500);
+        let page: EventsPage = self
+            .daemon_get(&format!("/api/sessions/{id}/events?tail={limit}"))
+            .await?;
+        serde_json::to_string_pretty(&page).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "session_wait",
+        description = "Wait until a blirp session reaches idle, waiting, or ended. Pass after_seq (from session_prompt's baseline_seq) to avoid racing ahead of the new turn. Timeout is clamped to 1-600 seconds."
+    )]
+    async fn session_wait(
+        &self,
+        Parameters(a): Parameters<SessionWaitArgs>,
+    ) -> Result<String, String> {
+        let id = validate_session_id(&a.session_id)?;
+        let target: WaitTarget = a
+            .until
+            .as_deref()
+            .unwrap_or("idle")
+            .parse()
+            .map_err(|e: anyhow::Error| e.to_string())?;
+        let timeout_secs = a.timeout_secs.unwrap_or(120).clamp(1, 600);
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut saw_working = false;
+
+        loop {
+            // Read tail events BEFORE session status so we never pair a stale
+            // pre-turn Idle status with an event written after the turn started.
+            let latest_event = if a.after_seq.is_some() {
+                let tail: EventsPage = self
+                    .daemon_get(&format!("/api/sessions/{id}/events?tail=1"))
+                    .await?;
+                tail.items.last().map(|e| (e.seq, e.kind))
+            } else {
+                None
+            };
+            let detail: SessionDetail = self.daemon_get(&format!("/api/sessions/{id}")).await?;
+            if matches!(
+                detail.session.status,
+                SessionStatus::Working | SessionStatus::Starting
+            ) {
+                saw_working = true;
+            }
+            let outcome = evaluate_wait(
+                target,
+                detail.session.status.as_str(),
+                detail.session.ended_at,
+                latest_event,
+                a.after_seq,
+                saw_working,
+            )
+            .map_err(|e| e.to_string())?;
+            if let WaitOutcome::Matched { ended } = outcome {
+                return serde_json::to_string_pretty(&serde_json::json!({
+                    "session_id": detail.session.id,
+                    "status": detail.session.status,
+                    "ended": ended,
+                    "ended_at": detail.session.ended_at,
+                    "latest_seq": latest_event.map(|(seq, _)| seq),
+                }))
+                .map_err(|e| e.to_string());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out after {timeout_secs}s waiting for session {id}"
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+        }
+    }
+
+    #[tool(
+        name = "session_stop",
+        description = "Stop a running blirp session (its process ends and the session can be resumed later)."
+    )]
+    async fn session_stop(
+        &self,
+        Parameters(a): Parameters<SessionStopArgs>,
+    ) -> Result<String, String> {
+        let id = validate_session_id(&a.session_id)?;
+        let _ = self
+            .daemon_post(
+                &format!("/api/sessions/{id}/stop"),
+                Some(serde_json::json!({})),
+            )
+            .await?;
+        Ok(format!("Stopping session {id}."))
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BlirpMcp {
     fn get_info(&self) -> ServerConfig {
@@ -513,13 +883,14 @@ impl ServerHandler for BlirpMcp {
     }
 }
 
-/// `blirp mcp`: serve over stdio until the client disconnects.
-pub async fn serve_stdio(paths: Paths) -> anyhow::Result<()> {
+/// `blirp mcp [--control]`: serve over stdio until the client disconnects.
+pub async fn serve_stdio(paths: Paths, control: bool) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
-    let server = BlirpMcp::for_stdio(
+    let server = BlirpMcp::for_stdio_with_control(
         paths,
         std::env::var("BLIRP_PROJECT_ID").ok(),
         std::env::current_dir().ok().as_deref(),
+        control,
     )?;
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
@@ -688,6 +1059,106 @@ mod tests {
         )
         .await;
         assert!(err && text.contains("invalid kind"), "{text}");
+
+        // Calling a control tool when control=false must fail.
+        let denied = client
+            .call_tool(
+                CallToolRequestParams::new("session_list".to_string())
+                    .with_arguments(serde_json::Map::new()),
+            )
+            .await;
+        assert!(
+            denied.is_err(),
+            "expected session_list to be rejected when control=false"
+        );
+
+        client.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_mode_exposes_six_session_tools_and_validates_ids() {
+        let (d, store, _pid) = project_store("Demo");
+        drop(store);
+        let paths = Paths::at(d.path());
+        let server =
+            BlirpMcp::for_stdio_with_control(paths, None, Some(&d.path().join("Demo")), true)
+                .unwrap();
+        let (st, ct) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let running = server.serve(st).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(ct).await.unwrap();
+        let tools = client.list_tools(None).await.unwrap();
+        let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "mem_brief",
+                "mem_recent",
+                "mem_record",
+                "mem_search",
+                "mem_session",
+                "session_list",
+                "session_new",
+                "session_prompt",
+                "session_read",
+                "session_stop",
+                "session_wait",
+            ]
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("approve")),
+            "MCP must never expose session_approve"
+        );
+
+        for bad_id in ["..", "a/b", "", "id?x=1"] {
+            let (err, text) = call(
+                &client,
+                "session_read",
+                serde_json::json!({"session_id": bad_id}),
+            )
+            .await;
+            assert!(
+                err && text.contains("invalid session_id"),
+                "{bad_id}: {text}"
+            );
+
+            let (err, text) = call(
+                &client,
+                "session_prompt",
+                serde_json::json!({"session_id": bad_id, "prompt": "hi"}),
+            )
+            .await;
+            assert!(
+                err && text.contains("invalid session_id"),
+                "{bad_id}: {text}"
+            );
+
+            let (err, text) = call(
+                &client,
+                "session_wait",
+                serde_json::json!({"session_id": bad_id}),
+            )
+            .await;
+            assert!(
+                err && text.contains("invalid session_id"),
+                "{bad_id}: {text}"
+            );
+
+            let (err, text) = call(
+                &client,
+                "session_stop",
+                serde_json::json!({"session_id": bad_id}),
+            )
+            .await;
+            assert!(
+                err && text.contains("invalid session_id"),
+                "{bad_id}: {text}"
+            );
+        }
+
         client.cancel().await.unwrap();
     }
 }

@@ -15,7 +15,9 @@ Without a command, `blirp` does what [`blirp app`](#blirp-app) does.
 | [`start`](#blirp-start) | starts it | start the daemon (through the autostart service when installed) |
 | [`status`](#blirp-status) | - | is the daemon running |
 | [`open`](#blirp-open) | yes | open the UI in the browser, logged in |
-| [`sessions`](#blirp-sessions) | yes | list recent sessions; rename, move, delete or stop one |
+| [`sessions`](#blirp-sessions) | yes | list, create, prompt, read, wait, approve, rename, move, delete or stop sessions |
+| [`events`](#blirp-events) | yes | stream transcript events across sessions and subagents |
+| [`run`](#blirp-run) | no | run a headless one-shot agent harness prompt in a directory |
 | [`projects`](#blirp-projects) | yes | list, rename, delete (to the Trash), restore or merge projects |
 | [`stop`](#blirp-stop) | - | stop the daemon |
 | [`logs`](#blirp-logs) | no | show the daemon log |
@@ -70,22 +72,59 @@ Opens `http://127.0.0.1:<port>/#token=...` in the default browser. The UI stores
 
 ```
 blirp sessions [--project <PROJECT_ID>] [--limit <N>] [--json]
-blirp sessions rename <ID> <TITLE> [--json]
-blirp sessions move   <ID> (--project <PROJECT_ID> | --chats) [--json]
-blirp sessions delete <ID> [--yes]
-blirp sessions stop   <ID> [--yes]
+blirp sessions new     [--project <ID>] [--cwd <DIR>] [--agent <AGENT>] [--provider <ID>] [--model <ID>] [--mode <MODE>] [--prompt <TEXT>] [--worktree] [--machine <ID>] [--json]
+blirp sessions prompt  <ID> <TEXT> [--wait] [--until idle|waiting|ended] [--timeout <SECS>] [--json]
+blirp sessions read    <ID> [--last <N>] [--after <SEQ>] [--json]
+blirp sessions wait    <ID> [--until idle|waiting|ended] [--timeout <SECS>] [--after-seq <N>] [--json]
+blirp sessions approve <ID> --request-id <RID> --decision allow|deny|allow_once|allow_session|allow_project [--message <TEXT>]
+blirp sessions rename  <ID> <TITLE> [--json]
+blirp sessions move    <ID> (--project <PROJECT_ID> | --chats) [--json]
+blirp sessions delete  <ID> [--yes]
+blirp sessions stop    <ID> [--yes]
 ```
 
 Without an action: recent sessions (default 20), running ones first, then by most recent activity: id, status, agent, title or folder. `--limit` must be at least 1 (`0` is an invalid argument, exit code 2). An unknown `--project` id is an error ("project not found", exit code 1), not an empty list. `--json` prints the API's page (`{items, next_cursor}`).
 
+- `new`: launches a new session via `POST /api/sessions`. When both `--project` and `--cwd` are omitted, `cwd` defaults to the current working directory.
+- `prompt`: sends `TEXT` to a live harness or PTY session via `POST /api/sessions/<ID>/prompt`. On PTY sessions, waiting-for-approval sessions return `409 awaiting_approval` and non-empty attachments return `400`. With `--wait`, snapshots the latest event `seq` via `?tail=1` before sending the prompt, then waits until `latest_seq > baseline_seq` and the session reaches `--until` (`idle`, `waiting`, or `ended`, or genuinely ended with `ended_at` set), exiting `124` on timeout (default 300 s).
+- `read`: prints the newest transcript events of a session using `GET /api/sessions/<ID>/events?tail=<N>`. Default `--last` is `50` (range `1..=500`); pass `--after <SEQ>` to read forward from a sequence number instead.
+- `wait`: polls until the session reaches `--until` (`idle`, `waiting`, or `ended`). With `--after-seq <N>`, requires `latest_seq > N` before matching (unless the session has genuinely ended). Exits `124` on timeout (default 300 s).
+- `approve`: resolves a pending tool approval request on a harness session via `POST /api/sessions/<ID>/approvals/<RID>`. CLI-only (never exposed over MCP).
 - `rename`: sets the title; an empty `TITLE` (`""`) goes back to the default title.
 - `move`: into another project, or into Chats with `--chats` (one of the two is required, else exit code 2). Its subagent sessions and the memory records it produced move along.
 - `delete`: an ended session, for good on every synced machine, with its subagent sessions (a running one is refused: stop it first). The agent's own transcript file is not touched.
 - `stop`: ends the agent process and everything it started; the session can be resumed later. Prints `Stopping <id>` once the daemon started the stop.
 - `delete` and `stop` ask for confirmation; `--yes` skips it. Without a terminal (a script, a pipe) they fail unless `--yes` is given. Declining changes nothing and exits 1.
-- `--json` prints the updated session as the API returns it.
+- `--json` prints the API response JSON.
 
 Sessions of another machine are forwarded to that machine, like in the UI.
+
+## blirp events
+
+```
+blirp events [--follow] [--session <ID>] [--json]
+```
+
+Streams transcript events across all sessions (paginating `GET /api/sessions?include_children=true&limit=100` so subagents are included), or a single session with `--session <ID>`.
+
+- `--follow` (`-f`): seeds per-session cursors at `?tail=1` on startup so only new events are printed without replaying old history, picks up newly started sessions, and backs off/retries on transient HTTP errors until Ctrl+C.
+- `--json`: emits one JSON event object per line (NDJSON).
+
+## blirp run
+
+```
+blirp run <PROMPT> [--dir <DIR>] [--provider <ID>] [--model <ID>] [--mode plan|ask|auto_edit|bypass] [--json]
+```
+
+Runs a standalone headless one-shot agent harness prompt directly in a directory without requiring the daemon.
+
+- `--dir <DIR>`: working directory for the session (defaults to the current directory).
+- `--provider <ID>`: provider id (defaults to `harness.default_provider` in `config.toml`).
+- `--model <ID>`: model id (defaults to `harness.default_model` in `config.toml`).
+- `--mode <MODE>`: permission mode (`plan`, `ask`, `auto_edit`, or `bypass`; default `auto_edit`). Because `blirp run` is non-interactive, any tool approval request is denied automatically with a hint to pass `--mode bypass`.
+- `--json`: emits a single JSON summary object (`{session_id, provider, model, text, status}`) instead of streaming text deltas.
+
+Exits `0` on `completed`, `1` on `failed` or `cancelled` (Ctrl+C cancels the turn).
 
 ## blirp projects
 
@@ -269,8 +308,25 @@ Called by agents, not by you. Reads the agent's hook JSON from stdin, reports it
 
 ## blirp mcp
 
-MCP server over stdio for agents ([memory.md](memory.md#mcp-tools)). Uses `BLIRP_PROJECT_ID` or the current directory to pick the project; opens the database read-only; `mem_record` needs the daemon.
+```
+blirp mcp [--control]
+```
+
+MCP server over stdio for agents and external IDEs ([memory.md](memory.md#mcp-tools)). Uses `BLIRP_PROJECT_ID` or the current directory to pick the project; opens the database read-only; `mem_record` and session control tools talk to the running daemon.
+
+By default, `blirp mcp` exposes strictly the 5 memory tools (`mem_search`, `mem_session`, `mem_recent`, `mem_brief`, `mem_record`) and rejects calls to any `session_*` tool.
+
+Passing `--control` (or setting `BLIRP_MCP_CONTROL=1`) opts into 6 session control tools for external coordinators and IDEs:
+
+- `session_list`: list sessions (optionally by project or including children).
+- `session_new`: launch a new session.
+- `session_prompt`: send a prompt and return `baseline_seq` for race-free chaining with `session_wait`.
+- `session_read`: read the newest transcript events via `?tail=N` (default 50, max 500).
+- `session_wait`: wait for `idle`, `waiting`, or `ended` (accepts `after_seq`, timeout clamped to `1..=600` s).
+- `session_stop`: stop a running session.
+
+Tool approvals (`session_approve`) are never exposed over MCP; use `blirp sessions approve` or the UI. Both `--control` and `BLIRP_MCP_CONTROL=1` are ignored whenever `BLIRP_SESSION_ID` is present in the environment so agents spawned by blirp cannot inherit control tools. Note that `--control` is a guardrail, not a hard security boundary: any local agent with filesystem access can still read `~/.blirp/runtime.json` directly.
 
 ## Exit codes
 
-`0` success; `1` error (message on stderr), `blirp status` with no daemon, `blirp service status` without autostart installed, `blirp doctor` with a failed check, `blirp hooks` with a failed agent, `blirp skills` with a skipped or failed skill, `blirp uninstall` when something could not be removed, a declined confirmation (`blirp uninstall --purge`, `blirp sessions delete|stop`, `blirp projects delete|merge`); `2` invalid arguments; `10` `blirp update --check` with an update available. `blirp hook` always exits 0.
+`0` success; `1` error (message on stderr), `blirp status` with no daemon, `blirp service status` without autostart installed, `blirp doctor` with a failed check, `blirp hooks` with a failed agent, `blirp skills` with a skipped or failed skill, `blirp uninstall` when something could not be removed, a declined confirmation (`blirp uninstall --purge`, `blirp sessions delete|stop`, `blirp projects delete|merge`); `2` invalid arguments; `10` `blirp update --check` with an update available; `124` timeout in `blirp sessions wait` or `blirp sessions prompt --wait`. `blirp hook` always exits 0.

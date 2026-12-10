@@ -96,6 +96,98 @@ pub enum SessionsAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Start a new session in a project or directory (defaults cwd to current directory).
+    New {
+        /// Project id to launch in.
+        #[arg(long)]
+        project: Option<String>,
+        /// Working directory (defaults to current directory when --project is omitted).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+        /// Agent id (e.g. claude, codex, shell).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Provider id for native/runtime harness sessions.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Model id within provider.
+        #[arg(long)]
+        model: Option<String>,
+        /// Permission mode (plan, ask, auto_edit, bypass).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Initial prompt to send on launch.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Create a git worktree for the session.
+        #[arg(long)]
+        worktree: bool,
+        /// Target machine id.
+        #[arg(long)]
+        machine: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a prompt to a running session, optionally waiting for a target state.
+    Prompt {
+        id: String,
+        text: String,
+        /// Wait after sending the prompt until --until is reached.
+        #[arg(long)]
+        wait: bool,
+        /// Target state when --wait is set (idle, waiting, ended).
+        #[arg(long, default_value = "idle")]
+        until: String,
+        /// Timeout in seconds when --wait is set (exits 124 on timeout).
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read recent transcript events from a session.
+    Read {
+        id: String,
+        /// Number of recent events to read (1-500, default 50).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=500))]
+        last: u32,
+        /// Read events after this sequence number instead of the tail.
+        #[arg(long)]
+        after: Option<i64>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a session to reach idle, waiting, or ended (exits 124 on timeout).
+    Wait {
+        id: String,
+        /// Target state (idle, waiting, ended).
+        #[arg(long, default_value = "idle")]
+        until: String,
+        /// Timeout in seconds (exits 124 on timeout).
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+        /// Require latest event seq > N before matching (unless session ended).
+        #[arg(long)]
+        after_seq: Option<i64>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a pending tool approval request on a harness session (CLI-only).
+    Approve {
+        id: String,
+        /// Pending approval request id.
+        #[arg(long)]
+        request_id: String,
+        /// Decision: allow (allow_once), allow_session, allow_project, or deny.
+        #[arg(long)]
+        decision: String,
+        /// Optional message sent with the decision.
+        #[arg(long)]
+        message: Option<String>,
+    },
 }
 
 /// `/api/<segments...>`, each segment escaped as one path segment (an id
@@ -373,6 +465,89 @@ pub async fn sessions(client: &Client, action: SessionsAction) -> anyhow::Result
             .await
             .with_context(|| format!("stopping session {id}"))?;
             println!("Stopping {id}");
+        }
+        SessionsAction::New {
+            project,
+            cwd,
+            agent,
+            provider,
+            model,
+            mode,
+            prompt,
+            worktree,
+            machine,
+            json,
+        } => {
+            return super::session_ctl::new_session(
+                client,
+                super::session_ctl::NewSessionArgs {
+                    project,
+                    cwd,
+                    agent,
+                    provider,
+                    model,
+                    mode,
+                    prompt,
+                    worktree,
+                    machine,
+                    json,
+                },
+            )
+            .await;
+        }
+        SessionsAction::Prompt {
+            id,
+            text,
+            wait,
+            until,
+            timeout,
+            json,
+        } => {
+            return super::session_ctl::prompt_session(
+                client,
+                super::session_ctl::PromptSessionArgs {
+                    id,
+                    text,
+                    wait,
+                    until,
+                    timeout,
+                    json,
+                },
+            )
+            .await;
+        }
+        SessionsAction::Read {
+            id,
+            last,
+            after,
+            json,
+        } => {
+            return super::session_ctl::read_session(client, &id, last, after, json).await;
+        }
+        SessionsAction::Wait {
+            id,
+            until,
+            timeout,
+            after_seq,
+            json,
+        } => {
+            return super::session_ctl::wait_session(client, &id, &until, timeout, after_seq, json)
+                .await;
+        }
+        SessionsAction::Approve {
+            id,
+            request_id,
+            decision,
+            message,
+        } => {
+            return super::session_ctl::approve_session(
+                client,
+                &id,
+                &request_id,
+                &decision,
+                message,
+            )
+            .await;
         }
     }
     Ok(ExitCode::SUCCESS)

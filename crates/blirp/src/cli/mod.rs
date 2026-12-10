@@ -9,6 +9,7 @@ mod mem;
 mod run;
 mod server;
 pub mod service;
+pub(crate) mod session_ctl;
 mod skills;
 mod sync;
 mod worktrees;
@@ -94,7 +95,23 @@ enum Command {
         global: bool,
     },
     /// MCP server over stdio (spawned by agents).
-    Mcp,
+    Mcp {
+        /// Opt in to session control tools (`session_*`). Ignored when `BLIRP_SESSION_ID` is set.
+        #[arg(long)]
+        control: bool,
+    },
+    /// Stream transcript events across sessions (including subagents).
+    Events {
+        /// Follow new events as they arrive (Ctrl+C to stop).
+        #[arg(short, long)]
+        follow: bool,
+        /// Restrict to a single session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Print one JSON event object per line (NDJSON).
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a headless one-shot agent harness prompt in a directory.
     Run(run::RunArgs),
     /// Run an ACP v1 JSON-RPC 2.0 server over stdio.
@@ -318,10 +335,20 @@ async fn run(cmd: Command, paths: Paths) -> anyhow::Result<ExitCode> {
         } => sessions(&paths, project, limit, json).await,
         Command::Projects(cmd) => manage::projects(&Client::connect(&paths).await?, cmd).await,
         Command::Doctor => doctor(&paths).await,
-        Command::Mcp => {
-            crate::mcp::serve_stdio(paths).await?;
+        Command::Mcp { control } => {
+            let control_enabled = resolve_mcp_control(
+                control,
+                std::env::var("BLIRP_MCP_CONTROL").ok().as_deref(),
+                std::env::var("BLIRP_SESSION_ID").ok().as_deref(),
+            );
+            crate::mcp::serve_stdio(paths, control_enabled).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Events {
+            follow,
+            session,
+            json,
+        } => session_ctl::events(&Client::connect(&paths).await?, follow, session, json).await,
         Command::Run(args) => run::run(&paths, args).await,
         Command::Acp(args) => acp::run(&paths, args).await,
         Command::Pair { first, code } => {
@@ -398,7 +425,10 @@ impl Client {
         }
     }
 
-    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+    pub(crate) async fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<T> {
         let resp = self
             .http
             .get(format!("{}{path}", self.info.base_url()))
@@ -761,4 +791,42 @@ fn ingest_line(s: &crate::ingest::engine::AdapterStatus) -> String {
             |t| format!("last ingest {}", t.format("%Y-%m-%d %H:%M:%S")),
         );
     format!("{root}, {sources}, {last}")
+}
+
+/// Decide whether `blirp mcp` exposes opt-in `session_*` control tools.
+///
+/// `BLIRP_SESSION_ID` always wins and disables control tools so agents spawned
+/// by blirp cannot inherit `BLIRP_MCP_CONTROL=1` or `--control`.
+fn resolve_mcp_control(
+    flag: bool,
+    env_control: Option<&str>,
+    env_session_id: Option<&str>,
+) -> bool {
+    if env_session_id.is_some() {
+        return false;
+    }
+    flag || env_control.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_mcp_control;
+
+    #[test]
+    fn mcp_control_env_ignored_when_session_id_is_set() {
+        assert!(!resolve_mcp_control(false, None, None));
+        assert!(resolve_mcp_control(true, None, None));
+        assert!(resolve_mcp_control(false, Some("1"), None));
+        assert!(resolve_mcp_control(false, Some("true"), None));
+        assert!(!resolve_mcp_control(false, Some("0"), None));
+
+        // Whenever BLIRP_SESSION_ID is present in env, control is always disabled.
+        assert!(!resolve_mcp_control(false, Some("1"), Some("sess-123")));
+        assert!(!resolve_mcp_control(true, Some("1"), Some("sess-123")));
+        assert!(!resolve_mcp_control(true, None, Some("sess-123")));
+        assert!(!resolve_mcp_control(true, None, Some("")));
+    }
 }
