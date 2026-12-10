@@ -66,6 +66,7 @@
     formatTokens,
     permissionLabel,
     type HarnessStreamStore,
+    type SubagentEntry,
   } from './stream.svelte';
   import {
     clampQuotaPct,
@@ -940,31 +941,81 @@
     findModelSpec(overview, stream.providerId || session.provider_id, stream.modelId || session.model_id),
   );
 
-  const hasLiveSubagent = $derived(stream.runningSubagentsCount > 0);
+  function effectiveSubagentStatus(s: SubagentEntry): Session['status'] {
+    if (!isLive(s.status)) return s.status;
+    const known = app.sessionById.get(s.id);
+    if (known && !isLive(known.status)) return known.status;
+    return known?.status ?? s.status;
+  }
+
+  function isSubagentWorking(s: SubagentEntry): boolean {
+    const st = effectiveSubagentStatus(s);
+    return st === 'working' || st === 'starting' || st === 'waiting';
+  }
+
+  const workingAgents = $derived(
+    stream.subagents
+      .filter(isSubagentWorking)
+      .sort((a, b) => b.startedAt - a.startedAt),
+  );
+  const previousAgents = $derived(
+    stream.subagents
+      .filter((s) => !isSubagentWorking(s))
+      .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt)),
+  );
+  const hasLiveSubagent = $derived(workingAgents.length > 0);
 
   const expandedAgents = new SvelteSet<string>();
-  const collapsedAgents = new SvelteSet<string>();
 
-  function isAgentExpanded(subId: string, running: boolean, isLatest: boolean): boolean {
-    if (expandedAgents.has(subId)) return true;
-    if (collapsedAgents.has(subId)) return false;
-    return running || (!hasLiveSubagent && isLatest);
+  function isAgentExpanded(subId: string): boolean {
+    return expandedAgents.has(subId);
   }
 
   function toggleAgentBubble(subId: string, currentlyExpanded: boolean): void {
     if (currentlyExpanded) {
       expandedAgents.delete(subId);
-      collapsedAgents.add(subId);
     } else {
-      collapsedAgents.delete(subId);
       expandedAgents.add(subId);
+    }
+  }
+
+  const REVIEW_AUTO_EXPAND_MAX_FILES = 3;
+  const REVIEW_AUTO_EXPAND_MAX_LINES = 120;
+  const expandedReviewFiles = new SvelteSet<string>();
+  const collapsedReviewFiles = new SvelteSet<string>();
+
+  function reviewFileLineCount(f: SessionDiffFile): number {
+    let n = 0;
+    for (const h of f.hunks) n += h.lines.length;
+    return n;
+  }
+
+  function isReviewFileExpanded(f: SessionDiffFile, idx: number): boolean {
+    if (selectedFile !== null) return selectedFile === f.path;
+    if (expandedReviewFiles.has(f.path)) return true;
+    if (collapsedReviewFiles.has(f.path)) return false;
+    return idx < REVIEW_AUTO_EXPAND_MAX_FILES && reviewFileLineCount(f) <= REVIEW_AUTO_EXPAND_MAX_LINES;
+  }
+
+  function toggleReviewFile(path: string, currentlyExpanded: boolean): void {
+    if (selectedFile !== null) {
+      selectedFile = selectedFile === path ? null : path;
+      return;
+    }
+    if (currentlyExpanded) {
+      expandedReviewFiles.delete(path);
+      collapsedReviewFiles.add(path);
+    } else {
+      collapsedReviewFiles.delete(path);
+      expandedReviewFiles.add(path);
     }
   }
 
   $effect(() => {
     void sessionId;
     expandedAgents.clear();
-    collapsedAgents.clear();
+    expandedReviewFiles.clear();
+    collapsedReviewFiles.clear();
   });
 
   const doneBoardCount = $derived(stream.board.filter((b) => b.status === 'done').length);
@@ -1569,8 +1620,9 @@
           <p class="muted small empty-msg">No file edits recorded in this session yet.</p>
         {:else}
           <div class="file-list">
-            {#each mergedFiles as f (f.path)}
-              {@const expanded = selectedFile === null || selectedFile === f.path}
+            {#each mergedFiles as f, fIdx (f.path)}
+              {@const expanded = isReviewFileExpanded(f, fIdx)}
+              {@const totalLines = reviewFileLineCount(f)}
               {@const isStaged = stagedPaths.has(f.path)}
               {@const diffLang = langFromPath(f.path)}
               <section class="rfile">
@@ -1578,7 +1630,8 @@
                   <button
                     type="button"
                     class="rfile-toggle mono ellipsis"
-                    onclick={() => (selectedFile = selectedFile === f.path ? null : f.path)}
+                    aria-expanded={expanded}
+                    onclick={() => toggleReviewFile(f.path, expanded)}
                     title={f.path}
                   >
                     {f.path}
@@ -1803,6 +1856,14 @@
                       {/if}
                     {/each}
                   </div>
+                {:else if !expanded && f.hunks.length > 0}
+                  <button
+                    type="button"
+                    class="rfile-collapsed-hint mono"
+                    onclick={() => toggleReviewFile(f.path, expanded)}
+                  >
+                    {totalLines} {totalLines === 1 ? 'line' : 'lines'} hidden — click to expand
+                  </button>
                 {/if}
               </section>
             {/each}
@@ -1822,18 +1883,10 @@
               type="button"
               class="agents-bulk-btn mono"
               onclick={() => {
-                const anyCollapsed = stream.subagents.some((s, idx) =>
-                  !isAgentExpanded(
-                    s.id,
-                    s.status === 'working' || s.status === 'starting',
-                    idx === stream.subagents.length - 1,
-                  ),
-                );
+                const anyCollapsed = stream.subagents.some((s) => !isAgentExpanded(s.id));
                 expandedAgents.clear();
-                collapsedAgents.clear();
-                for (const s of stream.subagents) {
-                  if (anyCollapsed) expandedAgents.add(s.id);
-                  else collapsedAgents.add(s.id);
+                if (anyCollapsed) {
+                  for (const s of stream.subagents) expandedAgents.add(s.id);
                 }
               }}
             >
@@ -1845,25 +1898,52 @@
         {#if stream.subagents.length === 0}
           <p class="muted small agents-empty">No subagents spawned yet.</p>
         {:else}
-          <div class="agents-bubbles">
-            {#each stream.subagents as sub, idx (sub.id)}
-              {@const isRunning =
-                sub.status === 'working' || sub.status === 'starting' || sub.status === 'waiting'}
-              {@const isOpen = isAgentExpanded(
-                sub.id,
-                isRunning,
-                idx === stream.subagents.length - 1,
-              )}
-              <SubagentMiniSession
-                subagent={sub}
-                expanded={isOpen}
-                canControl={app.control && !stream.readonly}
-                ontoggle={() => toggleAgentBubble(sub.id, isOpen)}
-                onopen={(id) => onopensubagent?.(id)}
-                oncancel={(id) => stream.cancelSubagent(id)}
-                onsendmessage={(id, text) => stream.sendSubagentMessage(id, text)}
-              />
-            {/each}
+          <div class="agents-sections">
+            {#if workingAgents.length > 0}
+              <section class="agents-section" aria-label="Working agents">
+                <div class="agents-section-head">
+                  <span class="agents-section-title working">Working</span>
+                  <span class="agents-section-badge working mono num">{workingAgents.length}</span>
+                </div>
+                <div class="agents-bubbles">
+                  {#each workingAgents as sub (sub.id)}
+                    {@const isOpen = isAgentExpanded(sub.id)}
+                    <SubagentMiniSession
+                      subagent={sub}
+                      expanded={isOpen}
+                      canControl={app.control && !stream.readonly}
+                      ontoggle={() => toggleAgentBubble(sub.id, isOpen)}
+                      onopen={(id) => onopensubagent?.(id)}
+                      oncancel={(id) => stream.cancelSubagent(id)}
+                      onsendmessage={(id, text) => stream.sendSubagentMessage(id, text)}
+                    />
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if previousAgents.length > 0}
+              <section class="agents-section" aria-label="Previous agents">
+                <div class="agents-section-head">
+                  <span class="agents-section-title">Previous</span>
+                  <span class="agents-section-badge mono num">{previousAgents.length}</span>
+                </div>
+                <div class="agents-bubbles">
+                  {#each previousAgents as sub (sub.id)}
+                    {@const isOpen = isAgentExpanded(sub.id)}
+                    <SubagentMiniSession
+                      subagent={sub}
+                      expanded={isOpen}
+                      canControl={app.control && !stream.readonly}
+                      ontoggle={() => toggleAgentBubble(sub.id, isOpen)}
+                      onopen={(id) => onopensubagent?.(id)}
+                      oncancel={(id) => stream.cancelSubagent(id)}
+                      onsendmessage={(id, text) => stream.sendSubagentMessage(id, text)}
+                    />
+                  {/each}
+                </div>
+              </section>
+            {/if}
           </div>
         {/if}
       </div>
@@ -2211,7 +2291,7 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--working);
+    background: var(--waiting, #eab308);
     animation: pulse 1.4s ease-in-out infinite;
     flex: none;
   }
@@ -2262,6 +2342,22 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     overflow: hidden;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 64px;
+  }
+  .rfile-collapsed-hint {
+    width: 100%;
+    border: 0;
+    background: var(--bg);
+    color: var(--text-3);
+    font-size: 11px;
+    padding: 6px 10px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .rfile-collapsed-hint:hover {
+    color: var(--text-2);
+    background: var(--panel-2);
   }
   .rfile-head {
     display: flex;
@@ -2735,11 +2831,51 @@
   .agents-empty {
     margin: 6px 8px;
   }
+  .agents-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 4px 2px 12px;
+  }
+  .agents-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .agents-section-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 6px;
+  }
+  .agents-section-title {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-3);
+  }
+  .agents-section-title.working {
+    color: var(--waiting, #eab308);
+  }
+  .agents-section-badge {
+    font-size: 10px;
+    line-height: 1.4;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text-3);
+  }
+  .agents-section-badge.working {
+    background: color-mix(in srgb, var(--waiting, #eab308) 14%, var(--panel-2));
+    border-color: color-mix(in srgb, var(--waiting, #eab308) 40%, var(--border));
+    color: var(--waiting, #eab308);
+  }
   .agents-bubbles {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 4px 2px 12px;
   }
 
   /* Details */

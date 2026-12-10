@@ -580,6 +580,17 @@
       (!activeModelSpec || activeModelSpec.effort_levels.length > 1),
   );
 
+  const runningSubagentsTotal = $derived.by(() => {
+    let n = 0;
+    for (const s of stream.subagents) {
+      if (!isLive(s.status)) continue;
+      const known = app.sessionById.get(s.id);
+      const st = known && !isLive(known.status) ? known.status : (known?.status ?? s.status);
+      if (st === 'working' || st === 'starting' || st === 'waiting') n++;
+    }
+    return n;
+  });
+
   const runningShellsTotal = $derived(
     stream.runningBackgroundShellsCount + stream.activeShellTools.length + (auxShellRunning ? 1 : 0),
   );
@@ -2165,12 +2176,12 @@
               <Paperclip size={14} />
             </button>
 
-            {#if stream.runningSubagentsCount > 0}
+            {#if runningSubagentsTotal > 0}
               <span
                 class="agents-running-note"
-                title="{stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'} running"
+                title="{runningSubagentsTotal} {runningSubagentsTotal === 1 ? 'agent' : 'agents'} running"
               >
-                {stream.runningSubagentsCount} {stream.runningSubagentsCount === 1 ? 'agent' : 'agents'}<span class="agents-running-suffix"> running</span>
+                {runningSubagentsTotal} {runningSubagentsTotal === 1 ? 'agent' : 'agents'}<span class="agents-running-suffix">&nbsp;running</span>
               </span>
             {/if}
 

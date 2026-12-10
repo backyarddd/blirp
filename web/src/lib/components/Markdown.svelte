@@ -1,9 +1,41 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { copyText } from '../manage';
   import { renderMarkdown } from '../markdown';
 
-  let { source, class: cls = '' }: { source: string; class?: string } = $props();
-  const html = $derived(renderMarkdown(source));
+  const STREAM_THROTTLE_MS = 90;
+
+  let {
+    source,
+    class: cls = '',
+    streaming = false,
+  }: { source: string; class?: string; streaming?: boolean } = $props();
+
+  let throttledSource = $state(untrack(() => source));
+  let lastRenderAt = 0;
+
+  $effect(() => {
+    const next = source;
+    if (!streaming) {
+      throttledSource = next;
+      lastRenderAt = 0;
+      return;
+    }
+    const now = Date.now();
+    const remaining = lastRenderAt === 0 ? 0 : STREAM_THROTTLE_MS - (now - lastRenderAt);
+    if (remaining <= 0) {
+      throttledSource = next;
+      lastRenderAt = now;
+      return;
+    }
+    const timer = setTimeout(() => {
+      throttledSource = next;
+      lastRenderAt = Date.now();
+    }, remaining);
+    return () => clearTimeout(timer);
+  });
+
+  const html = $derived(renderMarkdown(streaming ? throttledSource : source));
   let rootEl: HTMLDivElement | undefined = $state();
 
   $effect(() => {

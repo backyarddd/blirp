@@ -194,6 +194,8 @@ class AppState {
   /** Coarse clock (a tick per minute): time-based states (a silent remote session) follow it. */
   clock = $state(Date.now());
   #awakeSoonTimer: ReturnType<typeof setTimeout> | undefined;
+  #pendingSessionUpdates = new Map<string, Session>();
+  #sessionFlushTimer: ReturnType<typeof setTimeout> | undefined;
   /** A browser that was never asked for notification permission: offer it when the user is back. */
   #offerPermission = false;
   #watchingFocus = false;
@@ -434,6 +436,7 @@ class AppState {
 
   upsertSession(s: Session): void {
     if (this.#goneProjects.has(s.project_id)) return;
+    this.#pendingSessionUpdates.delete(s.id);
     const prev = this.sessionById.get(s.id);
     // A session started or ended somewhere: keep-awake follows within a status tick.
     if (!prev || isLiveOwned(prev) !== isLiveOwned(s)) this.#awakeSoon();
@@ -442,6 +445,60 @@ class AppState {
     if (prev) this.#maybeNotify(prev, s);
     // Answered somewhere else: it no longer waits for anyone.
     if (s.status === 'working' || s.status === 'starting') this.#seen(s.id);
+  }
+
+  #isLifecycleOrOrderChange(prev: Session, next: Session): boolean {
+    return (
+      prev.status !== next.status ||
+      prev.title !== next.title ||
+      prev.project_id !== next.project_id ||
+      prev.parent_session_id !== next.parent_session_id ||
+      prev.ended_at !== next.ended_at ||
+      prev.started_at !== next.started_at ||
+      prev.stopped_by_user !== next.stopped_by_user ||
+      prev.branch !== next.branch ||
+      prev.worktree !== next.worktree ||
+      prev.agent !== next.agent
+    );
+  }
+
+  #flushPendingSessionUpdates(): void {
+    if (this.#sessionFlushTimer !== undefined) {
+      clearTimeout(this.#sessionFlushTimer);
+      this.#sessionFlushTimer = undefined;
+    }
+    if (this.#pendingSessionUpdates.size === 0) return;
+    const batch = this.#pendingSessionUpdates;
+    this.#pendingSessionUpdates = new Map();
+    let anyActivityChanged = false;
+    const next = this.sessions.map((x) => {
+      const updated = batch.get(x.id);
+      if (!updated) return x;
+      if (x.last_activity_at > updated.last_activity_at) return x;
+      if (updated.last_activity_at !== x.last_activity_at) anyActivityChanged = true;
+      return updated;
+    });
+    if (anyActivityChanged) {
+      next.sort(sessionOrder(this.liveContext()));
+    }
+    this.sessions = next;
+  }
+
+  #handleWsSessionUpdated(s: Session): void {
+    if (this.#goneProjects.has(s.project_id)) return;
+    const prev = this.#pendingSessionUpdates.get(s.id) ?? this.sessionById.get(s.id);
+    if (!prev || this.#isLifecycleOrOrderChange(prev, s)) {
+      this.#pendingSessionUpdates.delete(s.id);
+      this.#flushPendingSessionUpdates();
+      this.upsertSession(s);
+      return;
+    }
+    this.#pendingSessionUpdates.set(s.id, s);
+    if (this.#sessionFlushTimer === undefined) {
+      this.#sessionFlushTimer = setTimeout(() => {
+        this.#flushPendingSessionUpdates();
+      }, 200);
+    }
   }
 
   /** A deleted session (here or on another client) leaves every list, with its subagents. */
@@ -828,6 +885,9 @@ class AppState {
     this.#stopped = true;
     this.#gen++;
     clearTimeout(this.#timer);
+    clearTimeout(this.#sessionFlushTimer);
+    this.#sessionFlushTimer = undefined;
+    this.#pendingSessionUpdates.clear();
     this.#ws?.close(1000);
     this.#ws = null;
   }
@@ -890,10 +950,14 @@ class AppState {
     if (!isServerEvent(msg)) return;
     switch (msg.type) {
       case 'session_created':
-      case 'session_updated':
+        this.#flushPendingSessionUpdates();
         this.upsertSession(msg.session);
         break;
+      case 'session_updated':
+        this.#handleWsSessionUpdated(msg.session);
+        break;
       case 'session_deleted':
+        this.#pendingSessionUpdates.delete(msg.session_id);
         this.removeSession(msg.session_id);
         break;
       case 'project_updated':

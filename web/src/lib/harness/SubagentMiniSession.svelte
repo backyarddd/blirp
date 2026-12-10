@@ -13,6 +13,7 @@
   import Markdown from '../components/Markdown.svelte';
   import { formatJsonHighlighted, highlightCode } from '../highlight';
   import { isLive } from '../status';
+  import { acquireSecondClock, getSecondNow } from './clock.svelte';
   import {
     HarnessStreamStore,
     extractCodeExecDetails,
@@ -47,10 +48,13 @@
   const subagentId = $derived(subagent.id);
   const knownSession = $derived(app.sessionById.get(subagentId) ?? null);
   let childStream = $state.raw<HarnessStreamStore | null>(null);
+  const MINI_FEED_INITIAL_CAP = 60;
+
   let latchedEndedAt = $state<number | null>(null);
   let lastLatchedId = untrack(() => subagent.id);
-  let now = $state(Date.now());
+  const fallbackNow = Date.now();
   let draft = $state('');
+  let showAllItems = $state(false);
   let feedEl: HTMLDivElement | undefined = $state();
   const expandedTools = new SvelteSet<string>();
 
@@ -75,13 +79,11 @@
       ),
   );
 
+  const now = $derived(running ? getSecondNow() : fallbackNow);
+
   $effect(() => {
     if (!running) return;
-    now = Date.now();
-    const id = setInterval(() => {
-      now = Date.now();
-    }, 1000);
-    return () => clearInterval(id);
+    return acquireSecondClock();
   });
 
   // Connect a live/historical mini-session stream whenever this bubble is expanded.
@@ -149,6 +151,13 @@
     if (sid !== lastLatchedId) {
       lastLatchedId = sid;
       latchedEndedAt = null;
+      showAllItems = false;
+    }
+  });
+
+  $effect(() => {
+    if (!expanded) {
+      showAllItems = false;
     }
   });
 
@@ -239,6 +248,26 @@
     return null;
   });
 
+  const visibleItems = $derived.by(() => {
+    const all = childStream?.items ?? [];
+    if (showAllItems || all.length <= MINI_FEED_INITIAL_CAP) return all;
+    return all.slice(all.length - MINI_FEED_INITIAL_CAP);
+  });
+
+  const hiddenItemCount = $derived.by(() => {
+    const all = childStream?.items ?? [];
+    return showAllItems ? 0 : Math.max(0, all.length - MINI_FEED_INITIAL_CAP);
+  });
+
+  const lastChildAssistantId = $derived.by(() => {
+    if (!childStream?.isStreamingAssistant) return null;
+    for (let i = visibleItems.length - 1; i >= 0; i--) {
+      const it = visibleItems[i];
+      if (it?.kind === 'assistant') return it.id;
+    }
+    return null;
+  });
+
   function toggleTool(id: string): void {
     if (expandedTools.has(id)) expandedTools.delete(id);
     else expandedTools.add(id);
@@ -257,6 +286,7 @@
 <article
   class="sub-bubble"
   class:running
+  class:previous={!running}
   class:failed
   class:stopped
   class:expanded
@@ -273,7 +303,7 @@
         {#if expanded}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
       </span>
       {#if running}
-        <span class="sub-dot pulse" title="Running" aria-hidden="true"></span>
+        <span class="sub-spinner" title="Running" aria-hidden="true"></span>
       {:else if failed}
         <span class="sub-glyph failed" title="Failed" aria-hidden="true">×</span>
       {:else if stopped}
@@ -328,9 +358,9 @@
     </div>
   </header>
 
-  {#if !expanded && subagent.summary}
+  {#if !expanded && (subagent.summary || subagent.error)}
     <button type="button" class="sub-collapsed-preview" onclick={ontoggle}>
-      <span class="ellipsis">{subagent.summary}</span>
+      <span class="ellipsis">{subagent.summary || subagent.error}</span>
     </button>
   {/if}
 
@@ -358,7 +388,16 @@
             </div>
           {/if}
         {:else}
-          {#each childStream.items as it (it.id)}
+          {#if hiddenItemCount > 0}
+            <button
+              type="button"
+              class="mini-show-earlier mono"
+              onclick={() => (showAllItems = true)}
+            >
+              Show {hiddenItemCount} earlier {hiddenItemCount === 1 ? 'item' : 'items'}
+            </button>
+          {/if}
+          {#each visibleItems as it (it.id)}
             {#if it.kind === 'user'}
               <div class="mini-msg orchestrator">
                 <div class="mini-msg-label mono">
@@ -428,7 +467,7 @@
                 <div class="mini-msg-label mono">
                   {roleLabel}{modelLabel ? ` · ${modelLabel}` : ''}
                 </div>
-                <div class="mini-msg-body"><Markdown source={it.text} /></div>
+                <div class="mini-msg-body"><Markdown source={it.text} streaming={it.id === lastChildAssistantId} /></div>
               </div>
             {:else if it.kind === 'error'}
               <div class="mini-err small">{it.message}</div>
@@ -470,8 +509,12 @@
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .sub-bubble.running {
-    border-color: color-mix(in srgb, var(--working) 42%, var(--border));
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--working) 12%, transparent);
+    border-color: color-mix(in srgb, var(--waiting, #eab308) 55%, var(--border));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--waiting, #eab308) 18%, transparent);
+  }
+  .sub-bubble.previous {
+    background: color-mix(in srgb, var(--bg) 92%, var(--panel));
+    border-color: color-mix(in srgb, var(--border) 78%, transparent);
   }
   .sub-bubble.failed {
     border-color: color-mix(in srgb, var(--failed) 42%, var(--border));
@@ -486,6 +529,18 @@
     gap: 6px;
     padding: 8px 8px 8px 10px;
     background: var(--panel-2);
+  }
+  .sub-bubble.running .sub-head {
+    background: color-mix(in srgb, var(--waiting, #eab308) 8%, var(--panel-2));
+  }
+  .sub-bubble.previous .sub-head {
+    background: color-mix(in srgb, var(--panel-2) 72%, var(--bg));
+    opacity: 0.86;
+    transition: opacity 0.14s ease;
+  }
+  .sub-bubble.previous:hover .sub-head,
+  .sub-bubble.previous.expanded .sub-head {
+    opacity: 1;
   }
   .sub-bubble.expanded .sub-head {
     border-bottom: 1px solid var(--border);
@@ -509,20 +564,31 @@
     flex: none;
     display: inline-flex;
   }
-  .sub-dot {
-    width: 7px;
-    height: 7px;
+  .sub-spinner {
+    width: 12px;
+    height: 12px;
     border-radius: 50%;
-    background: var(--working);
-    margin-top: 5px;
+    border: 2px solid color-mix(in srgb, var(--waiting, #eab308) 28%, transparent);
+    border-top-color: var(--waiting, #eab308);
+    animation: sub-spin 0.85s linear infinite;
+    margin-top: 2px;
     flex: none;
   }
-  .sub-dot.pulse {
-    animation: sub-pulse 1.5s ease-in-out infinite;
+  @keyframes sub-spin {
+    to { transform: rotate(360deg); }
   }
   @keyframes sub-pulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50% { opacity: 0.45; transform: scale(0.85); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .sub-spinner {
+      animation: none;
+      border-color: var(--waiting, #eab308);
+    }
+    .mini-tool-dot.running {
+      animation: none;
+    }
   }
   .sub-glyph {
     width: 13px;
@@ -650,6 +716,21 @@
   }
   .mini-loading {
     padding: 6px 2px;
+  }
+  .mini-show-earlier {
+    align-self: center;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel-2);
+    color: var(--text-2);
+    font-size: 11px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  .mini-show-earlier:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+    background: var(--panel);
   }
 
   .mini-msg {

@@ -434,6 +434,7 @@
   // Restore saved scroll position when returning from a child session once items render.
   let prevScrollSessionId: string | null = null;
   let restoredForSessionId: string | null = null;
+  let restoringScroll = $state(false);
   $effect(() => {
     const sid = session.id;
     const itemCount = entries.length;
@@ -453,6 +454,7 @@
     const saved = consumeScrollPos(sid);
     if (saved !== null) {
       pinnedToBottom = false;
+      restoringScroll = true;
       void tick().then(() => {
         requestAnimationFrame(() => {
           if (scrollEl && session.id === sid) {
@@ -461,6 +463,15 @@
             lastScrollHeight = scrollEl.scrollHeight;
             lastScrollTop = scrollEl.scrollTop;
           }
+          requestAnimationFrame(() => {
+            if (scrollEl && session.id === sid) {
+              scrollEl.scrollTop = saved;
+              lastClientHeight = scrollEl.clientHeight;
+              lastScrollHeight = scrollEl.scrollHeight;
+              lastScrollTop = scrollEl.scrollTop;
+            }
+            restoringScroll = false;
+          });
         });
       });
     }
@@ -851,7 +862,7 @@
 <svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
 
 <div class="stream-wrap" class:compact>
-  <div class="stream" bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
+  <div class="stream" class:restoring={restoringScroll} bind:this={scrollEl} onscroll={onScroll} role="log" aria-live="polite" aria-label="Execution stream">
     <div class="stream-inner" bind:this={innerEl}>
       {#if entries.length === 0}
         {#if isChildSession}
@@ -981,7 +992,7 @@
             </details>
           {:else}
           {@const segments = parseInlineImageTokens(u.text, u.attachments)}
-          <div class="user-prompt">
+          <div class="user-prompt" class:menu-open={rewindMenuId === u.id}>
             <div class="user-head">
               <span class="user-text">{#each segments as seg, segIdx (segIdx)}{#if seg.kind === 'text'}{seg.text}{:else if seg.path}<button type="button" class="inline-img-pill mono" title="Preview {seg.label} ({baseName(seg.path)})" onclick={() => void openInlineImage(seg.path!, `${seg.label} · ${baseName(seg.path!)}`)}>{seg.label}</button>{:else}<span class="inline-img-pill mono muted">{seg.label}</span>{/if}{/each}</span>
               {#if !isChildSession && app.control && !stream.readonly && u.turnSeq >= 0}
@@ -1076,7 +1087,7 @@
           {@const isStreaming = stream.isStreamingAssistant && asst.id === lastAssistantItemId}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="assistant-block" class:streaming={isStreaming} onclick={onAssistantClick}>
+          <div class="assistant-block" class:streaming={isStreaming} class:menu-open={rewindMenuId === asst.id} onclick={onAssistantClick}>
             {#if !isChildSession && app.control && !stream.readonly && asst.turnSeq >= 0}
               <div class="asst-tools">
                 <div class="rewind-anchor">
@@ -1140,7 +1151,7 @@
               </div>
             {/if}
             <div class="assistant-body">
-              <Markdown source={asst.text} />{#if isStreaming}<span class="stream-caret" aria-hidden="true"></span>{/if}
+              <Markdown source={asst.text} streaming={isStreaming} />{#if isStreaming}<span class="stream-caret" aria-hidden="true"></span>{/if}
             </div>
             {#if mediaRefs.length > 0}
               <div class="media-gallery">
@@ -2486,6 +2497,15 @@
   .tool-group {
     display: grid;
     gap: 2px;
+  }
+  .stream:not(.restoring) .user-prompt:not(.menu-open):not(:nth-last-child(-n+10)),
+  .stream:not(.restoring) .assistant-block:not(.streaming):not(.menu-open):not(:nth-last-child(-n+10)),
+  .stream:not(.restoring) .tool-group:not(:nth-last-child(-n+10)),
+  .stream:not(.restoring) .thinking-block:not(.live):not(:nth-last-child(-n+10)),
+  .stream:not(.restoring) .diff-card:not(:nth-last-child(-n+10)),
+  .stream:not(.restoring) .subagent-notice:not(:nth-last-child(-n+10)) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 72px;
   }
   .tool-row {
     width: 100%;

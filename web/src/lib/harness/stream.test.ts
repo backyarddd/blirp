@@ -2997,4 +2997,67 @@ describe('usage quota helpers', () => {
       (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
     }
   });
+
+  it('keeps items and auditLog references stable on usage_updated and unchanged subagent progress ticks', async () => {
+    const sess = makeSession({ id: 'sess-stable-refs' });
+    const store = new HarnessStreamStore(sess);
+    store.connect();
+    await Promise.resolve();
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+    ws.open();
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'subagent_spawned',
+        child_session_id: 'sub-1',
+        role: 'Worker',
+        status: 'working',
+        tokens_used: 100,
+        tool_uses: 1,
+      }),
+    });
+
+    const itemsBefore = store.items;
+    const auditBefore = store.auditLog;
+
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1001, {
+        type: 'usage_updated',
+        turn_id: 't1',
+        tokens_in: 500,
+        tokens_out: 120,
+        cache_read: 50,
+        cache_write: 10,
+        context_used: 680,
+        context_limit: 200000,
+        cost_usd: 0.01,
+      }),
+    });
+
+    expect(store.tokensIn).toBe(500);
+    expect(store.items).toBe(itemsBefore);
+    expect(store.auditLog).toBe(auditBefore);
+
+    // Progress tick with same role/status updates subagents metadata without cloning items.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1002, {
+        type: 'subagent_spawned',
+        child_session_id: 'sub-1',
+        role: 'Worker',
+        status: 'working',
+        tokens_used: 250,
+        tool_uses: 3,
+      }),
+    });
+
+    expect(store.subagents[0]?.tokensUsed).toBe(250);
+    expect(store.subagents[0]?.toolUses).toBe(3);
+    expect(store.items).toBe(itemsBefore);
+    expect(store.auditLog).toBe(auditBefore);
+
+    store.dispose();
+  });
 });

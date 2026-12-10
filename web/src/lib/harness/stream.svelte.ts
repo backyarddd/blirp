@@ -820,7 +820,8 @@ export class HarnessStreamStore {
     return undefined;
   }
 
-  #finalizeOpenThinking(items: StreamItem[], ts: number, turnId?: string): void {
+  #finalizeOpenThinking(items: StreamItem[], ts: number, turnId?: string): boolean {
+    let changed = false;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (
@@ -834,8 +835,10 @@ export class HarnessStreamStore {
           done: true,
           durationMs: Math.max(0, ts - it.ts),
         };
+        changed = true;
       }
     }
+    return changed;
   }
 
   #turnSeqFor(turnId: string, authoritativeSeq?: number | null): number {
@@ -1398,20 +1401,28 @@ export class HarnessStreamStore {
     if (entries.length === 0) return;
     const items = [...this.items];
     const audit = [...this.auditLog];
+    let itemsChanged = false;
+    let auditChanged = false;
     let diffsChanged = false;
     let subagentsChanged = false;
 
     for (const entry of entries) {
       const res = this.#reduceEvent(entry, items, audit, false);
+      if (res.itemsChanged) itemsChanged = true;
+      if (res.auditChanged) auditChanged = true;
       if (res.diffChanged) diffsChanged = true;
       if (res.subagentChanged) subagentsChanged = true;
     }
 
-    this.items = items;
-    if (this.clearedBeforeIndex > items.length) {
-      this.clearedBeforeIndex = 0;
+    if (itemsChanged) {
+      this.items = items;
+      if (this.clearedBeforeIndex > items.length) {
+        this.clearedBeforeIndex = 0;
+      }
     }
-    this.auditLog = audit;
+    if (auditChanged) {
+      this.auditLog = audit;
+    }
     if (diffsChanged) this.liveDiffs = [...this.#diffByPath.values()];
     if (subagentsChanged) this.subagents = [...this.#subagentById.values()];
   }
@@ -1421,10 +1432,12 @@ export class HarnessStreamStore {
     items: StreamItem[],
     audit: AuditEntry[],
     replayingSnapshot: boolean,
-  ): { diffChanged: boolean; subagentChanged: boolean } {
+  ): { itemsChanged: boolean; auditChanged: boolean; diffChanged: boolean; subagentChanged: boolean } {
     const ev: HarnessEvent = entry.event;
     const seq = entry.seq;
     const ts = entry.ts;
+    let itemsChanged = false;
+    let auditChanged = false;
     let diffChanged = false;
     let subagentChanged = false;
 
@@ -1458,6 +1471,7 @@ export class HarnessStreamStore {
         } else {
           items.push(authoritative);
         }
+        itemsChanged = true;
         if (
           !replayingSnapshot &&
           !this.#sawQueueUpdated &&
@@ -1476,7 +1490,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'turn_started': {
-        this.#finalizeOpenThinking(items, ts);
+        if (this.#finalizeOpenThinking(items, ts)) itemsChanged = true;
         this.#turnSeqFor(ev.turn_id);
         this.activeTurnId = ev.turn_id;
         this.turnStartedAt = ts;
@@ -1506,6 +1520,7 @@ export class HarnessStreamStore {
             durationMs: null,
           });
         }
+        itemsChanged = true;
         break;
       }
       case 'thinking_done': {
@@ -1513,6 +1528,7 @@ export class HarnessStreamStore {
           const it = items[i];
           if (it && it.kind === 'thinking' && it.turnId === ev.turn_id && !it.done) {
             items[i] = { ...it, done: true, durationMs: ev.duration_ms };
+            itemsChanged = true;
             break;
           }
         }
@@ -1534,6 +1550,7 @@ export class HarnessStreamStore {
             text: ev.text,
           });
         }
+        itemsChanged = true;
         break;
       }
       case 'tool_call_started': {
@@ -1551,6 +1568,7 @@ export class HarnessStreamStore {
               ...cur,
               inputPreview: nextInputPreview,
             };
+            itemsChanged = true;
           }
           const aIdx = this.#auditIndexByCall.get(ev.call_id);
           if (aIdx !== undefined) {
@@ -1562,6 +1580,7 @@ export class HarnessStreamStore {
                   ...curAudit,
                   detail: nextDetail,
                 };
+                auditChanged = true;
               }
             }
           }
@@ -1620,6 +1639,8 @@ export class HarnessStreamStore {
           category: ev.category,
           callId: ev.call_id,
         });
+        itemsChanged = true;
+        auditChanged = true;
         break;
       }
       case 'tool_output_delta': {
@@ -1632,6 +1653,7 @@ export class HarnessStreamStore {
               output: cur.output + ev.chunk,
               stderr: ev.stream === 'stderr' ? cur.stderr + ev.chunk : cur.stderr,
             };
+            itemsChanged = true;
           }
         }
         break;
@@ -1660,6 +1682,7 @@ export class HarnessStreamStore {
           lines_removed: ev.lines_removed,
           hunks: ev.hunks,
         });
+        itemsChanged = true;
         diffChanged = true;
         break;
       }
@@ -1675,6 +1698,7 @@ export class HarnessStreamStore {
               summary: ev.summary,
               finished: true,
             };
+            itemsChanged = true;
           }
         }
         const aIdx = this.#auditIndexByCall.get(ev.call_id);
@@ -1687,6 +1711,7 @@ export class HarnessStreamStore {
               durationMs: ev.duration_ms,
               detail: ev.summary || cur.detail,
             };
+            auditChanged = true;
           }
         }
         const existingSub = this.#findSubagentByCallId(ev.call_id);
@@ -1736,6 +1761,7 @@ export class HarnessStreamStore {
           ok: null,
           durationMs: null,
         });
+        auditChanged = true;
         break;
       }
       case 'approval_resolved': {
@@ -1754,6 +1780,7 @@ export class HarnessStreamStore {
           ok: ev.decision !== 'deny',
           durationMs: null,
         });
+        auditChanged = true;
         break;
       }
       case 'usage_updated': {
@@ -1787,6 +1814,7 @@ export class HarnessStreamStore {
               });
               if (pIdx !== -1) {
                 items.splice(pIdx, 1);
+                itemsChanged = true;
               }
             }
           }
@@ -1887,11 +1915,15 @@ export class HarnessStreamStore {
         const existingIdx = this.#subagentItemIndexBySession.get(ev.child_session_id);
         const curItem = existingIdx !== undefined ? items[existingIdx] : undefined;
         if (existingIdx !== undefined && curItem && curItem.kind === 'subagent') {
-          items[existingIdx] = {
-            ...curItem,
-            role: itemRole || curItem.role,
-            status: ev.status,
-          };
+          const nextRole = itemRole || curItem.role;
+          if (nextRole !== curItem.role || ev.status !== curItem.status) {
+            items[existingIdx] = {
+              ...curItem,
+              role: nextRole,
+              status: ev.status,
+            };
+            itemsChanged = true;
+          }
         } else {
           this.#subagentItemIndexBySession.set(ev.child_session_id, items.length);
           items.push({
@@ -1902,6 +1934,7 @@ export class HarnessStreamStore {
             role: itemRole,
             status: ev.status,
           });
+          itemsChanged = true;
         }
 
         this.#subagentById.set(ev.child_session_id, {
@@ -1952,6 +1985,7 @@ export class HarnessStreamStore {
           ok: !ev.blocked,
           durationMs: ev.duration_ms,
         });
+        auditChanged = true;
         break;
       }
       case 'model_switched': {
@@ -1977,6 +2011,8 @@ export class HarnessStreamStore {
           ok: true,
           durationMs: null,
         });
+        itemsChanged = true;
+        auditChanged = true;
         break;
       }
       case 'permission_mode_changed': {
@@ -1990,6 +2026,7 @@ export class HarnessStreamStore {
           ok: true,
           durationMs: null,
         });
+        auditChanged = true;
         break;
       }
       case 'effort_changed': {
@@ -2009,6 +2046,7 @@ export class HarnessStreamStore {
           ok: true,
           durationMs: null,
         });
+        auditChanged = true;
         break;
       }
       case 'compacted': {
@@ -2021,6 +2059,7 @@ export class HarnessStreamStore {
           afterTokens: ev.after_tokens,
           summaryPreview: ev.summary_preview,
         });
+        itemsChanged = true;
         break;
       }
       case 'turn_rewound': {
@@ -2077,6 +2116,8 @@ export class HarnessStreamStore {
           ok: true,
           durationMs: null,
         });
+        itemsChanged = true;
+        auditChanged = true;
         if (!replayingSnapshot) {
           this.activeTurnId = null;
           this.turnStartedAt = null;
@@ -2085,7 +2126,7 @@ export class HarnessStreamStore {
         break;
       }
       case 'turn_finished': {
-        this.#finalizeOpenThinking(items, ts);
+        if (this.#finalizeOpenThinking(items, ts)) itemsChanged = true;
         this.activeTurnId = null;
         this.turnStartedAt = null;
         if (!replayingSnapshot && isSubagent(this.session)) {
@@ -2127,11 +2168,13 @@ export class HarnessStreamStore {
           ok: false,
           durationMs: null,
         });
+        itemsChanged = true;
+        auditChanged = true;
         break;
       }
     }
 
-    return { diffChanged, subagentChanged };
+    return { itemsChanged, auditChanged, diffChanged, subagentChanged };
   }
 
   #send(msg: HarnessClientMessage): boolean {
