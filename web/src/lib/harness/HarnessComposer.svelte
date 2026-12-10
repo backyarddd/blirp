@@ -69,6 +69,7 @@
   import RewindPopup from './RewindPopup.svelte';
   import ShellsPopup from './ShellsPopup.svelte';
   import StatusPopup from './StatusPopup.svelte';
+  import { computeSuggestionTarget } from './suggest';
   import {
     EFFORT_ORDER,
     PERMISSION_ORDER,
@@ -307,6 +308,64 @@
   const live = $derived(isLive(stream.status));
   const disabled = $derived(!app.control || stream.readonly || !live);
 
+  let ghostSuggestion = $state<string | null>(null);
+  let dismissedSuggestionKey = $state<string | null>(null);
+
+  const suggestionTarget = $derived.by(() => {
+    if (
+      isChildSession ||
+      !app.control ||
+      stream.readonly ||
+      !live ||
+      stream.isWorking ||
+      stream.items.length === 0
+    ) {
+      return null;
+    }
+    return computeSuggestionTarget(session.id, stream.items);
+  });
+  const suggestionKey = $derived(suggestionTarget?.key ?? null);
+
+  $effect(() => {
+    const key = suggestionKey;
+    const sid = session.id;
+    const lastSeq = suggestionTarget?.lastSeq;
+    ghostSuggestion = null;
+    if (!key || key === dismissedSuggestionKey) {
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      void api.sessions
+        .suggestPrompt(sid, lastSeq !== undefined ? { last_seq: lastSeq } : {}, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            ghostSuggestion = res.suggestion ?? null;
+          }
+        })
+        .catch(() => {
+          // Silently ignore aborts or network errors for background ghost suggestions.
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  });
+
+  function acceptGhostSuggestion(): void {
+    if (!ghostSuggestion || disabled) return;
+    const text = ghostSuggestion;
+    ghostSuggestion = null;
+    draft = text;
+    caretPos = text.length;
+    draftStore.saveText(session.id, draft);
+    requestAnimationFrame(() => {
+      textareaEl?.focus();
+      textareaEl?.setSelectionRange(text.length, text.length);
+    });
+  }
+
   $effect(() => usageStore.subscribe());
 
   const activeModelId = $derived(stream.modelId || session.model_id || '');
@@ -410,6 +469,8 @@
     slashQuery !== null ? matchCommands(allCommands, slashQuery) : [],
   );
 
+
+
   $effect(() => {
     void slashQuery;
     cmdIndex = 0;
@@ -432,6 +493,19 @@
     if (mentionDismissedAt === start) return null;
     return { start, end: pos, query: m[2] ?? '' };
   });
+
+  const showGhost = $derived(
+    Boolean(
+      ghostSuggestion &&
+        draft.length === 0 &&
+        attachments.length === 0 &&
+        !disabled &&
+        !stream.isWorking &&
+        !activePopup &&
+        matchingCommands.length === 0 &&
+        !(mentionMatch && mentionItems.length > 0),
+    ),
+  );
 
   $effect(() => {
     const match = mentionMatch;
@@ -1177,6 +1251,23 @@
         e.preventDefault();
         const picked = matchingCommands[cmdIndex];
         if (picked) executePickedCommand(picked);
+        return;
+      }
+    }
+
+    if (showGhost && ghostSuggestion && !e.isComposing) {
+      if (
+        (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) ||
+        (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey)
+      ) {
+        e.preventDefault();
+        acceptGhostSuggestion();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dismissedSuggestionKey = suggestionKey;
+        ghostSuggestion = null;
         return;
       }
     }
@@ -2062,20 +2153,35 @@
           </div>
         {/if}
 
-        <textarea
-          bind:this={textareaEl}
-          class="prompt-input"
-          rows="1"
-          bind:value={draft}
-          {disabled}
-          placeholder="Ask anything, @ to mention files, or / for commands…"
-          aria-label="Prompt input"
-          oninput={syncCaret}
-          onclick={syncCaret}
-          onkeyup={syncCaret}
-          onkeydown={onKeydown}
-          onpaste={onPaste}
-        ></textarea>
+        <div class="prompt-input-wrap">
+          <textarea
+            bind:this={textareaEl}
+            class="prompt-input"
+            rows="1"
+            bind:value={draft}
+            {disabled}
+            placeholder={showGhost ? '' : 'Ask anything, @ to mention files, or / for commands…'}
+            aria-label="Prompt input"
+            oninput={syncCaret}
+            onclick={syncCaret}
+            onkeyup={syncCaret}
+            onkeydown={onKeydown}
+            onpaste={onPaste}
+          ></textarea>
+          {#if showGhost && ghostSuggestion}
+            <div class="ghost-overlay" aria-hidden="true">
+              <span class="ghost-text">{ghostSuggestion}</span>
+              <button
+                type="button"
+                class="ghost-tab-chip mono"
+                tabindex="-1"
+                onclick={acceptGhostSuggestion}
+              >
+                Tab
+              </button>
+            </div>
+          {/if}
+        </div>
 
         <div class="composer-bar">
           <div class="bar-left">
@@ -2657,6 +2763,12 @@
     color: #fff;
   }
 
+  .prompt-input-wrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+
   .prompt-input {
     width: 100%;
     min-width: 0;
@@ -2673,6 +2785,49 @@
   }
   .prompt-input::placeholder {
     color: var(--text-3);
+  }
+
+  .ghost-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 2px 2px 6px;
+    pointer-events: none;
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 1.5;
+    overflow: hidden;
+  }
+
+  .ghost-text {
+    color: var(--text-3);
+    opacity: 0.65;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .ghost-tab-chip {
+    pointer-events: auto;
+    flex: 0 0 auto;
+    align-self: center;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid var(--hairline-strong, var(--hairline));
+    background: var(--surface-2, transparent);
+    color: var(--text-3);
+    font-size: 10px;
+    line-height: 16px;
+    cursor: pointer;
+    opacity: 0.85;
+  }
+  .ghost-tab-chip:hover {
+    color: var(--text);
+    border-color: var(--text-3);
+    opacity: 1;
   }
 
   .composer-bar {
@@ -3230,6 +3385,10 @@
     font-size: 13px;
     min-height: 24px;
     max-height: 120px;
+    padding: 1px 2px 4px;
+  }
+  .composer-shell.compact .ghost-overlay {
+    font-size: 13px;
     padding: 1px 2px 4px;
   }
   .composer-shell.compact .composer-bar {

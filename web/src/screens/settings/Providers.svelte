@@ -981,6 +981,26 @@
               />
               <span>Enable Code Mode by default for new sessions (persistent JS REPL tool batching)</span>
             </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                disabled={!app.admin || savingDefaults}
+                checked={settings.config.harness.prompt_suggestions ?? true}
+                onchange={async (e) => {
+                  const el = e.currentTarget;
+                  const on = el.checked;
+                  if (
+                    !(await saveConfig(
+                      (c) => ({ ...c, harness: { ...c.harness, prompt_suggestions: on } }),
+                      'Prompt suggestions preference saved',
+                    ))
+                  ) {
+                    el.checked = settings.config.harness.prompt_suggestions ?? true;
+                  }
+                }}
+              />
+              <span>Suggest likely next replies as dim ghost text in the empty composer (Tab to accept)</span>
+            </label>
           </div>
 
           <div class="rules-box">

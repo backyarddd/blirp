@@ -363,6 +363,9 @@ pub struct HarnessConfig {
     /// Enable Code Mode (JS REPL tool batching) by default for new sessions.
     #[serde(default)]
     pub code_mode: bool,
+    /// Suggest a likely next user reply as dim ghost text in the empty composer after a turn finishes.
+    #[serde(default = "default_true")]
+    pub prompt_suggestions: bool,
     /// Refresh the `models.dev` catalog cache in the background (at most daily).
     pub refresh_catalog: bool,
     /// Apply blirp's built-in harness rules (clear, concise, natural human tone
@@ -411,6 +414,7 @@ impl Default for HarnessConfig {
             max_subagents: 4,
             verbose_stream: true,
             code_mode: false,
+            prompt_suggestions: true,
             refresh_catalog: true,
             apply_default_rules: true,
             custom_rules: None,
@@ -1107,6 +1111,7 @@ relay = "disabled"
     #[test]
     fn harness_extended_fields_roundtrip_and_validate() {
         let def = Config::default();
+        assert!(def.harness.prompt_suggestions);
         assert!(def.harness.apply_default_rules);
         assert_eq!(def.harness.custom_rules, None);
         assert!(def.harness.allow_rules.is_empty());
@@ -1122,6 +1127,7 @@ relay = "disabled"
 
         let raw = r#"
 [harness]
+prompt_suggestions = false
 apply_default_rules = false
 custom_rules = "Keep updates brief and always verify with tests."
 allow_rules = ["bash:cargo test*"]
@@ -1149,6 +1155,7 @@ permission_mode = "plan"
 worktree = true
 "#;
         let parsed = parse(raw).unwrap();
+        assert!(!parsed.harness.prompt_suggestions);
         assert!(!parsed.harness.apply_default_rules);
         assert_eq!(
             parsed.harness.custom_rules.as_deref(),

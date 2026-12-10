@@ -2909,6 +2909,23 @@ pub struct CrossModelReviewResponse {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestPromptRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct SuggestPromptResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggestion: Option<String>,
+    /// `"llm"`, `"heuristic"`, `"cached"`, or `"disabled"`.
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MentionItem {
     pub kind: String,
@@ -3214,7 +3231,7 @@ mod tests {
             GitBranchesResponse, GitPrMergeStrategy, GitPrMergeRequest, GitPrMergeResponse,
             GitPrLogsResponse, GitPrReviewComment, GitPrCommentsResponse, GitPrWatchRequest, GitPrWatchStatus,
             GitHubIssue, GitHubIssuesResponse,
-            CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,
+            CrossModelReviewRequest, CrossModelReviewResponse, SuggestPromptRequest, SuggestPromptResponse, MentionItem, CustomCommandItem,
             ProviderUsageSummary, QuotaWindow, ProviderQuota, UsageSummary, AttentionItem,
             AutomationRunStatus, Automation, AutomationRun, CreateAutomation, PatchAutomation,
             TriggerAutomationResponse, RotateWebhookSecretResponse,

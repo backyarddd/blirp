@@ -435,6 +435,63 @@ impl Store {
         Ok(out)
     }
 
+    /// Highest persisted harness event `seq` for `session_id`, if any.
+    pub fn latest_harness_seq(&self, session_id: &str) -> Result<Option<i64>> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT MAX(seq) FROM harness_events WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// Load the last `limit` persisted live harness events for `session_id` ordered by `seq ASC`.
+    pub fn list_harness_events_tail(
+        &self,
+        session_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SequencedHarnessEvent>> {
+        let cap = limit.clamp(1, 2000);
+        let rows: Vec<(i64, i64, String)> = self.read(|c| {
+            all(
+                c,
+                "SELECT seq, ts, event_json
+                   FROM (
+                     SELECT seq, ts, event_json
+                       FROM harness_events
+                      WHERE session_id = ?1
+                      ORDER BY seq DESC
+                      LIMIT ?2
+                   )
+                  ORDER BY seq ASC",
+                params![session_id, cap],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, ts, event_json) in rows {
+            match serde_json::from_str::<HarnessEvent>(&event_json) {
+                Ok(event) => out.push(SequencedHarnessEvent {
+                    session_id: session_id.to_string(),
+                    seq,
+                    ts,
+                    event,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        session_id,
+                        seq,
+                        error = %err,
+                        "skipping corrupt harness_events row"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Delete all persisted live harness events for `session_id`.
     pub fn delete_harness_events(&self, session_id: &str) -> Result<()> {
         self.write(|tx| {

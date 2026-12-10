@@ -1522,6 +1522,14 @@ export type CrossModelReviewRequest = { provider_id: string | null, model_id: st
 
 export type CrossModelReviewResponse = { child_session_id: string, provider_id: string, model_id: string, summary: string, };
 
+export type SuggestPromptRequest = { last_seq?: number, };
+
+export type SuggestPromptResponse = { suggestion?: string, 
+/**
+ * `"llm"`, `"heuristic"`, `"cached"`, or `"disabled"`.
+ */
+source: string, };
+
 export type MentionItem = { kind: string, label: string, value: string, detail: string | null, };
 
 export type CustomCommandItem = { name: string, description: string, source: string, prompt: string, };
@@ -1610,6 +1618,10 @@ verbose_stream: boolean,
  * Enable Code Mode (JS REPL tool batching) by default for new sessions.
  */
 code_mode: boolean, 
+/**
+ * Suggest a likely next user reply as dim ghost text in the empty composer after a turn finishes.
+ */
+prompt_suggestions: boolean, 
 /**
  * Refresh the `models.dev` catalog cache in the background (at most daily).
  */

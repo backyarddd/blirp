@@ -97,6 +97,8 @@ import type {
   SetProviderSecret,
   SettingsPatch,
   SettingsView,
+  SuggestPromptRequest,
+  SuggestPromptResponse,
   Suggestion,
   SuggestionStatus,
   SummarizerPick,
@@ -175,12 +177,18 @@ async function errorFrom(res: Response): Promise<ApiError> {
   return new ApiError(res.status, `http_${res.status}`, message);
 }
 
-export async function request<T>(method: Method, path: string, body?: unknown, query?: Query): Promise<T> {
+export async function request<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  query?: Query,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   // Local pages carry the runtime token; portal pages rely on their same-origin device cookie.
   const token = authToken();
   if (token !== null) headers.Authorization = `Bearer ${token}`;
-  const init: RequestInit = { method, credentials: 'same-origin', headers };
+  const init: RequestInit = { method, credentials: 'same-origin', headers, ...(signal ? { signal } : {}) };
   if (body instanceof Blob) {
     // File uploads go as the raw bytes.
     headers['Content-Type'] = 'application/octet-stream';
@@ -456,6 +464,13 @@ export const api = {
         model_id: body.model_id ?? null,
         prompt: body.prompt ?? null,
       }),
+    /** Predict a likely next user reply as ghost text in the empty composer. */
+    suggestPrompt: (
+      id: string,
+      body: SuggestPromptRequest = {},
+      signal?: AbortSignal,
+    ): Promise<SuggestPromptResponse> =>
+      request<SuggestPromptResponse>('POST', `${s(id)}/suggest-prompt`, body, undefined, signal),
     /** Current git working-tree status for the session's workspace. */
     gitStatus: (id: string): Promise<GitStatus> =>
       request<GitStatus>('GET', `${s(id)}/git/status`),
