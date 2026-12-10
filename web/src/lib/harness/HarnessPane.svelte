@@ -617,6 +617,10 @@
     pointer-events: none;
   }
   .stream-col {
+    --harness-content-max-w: 1120px;
+    --harness-content-margin: 0 auto 0 0;
+    --harness-pad-left: 28px;
+    --harness-pad-right: 20px;
     flex: 1;
     min-width: 0;
     min-height: 0;

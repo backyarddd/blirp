@@ -37,7 +37,12 @@
   import MediaCard from './MediaCard.svelte';
   import type { LightboxItem } from './MediaLightbox.svelte';
   import QuestionPopup from './QuestionPopup.svelte';
-  import { extractAssistantQuestions, type InteractiveQuestion } from './questions';
+  import {
+    extractAssistantQuestions,
+    extractToolCallQuestions,
+    isAskQuestionToolName,
+    type InteractiveQuestion,
+  } from './questions';
   import { consumeScrollPos, saveScrollPos } from './nav.svelte';
   import SubagentBlock from './SubagentBlock.svelte';
   import {
@@ -646,31 +651,51 @@
     return map;
   });
 
-  const lastAssistantForQuestions = $derived.by(() => {
-    if (!isLive(stream.status) || stream.isWorking || !app.control || stream.readonly) {
-      return null;
-    }
-    for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
-      const it = stream.visibleItems[i];
-      if (!it) continue;
-      if (it.kind === 'user') return null;
-      if (it.kind === 'assistant' && it.text.trim().length > 0) {
-        return it;
+  const detectedQuestionTurn = $derived.by(
+    (): { itemId: string; questions: InteractiveQuestion[] } | null => {
+      if (isChildSession || !isLive(stream.status) || stream.isWorking || !app.control || stream.readonly) {
+        return null;
       }
-    }
-    return null;
-  });
-  const detectedQuestions = $derived(
-    lastAssistantForQuestions ? extractAssistantQuestions(lastAssistantForQuestions.text) : [],
+      let lastAssistant: Extract<StreamItem, { kind: 'assistant' }> | null = null;
+      let pendingAskTool: Extract<StreamItem, { kind: 'tool' }> | null = null;
+      let sawOtherToolAfter = false;
+
+      for (let i = stream.visibleItems.length - 1; i >= 0; i--) {
+        const it = stream.visibleItems[i];
+        if (!it) continue;
+        if (it.kind === 'user') break;
+        if (it.kind === 'assistant' && !lastAssistant && it.text.trim().length > 0) {
+          lastAssistant = it;
+        } else if (it.kind === 'tool') {
+          if (!pendingAskTool && !sawOtherToolAfter && isAskQuestionToolName(it.name) && !it.finished) {
+            pendingAskTool = it;
+          } else if (!pendingAskTool) {
+            sawOtherToolAfter = true;
+          }
+        }
+      }
+
+      if (pendingAskTool) {
+        const fromTool = extractToolCallQuestions(pendingAskTool.inputPreview);
+        if (fromTool.length > 0) {
+          return { itemId: pendingAskTool.id, questions: fromTool };
+        }
+      }
+      if (lastAssistant) {
+        const fromText = extractAssistantQuestions(lastAssistant.text);
+        if (fromText.length > 0) {
+          return { itemId: lastAssistant.id, questions: fromText };
+        }
+      }
+      return null;
+    },
   );
   const hasAskUserApproval = $derived(
     stream.pendingApprovals.some((a) => a.tool === 'ask_user'),
   );
   const showDetectedQuestions = $derived(
-    !isChildSession &&
-      lastAssistantForQuestions !== null &&
-      detectedQuestions.length > 0 &&
-      dismissedQuestionItemId !== lastAssistantForQuestions.id &&
+    detectedQuestionTurn !== null &&
+      dismissedQuestionItemId !== detectedQuestionTurn.itemId &&
       !hasAskUserApproval,
   );
 
@@ -1425,10 +1450,10 @@
           </div>
         {/if}
       {/each}
-      {#if showDetectedQuestions && lastAssistantForQuestions}
-        {@const itemId = lastAssistantForQuestions.id}
+      {#if showDetectedQuestions && detectedQuestionTurn}
+        {@const itemId = detectedQuestionTurn.itemId}
         <QuestionPopup
-          questions={detectedQuestions}
+          questions={detectedQuestionTurn.questions}
           resetKey={itemId}
           title="Quick reply"
           subtitle="Select options to answer the agent"
@@ -1461,14 +1486,14 @@
     min-height: 0;
     overflow: auto;
     overflow-anchor: none;
-    padding: 20px 20px 24px;
+    padding: 20px var(--harness-pad-right, 20px) 24px var(--harness-pad-left, 28px);
     display: flex;
     flex-direction: column;
   }
   .stream-inner {
     width: 100%;
-    max-width: 880px;
-    margin: 0 auto;
+    max-width: var(--harness-content-max-w, 1120px);
+    margin: var(--harness-content-margin, 0 auto 0 0);
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -2455,14 +2480,14 @@
     flex: none;
     border-top: 1px solid var(--border);
     background: var(--bg);
-    padding: 10px 20px;
+    padding: 10px var(--harness-pad-right, 20px) 10px var(--harness-pad-left, 28px);
     max-height: 45%;
     overflow: auto;
   }
   .approvals-inner {
     width: 100%;
-    max-width: 880px;
-    margin: 0 auto;
+    max-width: var(--harness-content-max-w, 1120px);
+    margin: var(--harness-content-margin, 0 auto 0 0);
     display: grid;
     gap: 8px;
   }

@@ -2225,14 +2225,14 @@
   .composer-shell {
     flex: none;
     background: var(--bg);
-    padding: 0 20px 14px;
+    padding: 0 var(--harness-pad-right, 20px) 14px var(--harness-pad-left, 28px);
     display: flex;
     flex-direction: column;
   }
   .composer-inner {
     width: 100%;
-    max-width: 880px;
-    margin: 0 auto;
+    max-width: var(--harness-content-max-w, 1120px);
+    margin: var(--harness-content-margin, 0 auto 0 0);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -3267,13 +3267,13 @@
     font-size: 11.5px;
   }
 
-  @container composer (max-width: 860px) {
+  @container composer (max-width: 960px) {
     .agents-running-suffix {
       display: none;
     }
   }
 
-  @container composer (max-width: 740px) {
+  @container composer (max-width: 900px) {
     .ctx-track {
       width: 24px;
     }

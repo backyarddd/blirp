@@ -130,7 +130,7 @@
 <style>
   .plan-dock {
     flex: none;
-    padding: 6px 20px 0;
+    padding: 6px var(--harness-pad-right, 20px) 0 var(--harness-pad-left, 28px);
     background: var(--bg);
   }
 
@@ -140,8 +140,8 @@
 
   .plan-dock-inner {
     width: 100%;
-    max-width: 880px;
-    margin: 0 auto;
+    max-width: var(--harness-content-max-w, 1120px);
+    margin: var(--harness-content-margin, 0 auto 0 0);
   }
 
   .plan-box {
@@ -344,6 +344,12 @@
     50% {
       transform: scale(0.82);
       opacity: 0.6;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .plan-dock {
+      padding: 4px 10px 0;
     }
   }
 </style>

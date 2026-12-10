@@ -75,8 +75,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function normalizeJsonOption(raw: unknown): InteractiveQuestionOption | null {
+function normalizeJsonOption(raw: unknown, splitStringOption = false): InteractiveQuestionOption | null {
   if (typeof raw === 'string') {
+    if (splitStringOption) {
+      return parseOptionText(raw, undefined);
+    }
     const label = raw.trim();
     return label ? { label, description: null } : null;
   }
@@ -88,7 +91,7 @@ function normalizeJsonOption(raw: unknown): InteractiveQuestionOption | null {
   return { label, description };
 }
 
-function normalizeJsonQuestion(raw: unknown): InteractiveQuestion | null {
+function normalizeJsonQuestion(raw: unknown, splitStringOption = false): InteractiveQuestion | null {
   const obj = asRecord(raw);
   if (!obj) return null;
   const question = typeof obj.question === 'string' ? obj.question.trim() : '';
@@ -97,7 +100,7 @@ function normalizeJsonQuestion(raw: unknown): InteractiveQuestion | null {
 
   const options: InteractiveQuestionOption[] = [];
   for (const item of obj.options) {
-    const opt = normalizeJsonOption(item);
+    const opt = normalizeJsonOption(item, splitStringOption);
     if (opt) options.push(opt);
   }
   if (options.length < 2) return null;
@@ -142,6 +145,46 @@ function extractFromJsonBlocks(blocks: readonly FencedBlock[]): InteractiveQuest
   return out;
 }
 
+export function isAskQuestionToolName(name: string): boolean {
+  const norm = name.trim().toLowerCase();
+  return (
+    norm === 'ask_question' ||
+    norm === 'ask_user' ||
+    norm === 'askuserquestion' ||
+    norm.endsWith(':ask_question') ||
+    norm.endsWith(':ask_user') ||
+    norm.endsWith('_ask_question') ||
+    norm.endsWith('_ask_user')
+  );
+}
+
+export function extractToolCallQuestions(input: unknown): InteractiveQuestion[] {
+  let items: unknown[] | null = null;
+  if (Array.isArray(input)) {
+    items = input;
+  } else {
+    const rec = asRecord(input);
+    if (rec) {
+      if (Array.isArray(rec.questions)) {
+        items = rec.questions;
+      } else if (typeof rec.question === 'string') {
+        items = [rec];
+      }
+    }
+  }
+  if (!items) return [];
+
+  const out: InteractiveQuestion[] = [];
+  for (const item of items) {
+    const q = normalizeJsonQuestion(item, true);
+    if (q) {
+      out.push(q);
+      if (out.length >= MAX_QUESTIONS) return out;
+    }
+  }
+  return out;
+}
+
 function stripOuterEmphasis(text: string): string {
   let s = text.trim();
   while (
@@ -152,6 +195,11 @@ function stripOuterEmphasis(text: string): string {
   }
   if (s.startsWith('`') && s.endsWith('`') && s.length > 2 && !s.slice(1, -1).includes('`')) {
     s = s.slice(1, -1).trim();
+  }
+  const boldWithTag =
+    /^(?:\*\*([^*\r\n]+?)\*\*|__([^_\r\n]+?)__)([ \t]*\([^)\r\n]{1,32}\))$/.exec(s);
+  if (boldWithTag && (boldWithTag[1] || boldWithTag[2]) && boldWithTag[3]) {
+    s = `${(boldWithTag[1] ?? boldWithTag[2] ?? '').trim()}${boldWithTag[3]}`;
   }
   return s;
 }
@@ -168,10 +216,10 @@ function parseOptionText(raw: string, unclosedEm: string | undefined): Interacti
   if (!text) return null;
 
   // Handle bolded label with colon inside emphasis, e.g. `**Fast:** Skips rebuild`.
-  const boldColon = /^(?:\*\*|__)([^*_\r\n]+?):(?:\*\*|__)[ \t]+(.+)$/.exec(text);
-  if (boldColon && boldColon[1] && boldColon[2]) {
-    const label = stripOuterEmphasis(boldColon[1]);
-    const description = boldColon[2].trim();
+  const boldColon = /^(?:\*\*([^*\r\n]+?):\*\*|__([^_\r\n]+?):__)[ \t]+(.+)$/.exec(text);
+  if (boldColon && (boldColon[1] || boldColon[2]) && boldColon[3]) {
+    const label = stripOuterEmphasis(boldColon[1] ?? boldColon[2] ?? '');
+    const description = boldColon[3].trim();
     if (label && label.length <= MAX_CONCISE_LABEL_LEN && description) {
       return { label, description };
     }
@@ -202,14 +250,135 @@ function parseOptionText(raw: string, unclosedEm: string | undefined): Interacti
 }
 
 const NUMBERED_Q_RE = /^[ \t]*(?:#{1,6}[ \t]+)?(\*\*|__)?(\d+)[.)](\*\*|__)?[ \t]+(.+)$/;
-const OPTION_LINE_RE = /^[ \t]*(?:[-*+][ \t]+)?(\*\*|__)?([A-Za-z])([.)])(\*\*|__)?[ \t]+(.+)$/;
-const NUMBERED_OPT_RE = /^[ \t]*(?:[-*+][ \t]+)?(\*\*|__)?(\d+)([.)])(\*\*|__)?[ \t]+(.+)$/;
+const LETTER_BRACKET_OPT_RE = /^(\*\*|__)?\[(?:(\d+))?([A-Za-z])\](\*\*|__)?(?:[ \t]*\(([^)\r\n]{1,32})\))?(\*\*|__)?([.)])?(\*\*|__)?[ \t]+(.+)$/;
+const LETTER_DELIM_OPT_RE = /^(\*\*|__)?(?:(\d+))?([A-Za-z])(\*\*|__)?(?:[ \t]*\(([^)\r\n]{1,32})\))?(\*\*|__)?([.):])(\*\*|__)?[ \t]+(.+)$/;
+const LETTER_DASH_OPT_RE = /^(\*\*|__)?(?:(\d+))?([A-Za-z])(\*\*|__)?(?:[ \t]*\(([^)\r\n]{1,32})\))?(\*\*|__)?[ \t]+[—–-][ \t]+(.+)$/;
+const NUM_BRACKET_OPT_RE = /^(\*\*|__)?\[(\d+)\](\*\*|__)?(?:[ \t]*\(([^)\r\n]{1,32})\))?(\*\*|__)?[ \t]+(.+)$/;
+const NUM_DELIM_OPT_RE = /^(\*\*|__)?(\d+)(\*\*|__)?(?:[ \t]*\(([^)\r\n]{1,32})\))?(\*\*|__)?([.):])(\*\*|__)?[ \t]+(.+)$/;
 const BULLET_OPT_RE = /^[ \t]*[-*+][ \t]+(?!\[[ xX~-]\][ \t])(.+)$/;
 const EXPLICIT_OPTION_PREFIX_RE = /^(?:\*\*|__)?(?:option|choice|approach|path|way)\s+[A-Za-z0-9]+/i;
-const STRUCTURED_BULLET_RE = /^(?:\*\*|__)[^*_\r\n]{1,60}(?:\*\*|__)(?:\s*[:—–-]\s+|\s*$)|^(?:\*\*|__)[^*_\r\n]{1,60}:(?:\*\*|__)\s+/;
+const STRUCTURED_BULLET_RE =
+  /^(?:\*\*[^*\r\n]{1,60}\*\*|__[^_\r\n]{1,60}__)(?:[ \t]*\([^)\r\n]{1,32}\))?(?:\s*[:—–-]\s+|\s*$)|^(?:\*\*[^*\r\n]{1,60}:\*\*|__[^_\r\n]{1,60}:__)\s+/;
 const MULTI_SELECT_HINT_RE = /(?:select|choose|pick)\s+(?:all|multiple|one or more)|multi[- ]?select/i;
 const MAX_OPTIONS_PER_Q = 8;
 const MAX_BULLET_OPT_LEN = 220;
+const MAX_EXPLICIT_BULLET_OPT_LEN = 500;
+
+interface MatchedLetteredOption {
+  letterCode: number;
+  qualifier: string | undefined;
+  text: string;
+  unclosedEm: string | undefined;
+}
+
+interface MatchedNumberedOption {
+  num: number;
+  qualifier: string | undefined;
+  text: string;
+  unclosedEm: string | undefined;
+}
+
+function applyQualifier(
+  opt: InteractiveQuestionOption,
+  qualifier: string | undefined,
+): InteractiveQuestionOption {
+  const q = qualifier?.trim();
+  if (!q) return opt;
+  if (opt.description) {
+    return { label: `${opt.label} (${q})`, description: opt.description };
+  }
+  return { label: `(${q}) ${opt.label}`, description: null };
+}
+
+function matchLetteredOptionLine(line: string, questionNumber: number | null): MatchedLetteredOption | null {
+  const body = line.replace(/^[ \t]*(?:[-*+][ \t]+)?/, '');
+  let openEm: string | undefined;
+  let numPrefix: string | undefined;
+  let letter: string | undefined;
+  let qualifier: string | undefined;
+  let closeEm: string | undefined;
+  let text: string | undefined;
+
+  const bracket = LETTER_BRACKET_OPT_RE.exec(body);
+  if (bracket && bracket[3] && bracket[9]) {
+    openEm = bracket[1];
+    numPrefix = bracket[2];
+    letter = bracket[3];
+    qualifier = bracket[5];
+    closeEm = bracket[4] || bracket[6] || bracket[8];
+    text = bracket[9];
+  } else {
+    const delim = LETTER_DELIM_OPT_RE.exec(body);
+    if (delim && delim[3] && delim[9]) {
+      openEm = delim[1];
+      numPrefix = delim[2];
+      letter = delim[3];
+      qualifier = delim[5];
+      closeEm = delim[4] || delim[6] || delim[8];
+      text = delim[9];
+    } else {
+      const dash = LETTER_DASH_OPT_RE.exec(body);
+      if (dash && dash[3] && dash[7]) {
+        openEm = dash[1];
+        numPrefix = dash[2];
+        letter = dash[3];
+        qualifier = dash[5];
+        closeEm = dash[4] || dash[6];
+        text = dash[7];
+      }
+    }
+  }
+
+  if (!letter || !text) return null;
+  if (numPrefix !== undefined) {
+    if (questionNumber === null || Number.parseInt(numPrefix, 10) !== questionNumber) {
+      return null;
+    }
+  }
+  const unclosedEm = openEm && !closeEm ? openEm : undefined;
+  return {
+    letterCode: letter.toLowerCase().charCodeAt(0),
+    qualifier,
+    text,
+    unclosedEm,
+  };
+}
+
+function matchNumberedOptionLine(line: string): MatchedNumberedOption | null {
+  const body = line.replace(/^[ \t]*(?:[-*+][ \t]+)?/, '');
+  let openEm: string | undefined;
+  let numStr: string | undefined;
+  let qualifier: string | undefined;
+  let closeEm: string | undefined;
+  let text: string | undefined;
+
+  const bracket = NUM_BRACKET_OPT_RE.exec(body);
+  if (bracket && bracket[2] && bracket[6]) {
+    openEm = bracket[1];
+    numStr = bracket[2];
+    qualifier = bracket[4];
+    closeEm = bracket[3] || bracket[5];
+    text = bracket[6];
+  } else {
+    const delim = NUM_DELIM_OPT_RE.exec(body);
+    if (delim && delim[2] && delim[8]) {
+      openEm = delim[1];
+      numStr = delim[2];
+      qualifier = delim[4];
+      closeEm = delim[3] || delim[5] || delim[7];
+      text = delim[8];
+    }
+  }
+
+  if (!numStr || !text) return null;
+  const unclosedEm = openEm && !closeEm ? openEm : undefined;
+  return {
+    num: Number.parseInt(numStr, 10),
+    qualifier,
+    text,
+    unclosedEm,
+  };
+}
 
 function cleanQuestionLine(raw: string, unclosedEm: string | undefined): string {
   let text = raw.trim();
@@ -222,7 +391,12 @@ function cleanQuestionLine(raw: string, unclosedEm: string | undefined): string 
 function cleanSingleQuestionLine(line: string): string | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
-  if (OPTION_LINE_RE.test(trimmed)) return null;
+  if (BULLET_OPT_RE.test(trimmed)) return null;
+  const letterOpt = matchLetteredOptionLine(trimmed, null);
+  if (letterOpt && letterOpt.letterCode >= 97 && letterOpt.letterCode < 97 + MAX_OPTIONS_PER_Q) {
+    return null;
+  }
+  if (matchNumberedOptionLine(trimmed)) return null;
   const noHeading = trimmed.replace(/^#{1,6}[ \t]+/, '');
   const clean = stripOuterEmphasis(noHeading);
   if (clean.length < 2 || !clean.endsWith('?')) return null;
@@ -232,6 +406,7 @@ function cleanSingleQuestionLine(line: string): string | null {
 function collectLetteredOptions(
   lines: readonly string[],
   startIdx: number,
+  questionNumber: number | null = null,
 ): { options: InteractiveQuestionOption[]; endIdx: number } {
   const options: InteractiveQuestionOption[] = [];
   let lastOptionIdx = startIdx - 1;
@@ -250,23 +425,20 @@ function collectLetteredOptions(
 
     if (NUMBERED_Q_RE.test(line)) break;
 
-    const match = OPTION_LINE_RE.exec(line);
-    if (!match || !match[2] || !match[5]) break;
+    const matched = matchLetteredOptionLine(line, questionNumber);
+    if (!matched) break;
 
-    const letterCode = match[2].toLowerCase().charCodeAt(0);
+    const { letterCode } = matched;
     if (options.length === 0) {
       if (letterCode !== 97) break; // First option must be A/a.
     } else if (letterCode <= prevCode) {
       break;
     }
 
-    const openEm = match[1];
-    const closeEm = match[4];
-    const unclosedEm = openEm && !closeEm ? openEm : undefined;
-    const parsed = parseOptionText(match[5], unclosedEm);
+    const parsed = parseOptionText(matched.text, matched.unclosedEm);
     if (!parsed) break;
 
-    options.push(parsed);
+    options.push(applyQualifier(parsed, matched.qualifier));
     prevCode = letterCode;
     lastOptionIdx = j;
     if (options.length >= MAX_OPTIONS_PER_Q) break;
@@ -293,25 +465,21 @@ function collectNumberedOptions(
     }
     sawBlank = false;
 
-    const match = NUMBERED_OPT_RE.exec(line);
-    if (!match || !match[2] || !match[5]) break;
+    const matched = matchNumberedOptionLine(line);
+    if (!matched) break;
 
-    const num = Number.parseInt(match[2], 10);
-    if (num !== expectedNum) break;
+    if (matched.num !== expectedNum) break;
 
     // If this numbered line is actually a numbered sub-question with lettered options underneath, abort.
-    if (collectLetteredOptions(lines, j + 1).options.length >= 2) {
+    if (collectLetteredOptions(lines, j + 1, matched.num).options.length >= 2) {
       return { options: [], endIdx: startIdx - 1 };
     }
 
-    const openEm = match[1];
-    const closeEm = match[4];
-    const unclosedEm = openEm && !closeEm ? openEm : undefined;
-    const parsed = parseOptionText(match[5], unclosedEm);
+    const parsed = parseOptionText(matched.text, matched.unclosedEm);
     if (!parsed) break;
 
-    options.push(parsed);
-    expectedNum = num + 1;
+    options.push(applyQualifier(parsed, matched.qualifier));
+    expectedNum = matched.num + 1;
     lastOptionIdx = j;
     if (options.length >= MAX_OPTIONS_PER_Q) break;
   }
@@ -326,6 +494,7 @@ function collectBulletedOptions(
 ): { options: InteractiveQuestionOption[]; endIdx: number } {
   const rawItems: Array<{ raw: string; parsed: InteractiveQuestionOption; lineIdx: number }> = [];
   let sawBlank = false;
+  let baseIndent: number | null = null;
 
   for (let j = startIdx; j < lines.length; j++) {
     const line = lines[j] ?? '';
@@ -336,15 +505,25 @@ function collectBulletedOptions(
     }
     sawBlank = false;
 
-    // Skip indented nested sub-bullets; they indicate prose documentation rather than flat choices.
-    if (/^[ \t]{2,}[-*+][ \t]+/.test(line)) {
-      return { options: [], endIdx: startIdx - 1 };
-    }
-
     const match = BULLET_OPT_RE.exec(line);
     if (!match || !match[1]) break;
+
+    const indent = (line.match(/^[ \t]*/)?.[0] ?? '').replace(/\t/g, '  ').length;
+    if (baseIndent !== null) {
+      if (indent > baseIndent + 1) {
+        return { options: [], endIdx: startIdx - 1 };
+      }
+      if (indent < baseIndent - 1) {
+        break;
+      }
+    } else {
+      baseIndent = indent;
+    }
+
     const raw = match[1].trim();
-    if (!raw || raw.length > MAX_BULLET_OPT_LEN) {
+    const isExplicit = EXPLICIT_OPTION_PREFIX_RE.test(raw) || STRUCTURED_BULLET_RE.test(raw);
+    const maxLen = isExplicit ? MAX_EXPLICIT_BULLET_OPT_LEN : MAX_BULLET_OPT_LEN;
+    if (!raw || raw.length > maxLen) {
       return { options: [], endIdx: startIdx - 1 };
     }
 
@@ -386,21 +565,23 @@ function extractFromMarkdown(stripped: string): InteractiveQuestion[] {
     const line = lines[i] ?? '';
     let questionText: string | null = null;
     let isNumberedQuestion = false;
+    let questionNumber: number | null = null;
 
     const numbered = NUMBERED_Q_RE.exec(line);
-    if (numbered && numbered[4]) {
+    if (numbered && numbered[2] && numbered[4]) {
       const openEm = numbered[1];
       const closeEm = numbered[3];
       const unclosedEm = openEm && !closeEm ? openEm : undefined;
       questionText = cleanQuestionLine(numbered[4], unclosedEm);
       isNumberedQuestion = true;
+      questionNumber = Number.parseInt(numbered[2], 10);
     } else {
       questionText = cleanSingleQuestionLine(line);
     }
 
     if (!questionText) continue;
 
-    let collected = collectLetteredOptions(lines, i + 1);
+    let collected = collectLetteredOptions(lines, i + 1, questionNumber);
     if (collected.options.length < 2 && !isNumberedQuestion) {
       collected = collectNumberedOptions(lines, i + 1);
     }
