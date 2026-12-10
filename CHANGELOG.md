@@ -10,6 +10,27 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Added
+
+- **Worktree lifecycle recipes, persistent `BLIRP_PORT*` injection & base-branch picker**: support `.blirp/worktree.toml` (with read-only `.conductor/settings.toml` / `conductor.json` fallbacks) for `copy_files`, confined `symlink_dirs` (auto-added to worktree `info/exclude`), multi-port allocation (`ports = 1..=8` persisted per session across setup, launch, run scripts, resume, and archive), and trust-gated `setup` / `archive` / `run.*` scripts (`trusted_worktree_projects` with exact-path matching and command preview before trusting). Injects `BLIRP_PORT`, `BLIRP_PORT_0..N-1`, `BLIRP_WORKSPACE_PATH`, `BLIRP_ROOT_PATH`, and `BLIRP_SESSION_ID` into both PTY and harness sessions (native shell, `code_exec`, and CLI runtimes), adds `base_branch` selection in New Session, and adds Archive and Run script actions to Worktrees.
+- **Persistent daemon scheduled automations & HMAC-SHA256 inbound webhook**: SQLite schema V24 (`automations` and `automation_runs`), zero-dependency 5-field UTC cron and `every <N><m|h|d>` scheduler in the daemon with missed-tick coalescing and overlap guarding, bounded permission modes (`auto_edit` / `plan` only), constant-time HMAC-SHA256 webhook verification (`X-Blirp-Signature-256`) on Local and Portal listeners (never Sync Proxy) with atomic secret rotation and prompt-injection-safe JSON payload wrapping, plus a new project **Automations** tab.
+- **Agent-facing CLI & opt-in MCP control plane**: added `blirp sessions new|prompt|read|wait|approve`, `blirp events --follow`, `POST /api/sessions/{id}/prompt`, `?tail=N` event reading, and opt-in `blirp mcp --control` (off by default, blocked inside spawned sessions via `BLIRP_SESSION_ID`, never exposes `session_approve` over MCP), documented in `docs/cli.md`.
+- **In-app Git merge/rebase conflict flow, PR CI/watch loop & GitHub Issues intake**: added local merge/squash/ff-only and rebase with backup refs (`refs/blirp/backup/<ts>`) and conflict-to-agent dispatch, per-check CI status & redacted failed logs, trusted-author PR review comment dispatch, loop-guarded **Watch PR** auto-wake, and project **Issues** list with one-click session launch prefill.
+- **PTY OSC 7501 status & OSC 9/99/777 notifications**: terminal sessions now honor explicit OSC 7501 agent status tokens and OSC 9 / 99 / 777 desktop attention notifications (filtering ConEmu numeric `9;<n>` sequences cleanly) without racing process exit or hooks.
+- **Mobile PWA & guided Tailscale remote setup**: added `manifest.webmanifest`, bounded static-asset service worker (`sw.js`), stable icon, `GET /api/portal/tailscale` probe, Tailscale login QR origin toggle in Settings -> Portal, and loopback proxy rate-limit key handling.
+- **Composer ghost-text reply suggestions**: suggests a concise likely next user reply as dim ghost text in the empty harness composer after a turn finishes (`Tab` or `ArrowRight` to accept, `Esc` to dismiss), powered by a fast redacted session/distill LLM tier with a zero-latency heuristic fallback and a Settings -> Providers toggle (`prompt_suggestions`).
+
+### Changed
+
+- **Agents drawer organization**: pinned working subagents to the top under a dedicated **Working** section with a spinning yellow ring and distinct amber-accented styling, separated from subdued newest-first **Previous** agents, with cards collapsed by default and capped tail rendering when expanded.
+
+### Fixed
+
+- **Client rendering & WebSocket performance**: collapsed large inline `file_diff` cards with cached highlighting, batched harness WebSocket frames via `requestAnimationFrame`, skipped redundant `stream.items` reassignments on usage/subagent-only ticks, coalesced rapid `session_updated` progress events, replaced per-card subagent timers with one shared 1-second clock, throttled `Markdown` re-parses during active streaming, added `content-visibility: auto` on older stream entries (with scroll-restore protection), collapsed large Review tab diffs by default, and throttled parent subagent progress persistence in SQLite.
+- **Composer status spacing**: fixed missing space in the running agents counter (`"4 agents running"`).
+
 ## [0.6.7] - 2026-12-10
 
 ### Added
