@@ -3050,6 +3050,117 @@ pub struct AttentionItem {
     pub updated_at: i64,
 }
 
+str_enum!(AutomationRunStatus {
+    Running = "running",
+    Completed = "completed",
+    Failed = "failed",
+    SkippedOverlap = "skipped_overlap",
+});
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Automation {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub schedule: String,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub worktree: bool,
+    pub enabled: bool,
+    pub webhook_enabled: bool,
+    pub last_run_at: Option<i64>,
+    pub next_run_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AutomationRun {
+    pub id: String,
+    pub automation_id: String,
+    pub session_id: Option<String>,
+    pub trigger: String,
+    pub status: AutomationRunStatus,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAutomation {
+    pub project_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub schedule: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub webhook_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PatchAutomation {
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub schedule: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider_id: Option<Option<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub model_id: Option<Option<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub worktree: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub webhook_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TriggerAutomationResponse {
+    pub run: AutomationRun,
+    pub session: Option<Session>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RotateWebhookSecretResponse {
+    pub automation_id: String,
+    pub secret: String,
+    pub webhook_path: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3105,6 +3216,8 @@ mod tests {
             GitHubIssue, GitHubIssuesResponse,
             CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,
             ProviderUsageSummary, QuotaWindow, ProviderQuota, UsageSummary, AttentionItem,
+            AutomationRunStatus, Automation, AutomationRun, CreateAutomation, PatchAutomation,
+            TriggerAutomationResponse, RotateWebhookSecretResponse,
             Config, DaemonConfig, MachineConfig, AgentsConfig, CustomAgent, SessionsConfig,
             HarnessConfig, ProviderConfig, McpTransport, McpServerConfig, McpConfig,
             FilesScanState, ExcludedGroup, FilesPreview, crate::files::rules::Reason,

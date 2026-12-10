@@ -6,7 +6,7 @@ use rusqlite::Connection;
 /// Index `i` holds the migration that moves the schema from version `i` to `i + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23,
+    V22, V23, V24,
 ];
 
 /// Schema of §5. Note on the FTS tables: they are external-content tables keyed
@@ -624,6 +624,43 @@ const V22_SESSION_COLS: &[(&str, &str)] = &[
 const V23: &str = "";
 
 const V23_SESSION_COLS: &[(&str, &str)] = &[("code_mode", "INTEGER NOT NULL DEFAULT 0")];
+
+/// Local-only persistent scheduled automations and run history.
+const V24: &str = r#"
+CREATE TABLE IF NOT EXISTS automations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    provider_id TEXT NULL,
+    model_id TEXT NULL,
+    permission_mode TEXT NOT NULL DEFAULT 'auto_edit',
+    worktree INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    webhook_enabled INTEGER NOT NULL DEFAULT 0,
+    last_run_at INTEGER NULL,
+    next_run_at INTEGER NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automations_project ON automations(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id TEXT PRIMARY KEY,
+    automation_id TEXT NOT NULL,
+    session_id TEXT NULL,
+    trigger TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NULL,
+    error TEXT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NULL,
+    FOREIGN KEY (automation_id) REFERENCES automations(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_auto ON automation_runs(automation_id, started_at DESC);
+"#;
 
 fn add_missing_columns(
     tx: &rusqlite::Transaction<'_>,

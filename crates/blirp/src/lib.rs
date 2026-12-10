@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod api;
+pub mod automations;
 pub mod cli;
 pub mod clone;
 pub mod daemon;

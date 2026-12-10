@@ -6,10 +6,13 @@ import type {
   ArchiveWorktreeRequest,
   ArchiveWorktreeResponse,
   AttentionItem,
+  Automation,
+  AutomationRun,
   Brief,
   BrowserInvite,
   CloneJob,
   CloneRepo,
+  CreateAutomation,
   CreateProject,
   CreateRecord,
   CreateResource,
@@ -59,6 +62,7 @@ import type {
   MentionItem,
   OAuthStartResponse,
   OpenTarget,
+  PatchAutomation,
   PatchDevice,
   PatchRecord,
   PatchResource,
@@ -79,6 +83,7 @@ import type {
   SearchHitKind,
   SaveHooksRequest,
   SaveSessionFileRequest,
+  RotateWebhookSecretResponse,
   SearchResults,
   Session,
   SessionDetail,
@@ -99,6 +104,7 @@ import type {
   SyncStatus,
   UpdateStatus,
   UploadedFile,
+  TriggerAutomationResponse,
   UsageSummary,
   WikiPage,
   WorktreeInfo,
@@ -521,6 +527,21 @@ export const api = {
     request<UsageSummary>('GET', '/api/usage', undefined, refresh ? { refresh: true } : undefined),
   /** Cross-project/machine sessions currently awaiting approval or user input. */
   attention: (): Promise<AttentionItem[]> => request<AttentionItem[]>('GET', '/api/attention'),
+  automations: {
+    list: (project?: string): Promise<Automation[]> =>
+      request<Automation[]>('GET', '/api/automations', undefined, project ? { project } : undefined),
+    get: (id: string): Promise<Automation> => request<Automation>('GET', `/api/automations/${enc(id)}`),
+    create: (body: CreateAutomation): Promise<Automation> => request<Automation>('POST', '/api/automations', body),
+    patch: (id: string, body: PatchAutomation): Promise<Automation> =>
+      request<Automation>('PATCH', `/api/automations/${enc(id)}`, body),
+    remove: (id: string): Promise<void> => request<void>('DELETE', `/api/automations/${enc(id)}`),
+    runs: (id: string, limit = 25): Promise<AutomationRun[]> =>
+      request<AutomationRun[]>('GET', `/api/automations/${enc(id)}/runs`, undefined, { limit }),
+    runNow: (id: string): Promise<TriggerAutomationResponse> =>
+      request<TriggerAutomationResponse>('POST', `/api/automations/${enc(id)}/run`),
+    rotateWebhookSecret: (id: string): Promise<RotateWebhookSecretResponse> =>
+      request<RotateWebhookSecretResponse>('POST', `/api/automations/${enc(id)}/webhook-secret`),
+  },
   providers: {
     list: (refresh = false) =>
       request<ProvidersOverview>('GET', '/api/providers', undefined, refresh ? { refresh: true } : undefined),

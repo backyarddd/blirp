@@ -5,6 +5,7 @@
 //! [`Store::apply_all`], which write the row and append to `outbox` in the
 //! same transaction. Typed helpers for non-replicated tables write directly.
 
+mod automations;
 mod engine;
 mod file_hub;
 mod files;

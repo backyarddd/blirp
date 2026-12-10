@@ -21,6 +21,7 @@
   import Files from './project/Files.svelte';
   import HubFiles from './project/HubFiles.svelte';
   import Git from './project/Git.svelte';
+  import Automations from './project/Automations.svelte';
 
   let { projectId, tab, sub }: { projectId: string; tab: ProjectTab; sub: string | null } = $props();
 
@@ -35,6 +36,7 @@
     { id: 'files', label: 'Files' },
     { id: 'hub-files', label: 'Files on hub' },
     { id: 'git', label: 'Git' },
+    { id: 'automations', label: 'Automations' },
   ];
   // Files and git read this machine's folders (or its blirp workspace); git only exists for folders that are repos.
   const hasLocal = $derived((project?.paths.some((p) => p.local) ?? false) || (project?.workspace ?? null) !== null);
@@ -46,6 +48,7 @@
       (t) =>
         (t.id !== 'git' || hasGit) &&
         (t.id !== 'files' || hasLocal) &&
+        (t.id !== 'automations' || hasLocal) &&
         (t.id !== 'hub-files' || synced) &&
         // Portal devices without the Files permission read no project files.
         (app.canFiles || !['files', 'hub-files', 'git'].includes(t.id)),
@@ -216,6 +219,12 @@
             <Git {project} />
           {:else}
             <p class="muted">This project is a plain folder, so there is no git view.</p>
+          {/if}
+        {:else if tab === 'automations'}
+          {#if hasLocal}
+            <Automations {project} />
+          {:else}
+            <p class="muted">This project has no folder on this machine.</p>
           {/if}
         {/if}
       {/key}

@@ -318,6 +318,9 @@ impl Daemon {
         let webhook_shutdown = shutdown_rx.clone();
         spawn_webhook_watcher(state.clone(), webhook_shutdown);
 
+        let automations_shutdown = shutdown_rx.clone();
+        crate::automations::spawn_scheduler(state.clone(), automations_shutdown);
+
         let monitor_state = state.clone();
         let mut monitor_shutdown = shutdown_rx;
         let monitor = tokio::spawn(async move {

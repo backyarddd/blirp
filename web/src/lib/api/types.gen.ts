@@ -1536,6 +1536,20 @@ export type UsageSummary = { today_usd: number, week_usd: number, total_usd: num
 
 export type AttentionItem = { session_id: string, project_id: string, machine_id: string, title: string, status: SessionStatus, pending_approvals: Array<PendingApproval>, updated_at: number, };
 
+export type AutomationRunStatus = "running" | "completed" | "failed" | "skipped_overlap";
+
+export type Automation = { id: string, project_id: string, name: string, prompt: string, schedule: string, provider_id: string | null, model_id: string | null, permission_mode: PermissionMode, worktree: boolean, enabled: boolean, webhook_enabled: boolean, last_run_at: number | null, next_run_at: number | null, created_at: number, updated_at: number, };
+
+export type AutomationRun = { id: string, automation_id: string, session_id: string | null, trigger: string, status: AutomationRunStatus, summary: string | null, error: string | null, started_at: number, ended_at: number | null, };
+
+export type CreateAutomation = { project_id: string, name: string, prompt: string, schedule: string, provider_id?: string, model_id?: string, permission_mode?: PermissionMode, worktree?: boolean, enabled?: boolean, webhook_enabled?: boolean, };
+
+export type PatchAutomation = { name?: string, prompt?: string, schedule?: string, provider_id?: string | null, model_id?: string | null, permission_mode?: PermissionMode, worktree?: boolean, enabled?: boolean, webhook_enabled?: boolean, };
+
+export type TriggerAutomationResponse = { run: AutomationRun, session: Session | null, };
+
+export type RotateWebhookSecretResponse = { automation_id: string, secret: string, webhook_path: string, };
+
 /**
  * User configuration. Every section and key is optional; missing values take defaults.
  */

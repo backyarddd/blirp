@@ -1,5 +1,6 @@
 //! HTTP/WS API (§11): router, auth, origin check, security headers, errors.
 
+mod automations;
 pub(crate) mod files;
 mod harness;
 mod integration;
@@ -367,6 +368,7 @@ pub fn portal_router(state: SharedState) -> Router {
 fn build(state: SharedState, listener: Listener) -> Router {
     let mut api = Router::new()
         .merge(misc::routes())
+        .merge(automations::routes())
         .merge(projects::routes())
         .merge(memory::routes())
         .merge(files::routes())
@@ -395,10 +397,12 @@ fn build(state: SharedState, listener: Listener) -> Router {
 
     let app = match listener {
         Listener::Portal => Router::new()
+            .merge(automations::public_webhook_routes())
             .merge(api)
             .route("/device-login", get(crate::portal::device_login)),
         Listener::Local => Router::new()
             .merge(harness::public_local_routes())
+            .merge(automations::public_webhook_routes())
             .merge(api),
         Listener::Proxy => Router::new().merge(api),
     };
