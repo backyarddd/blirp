@@ -10,6 +10,21 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-10
+
+### Added
+
+- **Universal interactive `QuestionPopup` across all models and providers**: exposed `ask_user` through `blirp`'s per-turn loopback MCP server (`BlirpMcpServer`) for Codex, Antigravity, OpenCode, and all other ACP/CLI runtimes (alongside native `ask_user` in `NativeEngine` and `AskUserQuestion` in Claude Code), flipped `supports_ask_user: true` for all runtimes, added drop-safe approval cleanup (`PendingAskGuard`) + pre-cancel guard + `deny_rules` enforcement (`tool:ask_user`, `tool:AskUserQuestion`, `mcp:*`, `mcp:blirp__ask_user`), and added concise runtime system prompt guidance to prefer structured question pickers over plain-text option lists.
+- **Subagent Code Mode inheritance**: `spawn_agent` child sessions (Native and Runtime, depth 1 and depth 2) now inherit their parent session's `code_mode` toggle (`on` or `off`), each running in its own isolated `CodeModeRuntime` that enforces `allowed_tools` (including filtered `searchTools()` / `describeTool()` catalogs) and `deny_rules` (`tool:code_exec`, `mcp:blirp__code_exec`, `mcp:*`), exposes `code_exec` without `spawn_agent` at depth 2, and tears down its Node worker on completion and abort/drop.
+
+### Changed
+
+- **Wider, left-anchored harness chat layout & single-line composer**: widened the shared harness content column (`HarnessStream`, `approvals-dock`, `PlanDock`, `HarnessComposer`) from `880px` centered to `1120px` anchored `28px` from the left sessions sidebar so wide displays eliminate dead left-gutter space, keep right-side room open for drawers without shifting chat on 440px drawer toggles, and keep the busy composer toolbar on one line (tuning `@container composer` breakpoints to `960px` / `900px` so even 680px wide Review/Files drawers stay single-line).
+
+### Fixed
+
+- **Interactive question detection for real assistant formats**: `HarnessStream` now extracts structured questions directly from unanswered `ask_question` / `ask_user` tool calls in the latest turn before falling back to markdown parsing, and `questions.ts` now parses Promptly-style `- A (recommended): ...` / `- B: ...` lists, `1A:`/`1B:` prefixes, Antigravity `- [1] ...` bracketed numbered options, long explicit `- **Option 1**: ...` bullets up to 500 chars with relative-indent checks, and paired bold+qualifier labels while rejecting sibling bullets ending in `?`, markdown link definitions (`[1]: https://...`), and nested sub-bullets.
+
 ## [0.6.6] - 2026-12-09
 
 ### Fixed
