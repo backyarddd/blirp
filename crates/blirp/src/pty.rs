@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 mod modes;
+pub use modes::{OscNotification, OscStatus};
 
 pub const SCROLLBACK: usize = 10_000;
 /// Scrollback bytes replayed in one attach snapshot at most (oldest lines
@@ -155,6 +156,19 @@ impl vt100::Callbacks for Callbacks {
     }
 }
 
+/// Atomic status view read under a single screen lock by [`crate::sessions::refresh_statuses`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermStatusSnapshot {
+    pub exited: bool,
+    pub activity: SessionStatus,
+    pub osc_status: Option<OscStatus>,
+    pub osc_changed: bool,
+    pub notify_pending: bool,
+    pub notify_waiting: bool,
+    pub notify_released: bool,
+    pub last_notification: Option<OscNotification>,
+}
+
 /// What an attach snapshot reproduces: vt100's screen, the modes it does
 /// not replay ([`modes::Modes`]), and the normal screen hidden behind the
 /// alternate one.
@@ -166,6 +180,12 @@ struct Emulator {
     /// and the normal one does not change until the program leaves the
     /// other, except for resizes, which the copy follows.
     normal: Option<vt100::Screen>,
+    osc_status: Option<OscStatus>,
+    osc_seq: u64,
+    last_notification: Option<OscNotification>,
+    notify_seq: u64,
+    notify_waiting: bool,
+    notify_released: bool,
 }
 
 impl Emulator {
@@ -174,6 +194,12 @@ impl Emulator {
             parser: vt100::Parser::new_with_callbacks(rows, cols, scrollback, Callbacks::default()),
             modes: modes::Modes::new(rows),
             normal: None,
+            osc_status: None,
+            osc_seq: 0,
+            last_notification: None,
+            notify_seq: 0,
+            notify_waiting: false,
+            notify_released: false,
         }
     }
 
@@ -184,6 +210,8 @@ impl Emulator {
     fn feed(&mut self, bytes: &[u8]) {
         let mut start = 0;
         let mut i = 0;
+        let mut saw_notify = false;
+        let mut saw_osc_status = false;
         while i < bytes.len() {
             let quiet = self.modes.advance_quiet(&bytes[i..]);
             if quiet > 0 {
@@ -216,12 +244,38 @@ impl Emulator {
                     let reply = self.modes.kitty_reply();
                     self.parser.callbacks_mut().replies.extend(reply);
                 }
+                modes::Event::OscStatus(status) => {
+                    self.osc_status = Some(status);
+                    self.osc_seq = self.osc_seq.wrapping_add(1);
+                    self.notify_waiting = false;
+                    self.notify_released = false;
+                    saw_osc_status = true;
+                }
+                modes::Event::OscNotify(notif) => {
+                    self.last_notification = Some(notif);
+                    self.notify_seq = self.notify_seq.wrapping_add(1);
+                    saw_notify = true;
+                }
+                modes::Event::Reset => {
+                    if self.osc_status.is_some() {
+                        self.osc_status = None;
+                        self.osc_seq = self.osc_seq.wrapping_add(1);
+                    }
+                    if self.notify_waiting {
+                        self.notify_released = true;
+                    }
+                    self.notify_waiting = false;
+                }
             }
             i += 1;
         }
         self.parser.process(&bytes[start..]);
         if !self.parser.screen().alternate_screen() {
             self.normal = None;
+        }
+        if !bytes.is_empty() && !saw_notify && !saw_osc_status && self.notify_waiting {
+            self.notify_waiting = false;
+            self.notify_released = true;
         }
     }
 
@@ -241,6 +295,8 @@ struct ScreenState {
     /// Replies to queries sent while clients were attached, and since when:
     /// answered here after [`QUERY_GRACE`] unless a client answers first.
     unanswered: Option<(Instant, Vec<u8>)>,
+    osc_reported_seq: u64,
+    notify_reported_seq: u64,
 }
 
 pub struct Terminal {
@@ -304,6 +360,8 @@ impl Terminal {
                 last_output: None,
                 exited: None,
                 unanswered: None,
+                osc_reported_seq: 0,
+                notify_reported_seq: 0,
             }),
             tx,
             input,
@@ -441,10 +499,23 @@ impl Terminal {
     }
 
     /// Input from an attached client. A terminal reply in it means clients
-    /// answer queries: pending ones are left to them.
+    /// answer queries: pending ones are left to them. Passive terminal reports
+    /// (focus and mouse events) and query replies never clear notification
+    /// state; real user input clears any notification-driven wait state.
     pub fn client_input(&self, bytes: Vec<u8>) {
-        if is_query_reply(&bytes) {
-            lock(&self.screen).unanswered = None;
+        let query_reply = is_query_reply(&bytes);
+        let passive_report = !query_reply && is_passive_report(&bytes);
+        if query_reply || (!passive_report && !bytes.is_empty()) {
+            let mut s = lock(&self.screen);
+            if query_reply {
+                s.unanswered = None;
+            } else {
+                if s.emu.notify_waiting {
+                    s.emu.notify_waiting = false;
+                    s.emu.notify_released = true;
+                }
+                s.notify_reported_seq = s.emu.notify_seq;
+            }
         }
         self.write(bytes);
     }
@@ -584,6 +655,101 @@ impl Terminal {
         }
     }
 
+    /// Atomic single-lock snapshot of exit, activity heuristic, OSC 7501
+    /// status, and notification attention state.
+    pub fn status_snapshot(&self, now: Instant) -> TermStatusSnapshot {
+        let mut s = lock(&self.screen);
+        let activity = match s.last_output {
+            None => SessionStatus::Starting,
+            Some(t) if now.duration_since(t) < ACTIVE_WINDOW => SessionStatus::Working,
+            Some(_) => SessionStatus::Idle,
+        };
+        let osc_changed = s.emu.osc_seq != s.osc_reported_seq;
+        s.osc_reported_seq = s.emu.osc_seq;
+        let notify_pending = s.emu.notify_seq != s.notify_reported_seq;
+        s.notify_reported_seq = s.emu.notify_seq;
+        let notify_released = std::mem::take(&mut s.emu.notify_released);
+        TermStatusSnapshot {
+            exited: s.exited.is_some(),
+            activity,
+            osc_status: s.emu.osc_status,
+            osc_changed,
+            notify_pending,
+            notify_waiting: s.emu.notify_waiting,
+            notify_released,
+            last_notification: s.emu.last_notification.clone(),
+        }
+    }
+
+    /// Mark that the session entered `Waiting` due to a terminal notification
+    /// (as opposed to an external hook), so later user input or output may
+    /// release it back to heuristic status.
+    pub fn arm_notify_wait(&self) {
+        let mut s = lock(&self.screen);
+        if s.emu.osc_status.is_none() {
+            s.emu.notify_waiting = true;
+            s.emu.notify_released = false;
+        }
+    }
+
+    /// True while `Waiting` was armed by a terminal notification rather than
+    /// an external hook or OSC 7501 `blocked`.
+    pub fn is_notify_waiting(&self) -> bool {
+        let s = lock(&self.screen);
+        s.emu.notify_waiting && s.emu.osc_status.is_none()
+    }
+
+    /// Clear any notification-armed wait (e.g., when an authoritative hook
+    /// takes ownership of `Waiting` or an API prompt answers the notification).
+    pub fn disarm_notify_wait(&self) {
+        let mut s = lock(&self.screen);
+        s.emu.notify_waiting = false;
+        s.emu.notify_released = false;
+    }
+
+    pub fn osc_status(&self) -> Option<OscStatus> {
+        lock(&self.screen).emu.osc_status
+    }
+
+    pub fn last_notification(&self) -> Option<OscNotification> {
+        lock(&self.screen).emu.last_notification.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_dummy_for_test(session_id: &str) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(64);
+        let (input, _rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        Arc::new(Terminal {
+            session_id: session_id.to_string(),
+            screen: Mutex::new(ScreenState {
+                emu: Emulator::new(24, 80, SCROLLBACK),
+                last_output: None,
+                exited: None,
+                unanswered: None,
+                osc_reported_seq: 0,
+                notify_reported_seq: 0,
+            }),
+            tx,
+            input,
+            master: Mutex::new(None),
+            killer: Mutex::new(Box::new(DummyKiller)),
+            tree: ProcessTree::none(),
+            stop_requested: AtomicBool::new(false),
+            detach_on_exit: AtomicBool::new(false),
+            abandon_reader: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feed_output(&self, bytes: &[u8]) {
+        self.on_output(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_output(&self, t: Option<Instant>) {
+        lock(&self.screen).last_output = t;
+    }
+
     /// Plain-text screen contents (tests and diagnostics).
     pub fn screen_text(&self) -> String {
         lock(&self.screen).emu.parser.screen().contents()
@@ -629,6 +795,61 @@ fn is_query_reply(bytes: &[u8]) -> bool {
                 }
         }
     })
+}
+
+/// Focus reports (`ESC [ I`, `ESC [ O`), SGR mouse reports
+/// (`ESC [ < ... M` / `m`), and X10/legacy mouse reports (`ESC [ M <3 bytes>`)
+/// emitted by xterm.js without real user keyboard input.
+fn is_passive_report(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
+            i += 3;
+        } else if rest.starts_with(b"\x1b[<") {
+            let body = &rest[3..];
+            let mut saw_digit = false;
+            let params = body
+                .iter()
+                .take_while(|&&b| {
+                    if b.is_ascii_digit() {
+                        saw_digit = true;
+                        true
+                    } else {
+                        b == b';'
+                    }
+                })
+                .count();
+            if saw_digit && matches!(body.get(params), Some(b'M' | b'm')) {
+                i += 3 + params + 1;
+            } else {
+                return false;
+            }
+        } else if rest.starts_with(b"\x1b[M") && rest.len() >= 6 {
+            i += 6;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct DummyKiller;
+
+#[cfg(test)]
+impl ChildKiller for DummyKiller {
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(DummyKiller)
+    }
 }
 
 /// Bytes that make a fresh terminal look like `emu`'s: reset, the normal
@@ -1181,5 +1402,60 @@ mod tests {
         let mut p = Emulator::new(10, 20, 0);
         p.feed(b"ab\x1b[6n\x1b[c\x1b[5n");
         assert_eq!(p.parser.callbacks().replies, b"\x1b[1;3R\x1b[?1;2c\x1b[0n");
+    }
+
+    #[test]
+    fn passive_reports_are_recognized_and_preserve_notify_state() {
+        for report in [
+            &b"\x1b[O"[..],
+            b"\x1b[I",
+            b"\x1b[<35;10;20M",
+            b"\x1b[<0;1;1m",
+            b"\x1b[M !!",
+            b"\x1b[I\x1b[<35;10;20M",
+        ] {
+            assert!(is_passive_report(report), "{report:?}");
+        }
+        for real_input in [
+            &b""[..],
+            b"\r",
+            b"hello",
+            b"\x1b[A",
+            b"\x1b[Ihello",
+            b"\x1b[<M",
+            b"\x1b[Mab",
+        ] {
+            assert!(!is_passive_report(real_input), "{real_input:?}");
+        }
+
+        // Switching tabs (focus out), focusing in, or moving the mouse must
+        // neither consume a pending notification nor clear armed notify_waiting.
+        let term = Terminal::new_dummy_for_test("t-passive");
+        term.feed_output(b"\x1b]9;Needs approval\x07");
+        term.client_input(b"\x1b[O".to_vec());
+        term.client_input(b"\x1b[I".to_vec());
+        term.client_input(b"\x1b[<35;10;20M".to_vec());
+        let snap = term.status_snapshot(Instant::now());
+        assert!(
+            snap.notify_pending,
+            "passive report must not consume notification"
+        );
+
+        term.arm_notify_wait();
+        term.client_input(b"\x1b[O".to_vec());
+        term.client_input(b"\x1b[I".to_vec());
+        term.client_input(b"\x1b[<35;10;20M".to_vec());
+        let snap = term.status_snapshot(Instant::now());
+        assert!(
+            snap.notify_waiting,
+            "passive report must not clear notify_waiting"
+        );
+        assert!(!snap.notify_released);
+
+        // Real user input still releases notify_waiting.
+        term.client_input(b"\r".to_vec());
+        let snap = term.status_snapshot(Instant::now());
+        assert!(!snap.notify_waiting);
+        assert!(snap.notify_released);
     }
 }

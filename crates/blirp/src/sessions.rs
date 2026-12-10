@@ -70,6 +70,7 @@ pub const ENV_REMOVE: &[&str] = &[
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
     "CODEX_SANDBOX",
+    "BLIRP_MCP_CONTROL",
 ];
 
 /// Env vars that tell a program which terminal it runs in, inherited from
@@ -1550,26 +1551,112 @@ pub fn stop(state: &SharedState, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Apply the output heuristic (§7) to every live session and persist
-/// changes. `last` remembers what was reported so unchanged sessions cost
-/// no database write.
+/// Apply OSC 7501 status, OSC 9/99/777 notification attention, and the output
+/// heuristic (§7) to every live session and persist changes. `last` remembers
+/// what was reported so unchanged sessions cost no database write.
 pub fn refresh_statuses(state: &SharedState, last: &mut HashMap<String, SessionStatus>) {
     let now = Instant::now();
     let terms = state.terminals.all();
     last.retain(|id, _| terms.iter().any(|t| &t.session_id == id));
     for term in terms {
-        if term.has_exited() {
+        let snap = term.status_snapshot(now);
+        if snap.exited {
             continue;
         }
         term.answer_stale_queries(now);
-        let status = term.activity_status(now);
-        if last.get(&term.session_id) == Some(&status) {
+
+        if let Some(osc) = snap.osc_status {
+            let status = osc.to_session_status();
+            if !snap.osc_changed && last.get(&term.session_id) == Some(&status) {
+                continue;
+            }
+            let mut changed = false;
+            let result = state.store.modify_session(&term.session_id, |s| {
+                if s.ended_at.is_some() {
+                    return;
+                }
+                if s.status != status {
+                    s.status = status;
+                    s.last_activity_at = now_ms();
+                    changed = true;
+                }
+            });
+            match result {
+                Ok(s) => {
+                    last.insert(term.session_id.clone(), status);
+                    if changed {
+                        state.emit(ServerEvent::SessionUpdated { session: s });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(session = %term.session_id, error = %e, "updating session status failed");
+                }
+            }
+            continue;
+        }
+
+        // Non-OSC session: handle notification-to-Waiting first before the
+        // heuristic, and arm notify_waiting when this tick moved a non-Waiting
+        // session into Waiting or re-claims a Waiting row we already own
+        // (notify_released or RIS clearing OSC ownership), never stealing
+        // hook-owned Waiting.
+        if snap.notify_pending {
+            let mut moved_to_waiting = false;
+            let mut arm_notify = false;
+            let result = state.store.modify_session(&term.session_id, |s| {
+                if s.ended_at.is_some() {
+                    return;
+                }
+                if s.status == SessionStatus::Waiting {
+                    if snap.notify_released || snap.osc_changed {
+                        arm_notify = true;
+                    }
+                } else if s.status.is_live() || snap.osc_changed {
+                    s.status = SessionStatus::Waiting;
+                    s.last_activity_at = now_ms();
+                    moved_to_waiting = true;
+                    arm_notify = true;
+                }
+            });
+            match result {
+                Ok(s) => {
+                    if arm_notify {
+                        term.arm_notify_wait();
+                        last.insert(term.session_id.clone(), SessionStatus::Waiting);
+                    }
+                    if moved_to_waiting {
+                        state.emit(ServerEvent::SessionUpdated { session: s });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(session = %term.session_id, error = %e, "updating session status failed");
+                }
+            }
+            continue;
+        }
+
+        if snap.notify_waiting {
+            continue;
+        }
+
+        let status = snap.activity;
+        if !snap.osc_changed && !snap.notify_released && last.get(&term.session_id) == Some(&status)
+        {
             continue;
         }
         let mut changed = false;
         let result = state.store.modify_session(&term.session_id, |s| {
-            // Exits and hook-driven statuses (waiting) are owned elsewhere.
-            if s.status.is_live() && s.status != SessionStatus::Waiting && s.status != status {
+            if s.ended_at.is_some() {
+                return;
+            }
+            // Exits and hook-driven statuses (waiting) are owned elsewhere unless
+            // a notification-driven wait was released or RIS cleared OSC ownership.
+            let can_update = if s.status == SessionStatus::Waiting {
+                snap.notify_released || snap.osc_changed
+            } else {
+                s.status.is_live() || snap.osc_changed
+            };
+            if can_update && s.status != status {
                 s.status = status;
                 s.last_activity_at = now_ms();
                 changed = true;
@@ -1783,5 +1870,356 @@ mod tests {
             assert!(!wt.join("leak.txt").exists());
             assert!(!outside.join("payload.txt").exists());
         }
+    }
+
+    fn test_session_state(
+        session_id: &str,
+        initial_status: blirp_core::model::SessionStatus,
+    ) -> (tempfile::TempDir, crate::state::SharedState) {
+        use blirp_core::config::Config;
+        use blirp_core::model::{EngineKind, Machine, MachineRole, Session, SessionOrigin};
+        use blirp_core::paths::Paths;
+        use blirp_core::store::Store;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let paths = Paths::at(&data_dir);
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let machine = Machine {
+            id: "m1".into(),
+            name: "test-machine".into(),
+            os: "test".into(),
+            role: MachineRole::Standalone,
+            last_seen: 0,
+            revoked: false,
+        };
+        store.upsert_machine(&machine).unwrap();
+        let project = store
+            .register_project("m1", &work_dir, Some("proj"))
+            .unwrap();
+        let session = Session {
+            id: session_id.into(),
+            project_id: project.id,
+            machine_id: "m1".into(),
+            agent: "claude".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: work_dir.display().to_string(),
+            title: None,
+            status: initial_status,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 0,
+            ended_at: None,
+            last_activity_at: 0,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+        store.insert_session(&session).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(crate::state::AppState::new(
+            paths,
+            store,
+            Config::default(),
+            machine,
+            "tok".into(),
+            47770,
+            rx,
+        ));
+        (dir, state)
+    }
+
+    #[test]
+    fn env_remove_strips_blirp_mcp_control() {
+        assert!(super::ENV_REMOVE.contains(&"BLIRP_MCP_CONTROL"));
+    }
+
+    #[test]
+    fn refresh_statuses_osc_7501_transitions_and_hook_override() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+
+        let (_dir, state) = test_session_state("s-osc", SessionStatus::Starting);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-osc");
+        let res = state.terminals.reserve("s-osc").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+
+        for (seq, want) in [
+            (&b"\x1b]7501;working\x07"[..], SessionStatus::Working),
+            (b"\x1b]7501;idle\x07", SessionStatus::Idle),
+            (b"\x1b]7501;blocked\x07", SessionStatus::Waiting),
+            (b"\x1b]7501;done\x07", SessionStatus::Idle),
+            (b"\x1b]7501;error\x07", SessionStatus::Failed),
+        ] {
+            term.feed_output(seq);
+            super::refresh_statuses(&state, &mut last);
+            let row = state.store.get_session("s-osc").unwrap().unwrap();
+            assert_eq!(row.status, want, "{seq:?}");
+            assert_eq!(row.ended_at, None);
+        }
+
+        // RIS releases OSC ownership and moves OSC-set Failed (ended_at=None)
+        // back to the output heuristic.
+        term.feed_output(b"\x1bc");
+        super::refresh_statuses(&state, &mut last);
+        let row = state.store.get_session("s-osc").unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Working);
+        assert_eq!(row.ended_at, None);
+
+        // Repeated OSC 7501 working clears hook-set Waiting even when `last`
+        // already cached Working.
+        term.feed_output(b"\x1b]7501;working\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-osc").unwrap().unwrap().status,
+            SessionStatus::Working
+        );
+
+        state
+            .store
+            .modify_session("s-osc", |s| {
+                s.status = SessionStatus::Waiting;
+            })
+            .unwrap();
+        // Without a new OSC emission, hook-set Waiting is preserved.
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-osc").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // Emitting OSC 7501 working again bypasses `last` and clears Waiting.
+        term.feed_output(b"\x1b]7501;working\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-osc").unwrap().unwrap().status,
+            SessionStatus::Working
+        );
+    }
+
+    #[test]
+    fn refresh_statuses_never_overwrites_real_ended_session() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+
+        let (_dir, state) = test_session_state("s-ended", SessionStatus::Working);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-ended");
+        let res = state.terminals.reserve("s-ended").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+
+        // Simulate a real process exit recorded in the store.
+        state
+            .store
+            .modify_session("s-ended", |s| {
+                s.status = SessionStatus::Failed;
+                s.ended_at = Some(12345);
+            })
+            .unwrap();
+
+        term.feed_output(b"\x1b]7501;working\x07");
+        super::refresh_statuses(&state, &mut last);
+        let row = state.store.get_session("s-ended").unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Failed);
+        assert_eq!(row.ended_at, Some(12345));
+
+        term.feed_output(b"\x1bc\x1b]9;still ended\x07");
+        super::refresh_statuses(&state, &mut last);
+        let row = state.store.get_session("s-ended").unwrap().unwrap();
+        assert_eq!(row.status, SessionStatus::Failed);
+        assert_eq!(row.ended_at, Some(12345));
+    }
+
+    #[test]
+    fn refresh_statuses_notification_raises_and_clears_waiting_without_stealing_hook() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        // Case 1: Notification on Idle raises Waiting, client_input clears it.
+        let (_dir, state) = test_session_state("s-notify", SessionStatus::Idle);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-notify");
+        let res = state.terminals.reserve("s-notify").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+        last.insert("s-notify".to_string(), SessionStatus::Idle);
+
+        term.feed_output(b"\x1b]9;Needs your input\x07");
+        // Backdate last_output so heuristic activity is Idle.
+        term.set_last_output(Some(Instant::now() - Duration::from_secs(10)));
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-notify").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // Stays Waiting across ticks until user input or later output.
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-notify").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // User input releases Waiting back to heuristic Idle.
+        term.client_input(b"\r".to_vec());
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-notify").unwrap().unwrap().status,
+            SessionStatus::Idle
+        );
+
+        // Case 2: Notification on already-Waiting (hook-owned) session must NOT
+        // arm notify_waiting, so subsequent output does NOT clear Waiting.
+        state
+            .store
+            .modify_session("s-notify", |s| {
+                s.status = SessionStatus::Waiting;
+            })
+            .unwrap();
+        term.feed_output(b"\x1b]777;notify;Hook;Still waiting\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-notify").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // Subsequent non-notification output must NOT clear hook-owned Waiting.
+        term.feed_output(b"spinner redraw\r\n");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-notify").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+    }
+
+    #[test]
+    fn refresh_statuses_second_notification_after_release_does_not_stick_waiting() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+
+        let (_dir, state) = test_session_state("s-h1", SessionStatus::Idle);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-h1");
+        let res = state.terminals.reserve("s-h1").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+
+        // First notification -> tick moves to Waiting and arms notify_waiting.
+        term.feed_output(b"\x1b]9;First prompt\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-h1").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // Output releases notify_waiting (notify_released = true), then a second
+        // notification arrives before the next tick.
+        term.feed_output(b"working...\r\n");
+        term.feed_output(b"\x1b]9;Second prompt\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-h1").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // Subsequent output + tick must cleanly release Waiting.
+        term.feed_output(b"continuing...\r\n");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-h1").unwrap().unwrap().status,
+            SessionStatus::Working
+        );
+    }
+
+    #[test]
+    fn refresh_statuses_ris_while_notify_waiting_leaves_waiting() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+
+        let (_dir, state) = test_session_state("s-h2", SessionStatus::Idle);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-h2");
+        let res = state.terminals.reserve("s-h2").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+
+        term.feed_output(b"\x1b]9;Waiting now\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-h2").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // RIS while notify_waiting is armed must release Waiting on the next tick.
+        term.feed_output(b"\x1bc");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-h2").unwrap().unwrap().status,
+            SessionStatus::Working
+        );
+    }
+
+    #[test]
+    fn refresh_statuses_ris_plus_notification_in_same_chunk_transfers_waiting_ownership() {
+        use blirp_core::model::SessionStatus;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let (_dir, state) = test_session_state("s-m1", SessionStatus::Working);
+        let term = crate::pty::Terminal::new_dummy_for_test("s-m1");
+        let res = state.terminals.reserve("s-m1").unwrap();
+        res.fill(term.clone());
+        let mut last = HashMap::new();
+
+        // OSC 7501 blocked sets Waiting.
+        term.feed_output(b"\x1b]7501;blocked\x07");
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-m1").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // RIS + OSC 9 in the same chunk transfers Waiting ownership to notify_waiting.
+        term.feed_output(b"\x1bc\x1b]9;Need approval\x07");
+        term.set_last_output(Some(Instant::now() - Duration::from_secs(10)));
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-m1").unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+
+        // User input then cleanly releases Waiting.
+        term.client_input(b"\r".to_vec());
+        super::refresh_statuses(&state, &mut last);
+        assert_eq!(
+            state.store.get_session("s-m1").unwrap().unwrap().status,
+            SessionStatus::Idle
+        );
     }
 }

@@ -11,9 +11,48 @@
 //! [`Modes::replay`] turns them back into escape sequences, like VS Code's
 //! serialize addon does for its reconnects.
 
+use blirp_core::model::SessionStatus;
+
+/// Maximum raw bytes copied from an OSC payload before UTF-8 decoding.
+const MAX_OSC_RAW_BYTES: usize = 2048;
+/// Maximum byte length of cleaned OSC notification text (UTF-8 char boundary).
+const MAX_OSC_TEXT_BYTES: usize = 512;
+/// Maximum in-flight multi-chunk OSC 99 notification IDs.
+const MAX_OSC99_PENDING: usize = 16;
+/// Maximum byte length of an OSC 99 notification ID.
+const MAX_OSC99_ID_BYTES: usize = 64;
+
+/// Agent session status reported via OSC 7501.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscStatus {
+    Working,
+    Idle,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl OscStatus {
+    pub fn to_session_status(self) -> SessionStatus {
+        match self {
+            Self::Working => SessionStatus::Working,
+            Self::Idle | Self::Done => SessionStatus::Idle,
+            Self::Blocked => SessionStatus::Waiting,
+            Self::Error => SessionStatus::Failed,
+        }
+    }
+}
+
+/// Terminal notification reported via OSC 9, 99, or 777.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OscNotification {
+    pub title: Option<String>,
+    pub body: String,
+}
+
 /// What [`Modes::advance`] saw that the caller must act on before vt100
 /// processes the same byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Event {
     None,
     /// The byte ends a switch to the alternate screen (`?1049h`, `?47h`)
@@ -24,6 +63,12 @@ pub(super) enum Event {
     /// The byte ends a kitty keyboard query (`CSI ? u`); the answer is
     /// [`Modes::kitty_reply`].
     KittyQuery,
+    /// The byte ends an OSC 7501 status update.
+    OscStatus(OscStatus),
+    /// The byte ends an OSC 9 / 99 / 777 notification.
+    OscNotify(OscNotification),
+    /// The byte ends RIS (`ESC c`).
+    Reset,
 }
 
 /// Which screen a per-screen setting (kitty flags) belongs to.
@@ -163,8 +208,313 @@ impl State {
     }
 }
 
+#[derive(Debug, Default)]
+struct PendingOsc99 {
+    title: Vec<u8>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct Osc99Assembler {
+    pending: Vec<(String, PendingOsc99)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc99Part {
+    Title,
+    Body,
+    Ignore,
+}
+
+impl Osc99Assembler {
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn dispatch(&mut self, params: &[&[u8]]) -> Option<OscNotification> {
+        if params.len() < 2 {
+            return None;
+        }
+        let meta_raw = &params[1][..params[1].len().min(MAX_OSC_RAW_BYTES)];
+        let meta = std::str::from_utf8(meta_raw).ok()?;
+
+        let mut id = String::new();
+        let mut done = true;
+        let mut part = Osc99Part::Title;
+        let mut base64 = false;
+
+        for item in meta.split(':') {
+            if item.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = item.split_once('=') else {
+                continue;
+            };
+            match k {
+                "i" => {
+                    id.clear();
+                    for c in v.chars() {
+                        if id.len() + c.len_utf8() > MAX_OSC99_ID_BYTES {
+                            break;
+                        }
+                        id.push(c);
+                    }
+                }
+                "d" => match v {
+                    "0" => done = false,
+                    "1" => done = true,
+                    _ => return None,
+                },
+                "p" => match v {
+                    "title" => part = Osc99Part::Title,
+                    "body" => part = Osc99Part::Body,
+                    _ => part = Osc99Part::Ignore,
+                },
+                "e" => match v {
+                    "0" => base64 = false,
+                    "1" => base64 = true,
+                    _ => return None,
+                },
+                _ => {}
+            }
+        }
+
+        if part == Osc99Part::Ignore {
+            return None;
+        }
+
+        let raw_payload = if params.len() >= 3 {
+            join_raw_capped(&params[2..], b';', MAX_OSC_RAW_BYTES)
+        } else {
+            Vec::new()
+        };
+        let payload = if base64 {
+            decode_base64(&raw_payload)?
+        } else {
+            raw_payload
+        };
+
+        if !done {
+            let entry = if let Some((_, existing)) = self.pending.iter_mut().find(|(k, _)| k == &id)
+            {
+                existing
+            } else {
+                if self.pending.len() >= MAX_OSC99_PENDING {
+                    self.pending.remove(0);
+                }
+                self.pending.push((id, PendingOsc99::default()));
+                let last = self.pending.len() - 1;
+                &mut self.pending[last].1
+            };
+            match part {
+                Osc99Part::Title => push_capped(&mut entry.title, &payload),
+                Osc99Part::Body => push_capped(&mut entry.body, &payload),
+                Osc99Part::Ignore => {}
+            }
+            return None;
+        }
+
+        let mut entry = if let Some(pos) = self.pending.iter().position(|(k, _)| k == &id) {
+            self.pending.remove(pos).1
+        } else {
+            PendingOsc99::default()
+        };
+        match part {
+            Osc99Part::Title => push_capped(&mut entry.title, &payload),
+            Osc99Part::Body => push_capped(&mut entry.body, &payload),
+            Osc99Part::Ignore => {}
+        }
+
+        let title = clean_osc_text(&entry.title);
+        let body = clean_osc_text(&entry.body);
+        if title.is_empty() && body.is_empty() {
+            return None;
+        }
+        Some(OscNotification {
+            title: (!title.is_empty()).then_some(title),
+            body,
+        })
+    }
+}
+
+fn push_capped(dst: &mut Vec<u8>, src: &[u8]) {
+    let remain = MAX_OSC_RAW_BYTES.saturating_sub(dst.len());
+    let take = src.len().min(remain);
+    dst.extend_from_slice(&src[..take]);
+}
+
+fn join_raw_capped(parts: &[&[u8]], sep: u8, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if i > 0 {
+            out.push(sep);
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+        let remain = max_bytes - out.len();
+        let take = part.len().min(remain);
+        out.extend_from_slice(&part[..take]);
+    }
+    out
+}
+
+fn clean_osc_text(raw: &[u8]) -> String {
+    let capped = &raw[..raw.len().min(MAX_OSC_RAW_BYTES)];
+    let decoded = String::from_utf8_lossy(capped);
+    let trimmed = decoded.trim();
+    let mut cleaned = String::with_capacity(trimmed.len().min(MAX_OSC_TEXT_BYTES));
+    for c in trimmed.chars() {
+        let mapped = match c {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                ) =>
+            {
+                continue;
+            }
+            c => c,
+        };
+        if cleaned.len() + mapped.len_utf8() > MAX_OSC_TEXT_BYTES {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    cleaned.trim().to_string()
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let capped = &input[..input.len().min(MAX_OSC_RAW_BYTES)];
+    let mut out = Vec::with_capacity((capped.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut saw_pad = false;
+
+    for &b in capped {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf[count] = val;
+        count += 1;
+        if count == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            count = 0;
+        }
+    }
+
+    match count {
+        0 => Some(out),
+        1 => None,
+        2 => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            Some(out)
+        }
+        3 => {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn parse_osc_status_token(token: &str) -> Option<OscStatus> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "working" => Some(OscStatus::Working),
+        "idle" => Some(OscStatus::Idle),
+        "blocked" => Some(OscStatus::Blocked),
+        "done" => Some(OscStatus::Done),
+        "error" => Some(OscStatus::Error),
+        _ => None,
+    }
+}
+
+fn parse_osc_7501(params: &[&[u8]]) -> Option<OscStatus> {
+    if params.len() < 2 {
+        return None;
+    }
+    for part in &params[1..] {
+        let capped = &part[..part.len().min(MAX_OSC_RAW_BYTES)];
+        if let Ok(s) = std::str::from_utf8(capped) {
+            let trimmed = s.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim().eq_ignore_ascii_case("status")
+            {
+                return parse_osc_status_token(v);
+            }
+        }
+    }
+    let first = &params[1][..params[1].len().min(MAX_OSC_RAW_BYTES)];
+    let s = std::str::from_utf8(first).ok()?;
+    parse_osc_status_token(s)
+}
+
+fn parse_osc_9(params: &[&[u8]]) -> Option<OscNotification> {
+    if params.len() < 2 {
+        return None;
+    }
+    let p1 = params[1].trim_ascii();
+    // Ignore all ConEmu / Windows Terminal numeric `9;<digits>` commands
+    // (e.g. `9;4` progress, `9;9;C:\path` cwd, `9;12`).
+    if !p1.is_empty() && p1.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let raw = join_raw_capped(&params[1..], b';', MAX_OSC_RAW_BYTES);
+    let body = clean_osc_text(&raw);
+    if body.is_empty() {
+        return None;
+    }
+    Some(OscNotification { title: None, body })
+}
+
+fn parse_osc_777(params: &[&[u8]]) -> Option<OscNotification> {
+    if params.len() < 3 || !params[1].eq_ignore_ascii_case(b"notify") {
+        return None;
+    }
+    let title = clean_osc_text(params[2]);
+    let body = if params.len() >= 4 {
+        let raw = join_raw_capped(&params[3..], b';', MAX_OSC_RAW_BYTES);
+        clean_osc_text(&raw)
+    } else {
+        String::new()
+    };
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    Some(OscNotification {
+        title: (!title.is_empty()).then_some(title),
+        body,
+    })
+}
+
 struct Performer<'a> {
     state: &'a mut State,
+    osc99: &'a mut Osc99Assembler,
     event: Event,
     /// Set by every callback that leaves the parser in its ground state.
     ground: &'a mut bool,
@@ -182,8 +532,36 @@ impl vte::Perform for Performer<'_> {
         *self.ground = true;
     }
 
-    fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
-        *self.ground = true;
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        // When terminated by ESC (ST), vte is in Escape state awaiting `\` (or
+        // the start of another sequence), NOT in ground state.
+        *self.ground = bell_terminated;
+        let Some(&cmd) = params.first() else {
+            return;
+        };
+        match cmd {
+            b"7501" => {
+                if let Some(status) = parse_osc_7501(params) {
+                    self.event = Event::OscStatus(status);
+                }
+            }
+            b"9" => {
+                if let Some(notif) = parse_osc_9(params) {
+                    self.event = Event::OscNotify(notif);
+                }
+            }
+            b"777" => {
+                if let Some(notif) = parse_osc_777(params) {
+                    self.event = Event::OscNotify(notif);
+                }
+            }
+            b"99" => {
+                if let Some(notif) = self.osc99.dispatch(params) {
+                    self.event = Event::OscNotify(notif);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn unhook(&mut self) {
@@ -202,7 +580,11 @@ impl vte::Perform for Performer<'_> {
         *self.ground = true;
         let s = &mut *self.state;
         match (intermediates, byte) {
-            ([], b'c') => *s = State::new(s.rows), // RIS
+            ([], b'c') => {
+                *s = State::new(s.rows); // RIS
+                self.osc99.clear();
+                self.event = Event::Reset;
+            }
             ([], b'=') => s.application_keypad = true,
             ([], b'>') => s.application_keypad = false,
             ([], b'n') => s.gl = 2, // LS2
@@ -315,6 +697,7 @@ impl vte::Perform for Performer<'_> {
 pub(super) struct Modes {
     parser: vte::Parser,
     state: State,
+    osc99: Osc99Assembler,
     /// No sequence is in progress (conservatively: after a cancelled one
     /// this stays false until the next printed character).
     ground: bool,
@@ -325,6 +708,7 @@ impl Modes {
         Self {
             parser: vte::Parser::new(),
             state: State::new(rows),
+            osc99: Osc99Assembler::default(),
             ground: true,
         }
     }
@@ -336,6 +720,7 @@ impl Modes {
         }
         let mut p = Performer {
             state: &mut self.state,
+            osc99: &mut self.osc99,
             event: Event::None,
             ground: &mut self.ground,
         };
@@ -355,6 +740,7 @@ impl Modes {
         if n > 0 {
             let mut p = Performer {
                 state: &mut self.state,
+                osc99: &mut self.osc99,
                 event: Event::None,
                 ground: &mut self.ground,
             };
@@ -695,5 +1081,191 @@ mod tests {
         let mut p = Emulator::new(4, 20, SCROLLBACK);
         p.feed(b"\x1b[?1004h\x1b[>1u\x1b[3 q\x1b[2;3r\x1bc");
         assert_eq!(p.modes.state, State::new(4));
+    }
+
+    #[test]
+    fn osc_7501_bare_and_key_value_parsing() {
+        let mut p = Emulator::new(4, 20, 0);
+        for (seq, want) in [
+            (&b"\x1b]7501;working\x07"[..], OscStatus::Working),
+            (b"\x1b]7501;idle\x1b\\", OscStatus::Idle),
+            (b"\x1b]7501;blocked\x07", OscStatus::Blocked),
+            (b"\x1b]7501;done\x1b\\", OscStatus::Done),
+            (b"\x1b]7501;error\x07", OscStatus::Error),
+            (b"\x1b]7501;status=working\x07", OscStatus::Working),
+            (b"\x1b]7501;foo=1;status=BLOCKED\x1b\\", OscStatus::Blocked),
+        ] {
+            p.feed(seq);
+            assert_eq!(p.osc_status, Some(want), "{seq:?}");
+        }
+        let seq_before = p.osc_seq;
+        // Unknown / malformed values are ignored without changing state.
+        p.feed(b"\x1b]7501;unknown\x07\x1b]7501;status=bogus\x07\x1b]7501;\x07\x1b]7501\x07");
+        assert_eq!(p.osc_status, Some(OscStatus::Blocked));
+        assert_eq!(p.osc_seq, seq_before);
+        // RIS clears OSC status ownership.
+        p.feed(b"\x1bc");
+        assert_eq!(p.osc_status, None);
+        assert_eq!(p.osc_seq, seq_before + 1);
+    }
+
+    #[test]
+    fn osc_9_ignores_conemu_numeric_commands_and_accepts_text() {
+        let mut p = Emulator::new(4, 20, 0);
+        p.feed(b"\x1b]9;4;1;50\x07\x1b]9;9;C:\\foo\\bar\x1b\\\x1b]9;12\x07\x1b]9;0\x07\x1b]9;\x07");
+        assert_eq!(p.last_notification, None);
+        assert_eq!(p.notify_seq, 0);
+
+        p.feed(b"\x1b]9;Build finished; 0 errors\x07");
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: None,
+                body: "Build finished; 0 errors".to_string(),
+            })
+        );
+        assert_eq!(p.notify_seq, 1);
+    }
+
+    #[test]
+    fn osc_777_notify_parsing() {
+        let mut p = Emulator::new(4, 20, 0);
+        // Non-notify subcommands are ignored.
+        p.feed(b"\x1b]777;other;Title;Body\x07");
+        assert_eq!(p.last_notification, None);
+
+        p.feed(b"\x1b]777;notify;Agent;Needs approval; click here\x1b\\");
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: Some("Agent".to_string()),
+                body: "Needs approval; click here".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn osc_99_multi_chunk_base64_and_pending_cap() {
+        let mut p = Emulator::new(4, 20, 0);
+        // Multi-chunk with i=job1, d=0 for title + first body half, d=1 with base64 body half.
+        p.feed(b"\x1b]99;i=job1:d=0:p=title;Task\x1b\\");
+        assert_eq!(p.last_notification, None);
+        p.feed(b"\x1b]99;i=job1:d=0:p=body;Hello \x1b\\");
+        assert_eq!(p.last_notification, None);
+        // "world!" in base64 is "d29ybGQh".
+        p.feed(b"\x1b]99;i=job1:d=1:p=body:e=1;d29ybGQh\x1b\\");
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: Some("Task".to_string()),
+                body: "Hello world!".to_string(),
+            })
+        );
+
+        // Pending IDs are capped at 16 (oldest evicted).
+        for n in 0..20 {
+            p.feed(format!("\x1b]99;i=id{n}:d=0:p=body;msg{n}\x07").as_bytes());
+        }
+        assert_eq!(p.modes.osc99.pending.len(), MAX_OSC99_PENDING);
+        // id0 was evicted, so finalizing it with empty body produces nothing.
+        let before = p.notify_seq;
+        p.feed(b"\x1b]99;i=id0:d=1:p=body;\x07");
+        assert_eq!(p.notify_seq, before);
+        // id19 is still present and completes cleanly.
+        p.feed(b"\x1b]99;i=id19:d=1:p=body;!\x07");
+        assert_eq!(p.notify_seq, before + 1);
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: None,
+                body: "msg19!".to_string(),
+            })
+        );
+
+        // Malformed base64 is ignored without panic.
+        let before = p.notify_seq;
+        p.feed(b"\x1b]99;e=1;!!!not-base64!!!\x07");
+        assert_eq!(p.notify_seq, before);
+    }
+
+    #[test]
+    fn osc_text_truncates_on_utf8_char_boundary_and_caps_raw_bytes() {
+        let mut p = Emulator::new(4, 20, 0);
+        // 4-byte emoji repeated 1000 times (4000 bytes > 2 KiB raw cap and > 512 byte text cap).
+        let mut seq = Vec::from(&b"\x1b]9;"[..]);
+        for _ in 0..1000 {
+            seq.extend_from_slice("\u{1f680}".as_bytes());
+        }
+        seq.push(0x07);
+        p.feed(&seq);
+        let notif = p.last_notification.expect("notification recorded");
+        assert!(notif.body.len() <= MAX_OSC_TEXT_BYTES);
+        assert_eq!(notif.body.len(), 512); // 128 * 4-byte chars
+        assert!(notif.body.chars().all(|c| c == '\u{1f680}'));
+    }
+
+    #[test]
+    fn osc_chunked_feeds_and_split_utf8() {
+        let mut p = Emulator::new(4, 20, 0);
+        // Feed 1 byte at a time, including a 2-byte UTF-8 char (U+00E9 = C3 A9).
+        let bytes = b"\x1b]9;caf\xc3\xa9 ready\x1b\\\x1b]7501;working\x07";
+        for &b in bytes {
+            p.feed(&[b]);
+        }
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: None,
+                body: "caf\u{e9} ready".to_string(),
+            })
+        );
+        assert_eq!(p.osc_status, Some(OscStatus::Working));
+    }
+
+    // Regression: ESC-terminated OSC immediately followed by another OSC or CSI
+    // must keep `ground = false` across the ESC so `advance_quiet` never swallows
+    // the next sequence or trips `debug_assert_eq!(p.event, Event::None)`.
+    #[test]
+    fn esc_terminated_osc_followed_immediately_by_osc_or_csi() {
+        let mut p = Emulator::new(4, 20, 0);
+        // ESC-terminated OSC immediately followed by another OSC (no `\` ST).
+        p.feed(b"\x1b]7501;working\x1b]7501;done\x07");
+        assert_eq!(p.osc_status, Some(OscStatus::Done));
+        assert_eq!(p.osc_seq, 2);
+
+        // ESC-terminated OSC immediately followed by a CSI mode toggle.
+        p.feed(b"\x1b]7501;blocked\x1b[?1004h");
+        assert_eq!(p.osc_status, Some(OscStatus::Blocked));
+        assert!(p.modes.state.focus_reporting);
+
+        // Standard ST-terminated OSC followed immediately by another OSC.
+        p.feed(b"\x1b]7501;idle\x1b\\\x1b]9;hi\x1b\\");
+        assert_eq!(p.osc_status, Some(OscStatus::Idle));
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: None,
+                body: "hi".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn osc_text_strips_bidi_and_invisible_format_chars() {
+        let mut p = Emulator::new(4, 20, 0);
+        // Only invisible / bidi chars must be dropped as an empty notification.
+        p.feed("\x1b]9;\u{FEFF}\u{202E}\u{200B}\u{2066}\x07".as_bytes());
+        assert_eq!(p.last_notification, None);
+        assert_eq!(p.notify_seq, 0);
+
+        p.feed("\x1b]9;\u{FEFF} safe \u{202E}text\u{200F}\u{2069} \x07".as_bytes());
+        assert_eq!(
+            p.last_notification,
+            Some(OscNotification {
+                title: None,
+                body: "safe text".to_string(),
+            })
+        );
+        assert_eq!(p.notify_seq, 1);
     }
 }

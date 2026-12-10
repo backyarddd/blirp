@@ -404,6 +404,13 @@ pub fn handle(
         }
         s.last_activity_at = now;
     })?;
+    if event == HookEvent::Notification
+        && let Some(term) = state.terminals.get(&updated.id)
+    {
+        // Hook-owned Waiting takes precedence over any notification-armed wait
+        // so later terminal redraw output cannot clear an active approval prompt.
+        term.disarm_notify_wait();
+    }
     state.emit(if created {
         ServerEvent::SessionCreated {
             session: updated.clone(),
