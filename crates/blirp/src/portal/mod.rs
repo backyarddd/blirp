@@ -6,6 +6,8 @@
 //! by redeeming a one-time invite link (5 minutes, single use, redemption
 //! rate limited per client address). Devices start without terminal control.
 
+pub mod tailscale;
+
 use crate::api::{ApiError, ApiResult, DEVICE_COOKIE, Principal};
 use crate::state::SharedState;
 use anyhow::Context as _;
@@ -44,8 +46,8 @@ pub struct PortalState {
     running: Mutex<Option<Running>>,
     /// SHA-256(invite token) -> expiry.
     invites: Mutex<HashMap<String, i64>>,
-    /// Redemption attempts per client address in the current window.
-    attempts: Mutex<HashMap<IpAddr, (i64, u32)>>,
+    /// Redemption attempts per client key in the current window.
+    attempts: Mutex<HashMap<String, (i64, u32)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -335,6 +337,34 @@ fn login_error(status: StatusCode, message: &str) -> Response {
     ApiError::new(status, "invalid_invite", message).into_response()
 }
 
+/// Key invite-redemption rate limiting by client identity. Only when the peer
+/// is loopback (e.g. proxied by `tailscale serve` on 127.0.0.1) do we trust
+/// proxy headers (`Tailscale-User-Login`, then first `X-Forwarded-For` IP).
+/// Direct non-loopback peers always key strictly on `peer` so headers cannot
+/// be spoofed to bypass rate limits.
+fn rate_limit_key(peer: IpAddr, headers: &HeaderMap) -> String {
+    if peer.is_loopback() {
+        if let Some(user) = headers
+            .get("tailscale-user-login")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        {
+            return format!("ts:{user}");
+        }
+        if let Some(last_ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
+            .map(str::trim)
+            .and_then(|s| s.parse::<IpAddr>().ok())
+        {
+            return format!("xff:{last_ip}");
+        }
+    }
+    peer.to_string()
+}
+
 /// `GET /device-login?invite=` (portal only): redeem a one-time invite,
 /// set the device cookie and go to the app.
 pub async fn device_login(
@@ -344,10 +374,11 @@ pub async fn device_login(
     q: Result<Query<LoginQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let now = blirp_core::now_ms();
+    let key = rate_limit_key(peer.ip(), &headers);
     {
         let mut attempts = lock(&state.sync.portal.attempts);
         attempts.retain(|_, (start, _)| now - *start < RATE_WINDOW_MS);
-        let entry = attempts.entry(peer.ip()).or_insert((now, 0));
+        let entry = attempts.entry(key).or_insert((now, 0));
         entry.1 += 1;
         if entry.1 > RATE_MAX {
             return ApiError::new(
@@ -458,5 +489,43 @@ mod tests {
         assert_ne!(fingerprint(&fixed), fingerprint(&moved));
         tls_config(fixed, key).unwrap();
         assert!(!dir.path().join("key.pem.tmp").exists());
+    }
+
+    #[test]
+    fn rate_limit_key_respects_loopback_proxy_only() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "192.0.2.55".parse().unwrap();
+
+        // Loopback with Tailscale-User-Login prefers it over X-Forwarded-For.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "tailscale-user-login",
+            HeaderValue::from_static("alice@example.com"),
+        );
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("100.64.0.9, 127.0.0.1"),
+        );
+        assert_eq!(rate_limit_key(loopback, &h), "ts:alice@example.com");
+
+        // Loopback with only X-Forwarded-For uses the right-most valid IP (nearest proxy).
+        let mut xff_only = HeaderMap::new();
+        xff_only.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.5, 100.64.0.9"),
+        );
+        assert_eq!(rate_limit_key(loopback, &xff_only), "xff:100.64.0.9");
+
+        // Invalid X-Forwarded-For falls back to peer IP.
+        let mut bad_xff = HeaderMap::new();
+        bad_xff.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(rate_limit_key(loopback, &bad_xff), "127.0.0.1");
+
+        // Loopback with no proxy headers falls back to peer IP.
+        assert_eq!(rate_limit_key(loopback, &HeaderMap::new()), "127.0.0.1");
+
+        // Non-loopback peer cannot spoof Tailscale-User-Login or X-Forwarded-For.
+        assert_eq!(rate_limit_key(remote, &h), "192.0.2.55");
+        assert_eq!(rate_limit_key(remote, &xff_only), "192.0.2.55");
     }
 }

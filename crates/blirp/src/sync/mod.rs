@@ -111,6 +111,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/sync/leave", post(leave))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/browser-invite", post(browser_invite))
+        .route("/api/portal/tailscale", get(portal_tailscale))
         .route(
             "/api/devices/{id}",
             delete(revoke_device).patch(patch_device),
@@ -582,6 +583,14 @@ async fn list_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<Device
 
 async fn browser_invite(State(s): State<SharedState>, _: Admin) -> ApiResult<Json<BrowserInvite>> {
     crate::portal::create_invite(&s).map(Json)
+}
+
+async fn portal_tailscale(
+    State(s): State<SharedState>,
+    _: Admin,
+) -> ApiResult<Json<crate::portal::tailscale::TailscaleStatus>> {
+    let lan_port = s.config().portal.lan_port;
+    Ok(Json(crate::portal::tailscale::probe(lan_port).await))
 }
 
 /// Revoke a paired machine on the hub: device + (replicated) machine row,

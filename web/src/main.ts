@@ -30,6 +30,14 @@ window.addEventListener('hashchange', () => {
   }
 });
 
+if (!('__TAURI_INTERNALS__' in window) && 'serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Best-effort registration (e.g. untrusted self-signed LAN certificate).
+    });
+  });
+}
+
 const target = document.getElementById('app');
 if (!target) throw new Error('#app mount point missing from index.html');
 
