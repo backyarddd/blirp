@@ -393,13 +393,40 @@ pub fn diff(root: &Path, rel_path: Option<&str>, cap: usize) -> Result<(String, 
 
 /// `git worktree add <path> -b <branch>` in the repo at `repo`.
 pub fn worktree_add(repo: &Path, path: &Path, branch: &str) -> Result<(), GitError> {
+    worktree_add_from(repo, path, branch, None)
+}
+
+/// `git worktree add -b <branch> <path> [<base_ref>]` in the repo at `repo`.
+pub fn worktree_add_from(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    base_ref: Option<&str>,
+) -> Result<(), GitError> {
     let path_s = path.to_string_lossy();
-    git(
-        repo,
-        &["worktree", "add", &path_s, "-b", branch],
-        MAX_OUTPUT,
-    )
-    .map(|_| ())
+    let trimmed_base = base_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(base) = trimmed_base {
+        validate_ref_name(base)?;
+        let commit_ref = format!("{base}^{{commit}}");
+        git(
+            repo,
+            &["rev-parse", "--verify", "--end-of-options", &commit_ref],
+            MAX_OUTPUT,
+        )?;
+        git(
+            repo,
+            &["worktree", "add", "-b", branch, &path_s, base],
+            MAX_OUTPUT,
+        )
+        .map(|_| ())
+    } else {
+        git(
+            repo,
+            &["worktree", "add", &path_s, "-b", branch],
+            MAX_OUTPUT,
+        )
+        .map(|_| ())
+    }
 }
 
 /// Remove linked worktree `path` of the repo whose main work tree is
@@ -2633,5 +2660,51 @@ u UU N... 100644 100644 100644 100644 a b c conflict.rs\0\
         assert_eq!(issues[0].number, 77);
         assert_eq!(issues[0].author.as_deref(), Some("dave"));
         assert_eq!(issues[0].labels, vec!["bug".to_string(), "git".to_string()]);
+    }
+
+    #[test]
+    fn worktree_add_from_branches_from_base_and_rejects_bad_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        std::fs::write(
+            repo.join("a.txt"),
+            "base
+",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // Create a separate base branch with a distinct commit, then move HEAD ahead on main.
+        run_git(&repo, &["branch", "release-base"]);
+        std::fs::write(
+            repo.join("a.txt"),
+            "main-later
+",
+        )
+        .unwrap();
+        run_git(&repo, &["commit", "-am", "main advance"]);
+
+        // Reject flag-like base_ref
+        let bad_wt = dir.path().join("wt-bad");
+        let err = worktree_add_from(&repo, &bad_wt, "blirp/bad", Some("--orphan")).unwrap_err();
+        assert!(err.to_string().contains("'-'"), "unexpected error: {err}");
+
+        // Reject non-existent base_ref
+        let missing_wt = dir.path().join("wt-missing");
+        assert!(
+            worktree_add_from(&repo, &missing_wt, "blirp/missing", Some("does-not-exist")).is_err()
+        );
+
+        // Branch from release-base (not main HEAD)
+        let wt = dir.path().join("wt-from-base");
+        worktree_add_from(&repo, &wt, "blirp/from-base", Some("release-base")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.join("a.txt")).unwrap().trim(),
+            "base"
+        );
+        assert_eq!(current_branch(&wt).as_deref(), Some("blirp/from-base"));
     }
 }

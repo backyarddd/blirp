@@ -19,7 +19,11 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_CAPTURED_BYTES: usize = 32 * 1024;
 
-pub(crate) fn build_shell_command(command_str: &str, workdir: &Path) -> tokio::process::Command {
+pub(crate) fn build_shell_command(
+    command_str: &str,
+    workdir: &Path,
+    extra_env: &[(String, String)],
+) -> tokio::process::Command {
     #[cfg(windows)]
     let std_cmd = {
         if blirp_core::process::which("pwsh").is_some() {
@@ -56,7 +60,13 @@ pub(crate) fn build_shell_command(command_str: &str, workdir: &Path) -> tokio::p
     cmd.current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env_remove("BLIRP_MCP_CONTROL");
+    for (k, v) in extra_env {
+        if !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL") {
+            cmd.env(k, v);
+        }
+    }
     cmd
 }
 
@@ -91,7 +101,7 @@ pub async fn run_shell(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut cmd = build_shell_command(command_str, &workdir);
+    let mut cmd = build_shell_command(command_str, &workdir, &ctx.extra_env);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(format!("failed to spawn shell command: {e}")),

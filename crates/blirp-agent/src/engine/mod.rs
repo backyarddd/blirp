@@ -158,6 +158,7 @@ pub struct StartHarnessSession {
     pub initial_prompt: Option<String>,
     pub inject_memory: bool,
     pub handoff_markdown: Option<String>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// Result returned when starting a harness session.
@@ -329,6 +330,7 @@ pub struct LiveHarnessSession {
     pub session_id: String,
     pub project_id: String,
     pub cwd: PathBuf,
+    extra_env: Vec<(String, String)>,
     managed_by_parent: bool,
     externally_managed: bool,
     state: Mutex<SessionRuntimeState>,
@@ -561,12 +563,31 @@ fn is_managed_child_session(session: &Session) -> bool {
 }
 
 impl LiveHarnessSession {
+    #[cfg(test)]
     fn new(
         store: &Arc<Store>,
         session: &Session,
         cwd: PathBuf,
         inject_memory: bool,
         pending_handoff: Option<String>,
+    ) -> Self {
+        Self::new_with_env(
+            store,
+            session,
+            cwd,
+            inject_memory,
+            pending_handoff,
+            Vec::new(),
+        )
+    }
+
+    fn new_with_env(
+        store: &Arc<Store>,
+        session: &Session,
+        cwd: PathBuf,
+        inject_memory: bool,
+        pending_handoff: Option<String>,
+        extra_env: Vec<(String, String)>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (closed_tx, _) = tokio::sync::watch::channel(false);
@@ -589,10 +610,18 @@ impl LiveHarnessSession {
         snapshot_events.extend(history.iter().cloned());
         let mut ring = VecDeque::with_capacity(REPLAY_RING_CAPACITY);
         ring.extend(history);
+        let sanitized_env: Vec<(String, String)> = extra_env
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL"))
+            .collect();
+        let code_mode_runtime = Arc::new(crate::code_mode::CodeModeRuntime::with_extra_env(
+            sanitized_env.clone(),
+        ));
         Self {
             session_id: session.id.clone(),
             project_id: session.project_id.clone(),
             cwd,
+            extra_env: sanitized_env,
             managed_by_parent: false,
             externally_managed: false,
             state: Mutex::new(SessionRuntimeState {
@@ -627,7 +656,7 @@ impl LiveHarnessSession {
             runtime_steer: crate::runtimes::RuntimeSteerQueue::new(),
             active_attached_subagents: Arc::new(AtomicUsize::new(0)),
             claimed_agy_transcripts: Arc::new(Mutex::new(HashSet::new())),
-            code_mode_runtime: Arc::new(crate::code_mode::CodeModeRuntime::new()),
+            code_mode_runtime,
             gate: Arc::new(ApprovalGate::new()),
             events_tx,
             closed_tx,
@@ -669,6 +698,7 @@ impl LiveHarnessSession {
             session_id: session.id.clone(),
             project_id: session.project_id.clone(),
             cwd,
+            extra_env: Vec::new(),
             managed_by_parent: true,
             externally_managed: session.origin == SessionOrigin::External,
             state: Mutex::new(SessionRuntimeState {
@@ -1828,6 +1858,11 @@ fn canonical_cwd_key(cwd: &Path) -> PathBuf {
     blirp_core::paths::path_key(&canon)
 }
 
+/// Optional callback that supplies extra environment variables (e.g. worktree
+/// ports and workspace paths) whenever a persisted session is attached to a
+/// live harness worker without explicit `extra_env`.
+pub type SessionEnvProvider = Arc<dyn Fn(&Session) -> Vec<(String, String)> + Send + Sync>;
+
 /// Top-level coordinator owning all live native/runtime harness sessions,
 /// HTTP client, MCP client pool, and OAuth PKCE state.
 #[derive(Clone)]
@@ -1846,6 +1881,7 @@ pub struct HarnessManager {
     claude_quota_cache: QuotaProbeCache,
     sessions: Arc<RwLock<HashMap<String, Arc<LiveHarnessSession>>>>,
     server_events: Option<broadcast::Sender<ServerEvent>>,
+    session_env_provider: Arc<RwLock<Option<SessionEnvProvider>>>,
 }
 
 impl HarnessManager {
@@ -1872,7 +1908,15 @@ impl HarnessManager {
             claude_quota_cache: Arc::new(tokio::sync::Mutex::new(None)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             server_events,
+            session_env_provider: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn set_session_env_provider(&self, provider: SessionEnvProvider) {
+        *self
+            .session_env_provider
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -1969,17 +2013,21 @@ impl HarnessManager {
     async fn claude_proxy_extra_env(
         &self,
         provider_id: &str,
-        mut extra_env: Vec<(String, String)>,
+        extra_env: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = extra_env
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL"))
+            .collect();
         if provider_id == "claude_code"
-            && !extra_env
+            && !out
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("ANTHROPIC_BASE_URL"))
             && let Some(url) = self.ensure_claude_quota_proxy_url().await
         {
-            extra_env.push(("ANTHROPIC_BASE_URL".to_string(), url));
+            out.push(("ANTHROPIC_BASE_URL".to_string(), url));
         }
-        extra_env
+        out
     }
 
     fn record_runtime_commands(
@@ -2077,12 +2125,13 @@ impl HarnessManager {
         req: StartHarnessSession,
     ) -> Result<StartHarnessResult, AgentError> {
         let sid = req.session.id.clone();
-        let live = Arc::new(LiveHarnessSession::new(
+        let live = Arc::new(LiveHarnessSession::new_with_env(
             &self.store,
             &req.session,
             req.cwd,
             req.inject_memory,
             req.handoff_markdown,
+            req.extra_env,
         ));
 
         {
@@ -2109,6 +2158,16 @@ impl HarnessManager {
     pub fn ensure_live_session(
         &self,
         session_id: &str,
+    ) -> Result<Arc<LiveHarnessSession>, AgentError> {
+        self.ensure_live_session_with_env(session_id, Vec::new())
+    }
+
+    /// Ensure a persisted native/runtime session has a live worker attached,
+    /// injecting extra_env when creating a new live worker.
+    pub fn ensure_live_session_with_env(
+        &self,
+        session_id: &str,
+        extra_env: Vec<(String, String)>,
     ) -> Result<Arc<LiveHarnessSession>, AgentError> {
         if let Some(existing) = self.get_live(session_id) {
             return Ok(existing);
@@ -2137,12 +2196,23 @@ impl HarnessManager {
         })?;
         let cwd = PathBuf::from(&updated.cwd);
         let cfg = self.current_config();
-        let live = Arc::new(LiveHarnessSession::new(
+        let extra_env = if extra_env.is_empty() {
+            let provider = self
+                .session_env_provider
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            provider.map(|p| p(&updated)).unwrap_or_default()
+        } else {
+            extra_env
+        };
+        let live = Arc::new(LiveHarnessSession::new_with_env(
             &self.store,
             &updated,
             cwd,
             cfg.memory.inject,
             None,
+            extra_env,
         ));
         {
             let mut map = self
@@ -2741,7 +2811,9 @@ impl HarnessManager {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
             {
-                let extra_env = self.claude_proxy_extra_env(&provider_id, Vec::new()).await;
+                let extra_env = self
+                    .claude_proxy_extra_env(&provider_id, live.extra_env.clone())
+                    .await;
                 crate::runtimes::compact_runtime_session(
                     &provider_id,
                     &cfg,
@@ -3416,6 +3488,7 @@ impl HarnessManager {
                             system_prompt_override: None,
                             code_mode: false,
                             code_mode_runtime: None,
+                            extra_env: Vec::new(),
                         },
                         Arc::new(ApprovalGate::new()),
                         tx,
@@ -4009,6 +4082,7 @@ impl HarnessManager {
                                     code_mode,
                                     code_mode_runtime: code_mode
                                         .then(|| live.code_mode_runtime.clone()),
+                                    extra_env: live.extra_env.clone(),
                                 },
                                 live.gate.clone(),
                                 tx,
@@ -4128,7 +4202,9 @@ impl HarnessManager {
                             has_ask_user_mcp,
                             ask_user_native,
                         );
-                        let extra_env = mgr.claude_proxy_extra_env(&provider_id, Vec::new()).await;
+                        let extra_env = mgr
+                            .claude_proxy_extra_env(&provider_id, live.extra_env.clone())
+                            .await;
                         let runtime_provider = provider_id.clone();
                         let (external_subagent, ext_subagent_task) =
                             mgr.spawn_external_subagent_router(live.clone());
@@ -4306,6 +4382,7 @@ impl HarnessManager {
                         subagent_spawner,
                         external_shell: Some(live.make_external_shell_callback()),
                         register_bg_shell_cancel: Some(live.make_bg_shell_registrar()),
+                        extra_env: live.extra_env.clone(),
                     });
                 let outcome = live
                     .code_mode_runtime
@@ -5038,6 +5115,7 @@ impl HarnessManager {
                                             code_mode_runtime: (parent_code_mode
                                                 && !code_exec_denied)
                                                 .then(|| child_live.code_mode_runtime.clone()),
+                                            extra_env: parent.extra_env.clone(),
                                         },
                                         parent.gate.clone(),
                                         tx,
@@ -5049,8 +5127,9 @@ impl HarnessManager {
                             EngineKind::Runtime => {
                                 let engine =
                                     RuntimeEngine::new(mgr.store.clone(), mgr.quota.clone());
-                                let extra_env =
-                                    mgr.claude_proxy_extra_env(&provider, Vec::new()).await;
+                                let extra_env = mgr
+                                    .claude_proxy_extra_env(&provider, parent.extra_env.clone())
+                                    .await;
                                 let (ext_cb, ext_subagent_task) = if can_spawn_children {
                                     let (cb, task) =
                                         mgr.spawn_external_subagent_router(child_live.clone());
@@ -9844,6 +9923,7 @@ mod tests {
             initial_prompt: None,
             inject_memory: false,
             handoff_markdown: None,
+            extra_env: Vec::new(),
         })
         .unwrap();
 

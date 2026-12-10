@@ -11,7 +11,7 @@ use blirp_core::git::{self, GitError};
 use blirp_core::model::{
     AddProjectFolder, CreateProject, GitBranchesResponse, GitHubIssue, GitHubIssuesResponse,
     MergeProject, PatchProject, ProjectMemory, ProjectSummary, RecordStatus, RemoveProjectFolder,
-    ServerEvent,
+    ServerEvent, WorktreeRecipeSummary,
 };
 use blirp_core::store::RecordFilter;
 use serde::Deserialize;
@@ -37,6 +37,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/projects/{id}/issues", get(project_issues))
         .route("/api/projects/{id}/issues/{number}", get(project_issue))
         .route("/api/projects/{id}/branches", get(project_branches))
+        .route(
+            "/api/projects/{id}/worktree-recipe",
+            get(project_worktree_recipe),
+        )
 }
 
 /// A project with no folder on any machine starts its sessions in this
@@ -427,6 +431,34 @@ async fn project_branches(
             current,
             branches,
         })
+    })
+    .await
+    .map(Json)
+}
+
+async fn project_worktree_recipe(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<WorktreeRecipeSummary>> {
+    let st = s.clone();
+    blocking(move || {
+        st.store.live_project(&id)?;
+        let Some(root) = st
+            .store
+            .local_roots(&id, &st.machine.id)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(crate::worktrees::empty_recipe_summary());
+        };
+        let Ok(Some(info)) = git::repo_info(&root) else {
+            return Ok(crate::worktrees::empty_recipe_summary());
+        };
+        let cfg = st.config();
+        Ok(crate::worktrees::recipe_summary(
+            &info.main_root,
+            &cfg.harness.trusted_worktree_projects,
+        ))
     })
     .await
     .map(Json)

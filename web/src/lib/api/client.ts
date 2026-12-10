@@ -3,6 +3,8 @@ import type {
   AgentInfo,
   AppliedFiles,
   ApprovalDecision,
+  ArchiveWorktreeRequest,
+  ArchiveWorktreeResponse,
   AttentionItem,
   Brief,
   BrowserInvite,
@@ -100,6 +102,8 @@ import type {
   UsageSummary,
   WikiPage,
   WorktreeInfo,
+  WorktreeRecipeSummary,
+  WorktreeScriptOutput,
   WsTicket,
 } from './types.gen';
 import { authToken } from './token';
@@ -331,6 +335,9 @@ export const api = {
       request<GitDiff>('GET', `${p(id)}/git/diff`, undefined, { path, root: q.root }),
     branches: (id: string, q: Rooted = {}) =>
       request<GitBranchesResponse>('GET', `${p(id)}/branches`, undefined, { root: q.root }),
+    /** Worktree lifecycle recipe summary and trust status for this project. */
+    worktreeRecipe: (id: string): Promise<WorktreeRecipeSummary> =>
+      request<WorktreeRecipeSummary>('GET', `${p(id)}/worktree-recipe`),
     issues: (id: string, q: Rooted = {}) =>
       request<GitHubIssuesResponse>('GET', `${p(id)}/issues`, undefined, { root: q.root }),
     issue: (id: string, number: number, q: Rooted = {}) =>
@@ -416,6 +423,12 @@ export const api = {
     delete: (id: string) => request<void>('DELETE', s(id)),
     /** 409 `worktree_dirty` unless `force`; the `blirp/<name>` branch is kept. */
     removeWorktree: (id: string, force = false) => request<Session>('POST', `${s(id)}/worktree/remove`, { force }),
+    /** Run optional archive lifecycle script (if trusted) and remove the session's worktree. */
+    archiveWorktree: (id: string, body?: ArchiveWorktreeRequest): Promise<ArchiveWorktreeResponse> =>
+      request<ArchiveWorktreeResponse>('POST', `${s(id)}/worktree/archive`, body ?? { force: false }),
+    /** Run a named `[scripts.run]` script from the project's worktree recipe. */
+    runWorktreeScript: (id: string, script: string): Promise<WorktreeScriptOutput> =>
+      request<WorktreeScriptOutput>('POST', `${s(id)}/worktree/run/${enc(script)}`),
     /**
      * Save a pasted or dropped file on the machine running the session (control; 413 `file_too_large`
      * over 25 MB, 404 `terminal_not_found` when it is not running). Relayed for another machine.

@@ -191,227 +191,99 @@ pub fn worktree_name() -> ApiResult<String> {
     ))
 }
 
-const WORKTREE_COPY_MAX_BYTES: u64 = 5 * 1024 * 1024;
-
-#[derive(serde::Deserialize, Default)]
-struct WorktreeToml {
-    #[serde(default)]
-    copy_files: Vec<String>,
-    #[serde(default)]
-    worktree: Option<WorktreeTomlSection>,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct WorktreeTomlSection {
-    #[serde(default)]
-    copy_files: Vec<String>,
-}
-
-fn has_git_component(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::Normal(part)
-                if part.to_string_lossy().eq_ignore_ascii_case(".git")
-        )
-    })
-}
-
-/// Copy untracked bootstrap files listed in `<repo_root>/.worktreeinclude` or
-/// `<repo_root>/.blirp/worktree.toml` into a newly created worktree.
-/// Enforces repo-root confinement, skips files over 5 MiB, never overwrites
-/// existing files, and logs warnings rather than failing worktree creation.
-fn bootstrap_worktree_files(repo_root: &Path, worktree: &Path) {
-    let canon_repo = match dunce::canonicalize(repo_root) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(repo = %repo_root.display(), error = %e, "cannot canonicalize repo root for worktree bootstrap");
-            return;
-        }
+/// Run the repository's worktree `setup` script if the repo is trusted,
+/// logging warnings and recording a System event on the session so output or
+/// failures are visible without aborting launch.
+async fn run_worktree_setup_if_trusted(
+    state: &SharedState,
+    session_id: &str,
+    repo_root: &Path,
+    worktree: &Path,
+    recipe: &crate::worktrees::WorktreeRecipe,
+    env: &[(String, String)],
+) {
+    let Some(setup_cmd) = recipe.scripts.setup.as_deref() else {
+        return;
     };
-    let canon_wt = match dunce::canonicalize(worktree) {
-        Ok(p) => p,
+    let trusted = crate::worktrees::is_trusted_worktree_project(
+        repo_root,
+        &state.config().harness.trusted_worktree_projects,
+    );
+    if !trusted {
+        tracing::info!(
+            session = %session_id,
+            repo = %repo_root.display(),
+            "skipping worktree setup script for untrusted project"
+        );
+        return;
+    }
+    let summary = match crate::worktrees::run_script(
+        "setup",
+        setup_cmd,
+        worktree,
+        env,
+        crate::worktrees::DEFAULT_SCRIPT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(out) => {
+            if out.exit_code != 0 || out.timed_out {
+                tracing::warn!(
+                    session = %session_id,
+                    exit_code = out.exit_code,
+                    timed_out = out.timed_out,
+                    "worktree setup script did not succeed"
+                );
+            }
+            let combined = [out.stdout.trim(), out.stderr.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let status = if out.timed_out {
+                "timed out".to_string()
+            } else {
+                format!("exited with code {}", out.exit_code)
+            };
+            if combined.is_empty() {
+                format!("Worktree setup script {status}.")
+            } else {
+                format!("Worktree setup script {status}:\n{combined}")
+            }
+        }
         Err(e) => {
-            tracing::warn!(worktree = %worktree.display(), error = %e, "cannot canonicalize worktree root for bootstrap");
-            return;
-        }
-    };
-
-    let mut candidates: Vec<String> = Vec::new();
-
-    let include_path = canon_repo.join(".worktreeinclude");
-    if include_path.is_file() {
-        match std::fs::read_to_string(&include_path) {
-            Ok(raw) => {
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                        candidates.push(trimmed.to_string());
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(path = %include_path.display(), error = %e, "reading .worktreeinclude failed");
-            }
-        }
-    }
-
-    let toml_path = canon_repo.join(".blirp").join("worktree.toml");
-    if toml_path.is_file() {
-        match std::fs::read_to_string(&toml_path) {
-            Ok(raw) => match toml::from_str::<WorktreeToml>(&raw) {
-                Ok(parsed) => {
-                    candidates.extend(parsed.copy_files);
-                    if let Some(sec) = parsed.worktree {
-                        candidates.extend(sec.copy_files);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(path = %toml_path.display(), error = %e, "parsing .blirp/worktree.toml failed");
-                }
-            },
-            Err(e) => {
-                tracing::warn!(path = %toml_path.display(), error = %e, "reading .blirp/worktree.toml failed");
-            }
-        }
-    }
-
-    for raw in candidates {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('\0')
-            || trimmed.starts_with('/')
-            || trimmed.starts_with('\\')
-            || Path::new(trimmed).is_absolute()
-        {
-            tracing::warn!(entry = %trimmed, "skipping unsafe worktree bootstrap path");
-            continue;
-        }
-        let mut rel = PathBuf::new();
-        let mut invalid = false;
-        for comp in Path::new(trimmed).components() {
-            match comp {
-                std::path::Component::Normal(part) => rel.push(part),
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_) => {
-                    invalid = true;
-                    break;
-                }
-            }
-        }
-        if invalid || rel.as_os_str().is_empty() {
-            tracing::warn!(entry = %trimmed, "skipping unsafe worktree bootstrap path");
-            continue;
-        }
-        if has_git_component(&rel) {
-            tracing::warn!(entry = %trimmed, "skipping .git worktree bootstrap path");
-            continue;
-        }
-
-        let src = canon_repo.join(&rel);
-        let src_sym = match std::fs::symlink_metadata(&src) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                tracing::warn!(path = %src.display(), error = %e, "cannot access worktree bootstrap file");
-                continue;
-            }
-        };
-        if src_sym.file_type().is_symlink() {
-            tracing::warn!(entry = %trimmed, "skipping symlink worktree bootstrap path");
-            continue;
-        }
-        let canon_src = match dunce::canonicalize(&src) {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                tracing::warn!(path = %src.display(), error = %e, "cannot access worktree bootstrap file");
-                continue;
-            }
-        };
-        let Ok(canon_rel) = canon_src.strip_prefix(&canon_repo) else {
-            tracing::warn!(entry = %trimmed, "skipping worktree bootstrap symlink escaping repo root");
-            continue;
-        };
-        if has_git_component(canon_rel) {
-            tracing::warn!(entry = %trimmed, "skipping .git worktree bootstrap path");
-            continue;
-        }
-        let meta = match std::fs::metadata(&canon_src) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(path = %canon_src.display(), error = %e, "reading metadata for worktree bootstrap file failed");
-                continue;
-            }
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > WORKTREE_COPY_MAX_BYTES {
             tracing::warn!(
-                entry = %trimmed,
-                bytes = meta.len(),
-                "skipping worktree bootstrap file larger than 5 MiB"
+                session = %session_id,
+                error = %e.message,
+                "failed to execute worktree setup script"
             );
-            continue;
+            format!("Worktree setup script failed to start: {}", e.message)
         }
-
-        let dst = canon_wt.join(&rel);
-        let mut cur = canon_wt.clone();
-        let mut dst_symlink_ancestor = false;
-        for comp in rel.components() {
-            cur.push(comp);
-            match std::fs::symlink_metadata(&cur) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    dst_symlink_ancestor = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => {
-                    tracing::warn!(path = %cur.display(), error = %e, "cannot inspect worktree bootstrap destination");
-                    dst_symlink_ancestor = true;
-                    break;
-                }
-            }
-        }
-        if dst_symlink_ancestor {
-            tracing::warn!(entry = %trimmed, "skipping worktree bootstrap destination with symlink ancestor");
-            continue;
-        }
-        if dst.symlink_metadata().is_ok() {
-            continue;
-        }
-        if let Some(parent) = dst.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!(dir = %parent.display(), error = %e, "creating parent dir for worktree bootstrap file failed");
-                continue;
-            }
-            match dunce::canonicalize(parent) {
-                Ok(canon_parent) if canon_parent.starts_with(&canon_wt) => {}
-                Ok(_) => {
-                    tracing::warn!(entry = %trimmed, "skipping worktree bootstrap destination escaping worktree root");
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(dir = %parent.display(), error = %e, "canonicalizing parent dir for worktree bootstrap file failed");
-                    continue;
-                }
-            }
-        }
-        if let Err(e) = std::fs::copy(&canon_src, &dst) {
-            tracing::warn!(src = %canon_src.display(), dst = %dst.display(), error = %e, "copying worktree bootstrap file failed");
-        }
-    }
+    };
+    let store = state.store.clone();
+    let sid = session_id.to_string();
+    let _ = crate::api::blocking(move || {
+        let seq = store.next_event_seq(&sid).unwrap_or(1);
+        let _ = store.insert_event(blirp_core::model::Event {
+            session_id: sid,
+            seq,
+            ts: now_ms(),
+            kind: blirp_core::model::EventKind::System,
+            text: summary,
+            meta: None,
+        });
+        Ok(())
+    })
+    .await;
 }
 
-fn allocate_free_port() -> Option<u16> {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
+/// Rebuild worktree env vars (reusing persisted ports when available) when
+/// resuming a session whose worktree folder still exists on disk.
+fn build_resume_worktree_env(
+    paths: &blirp_core::paths::Paths,
+    session: &Session,
+) -> Vec<(String, String)> {
+    crate::worktrees::worktree_env_for_session(paths, session)
 }
 
 struct Prepared {
@@ -421,6 +293,10 @@ struct Prepared {
     worktree: Option<String>,
     /// Main work tree of the repo a new worktree was added to.
     repo_root: Option<PathBuf>,
+    /// Allocated ports for the worktree.
+    ports: Vec<u16>,
+    /// Loaded worktree recipe for this repo.
+    recipe: Option<crate::worktrees::WorktreeRecipe>,
 }
 
 fn chats_project_for_machine(state: &SharedState, pid: &str, cwd: &Path) -> ApiResult<String> {
@@ -558,6 +434,8 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
             cwd,
             worktree: None,
             repo_root: None,
+            ports: Vec::new(),
+            recipe: None,
         });
     }
     let repo = git::repo_info(&cwd).map_err(|e| ApiError::internal("inspecting git repo", e))?;
@@ -576,6 +454,8 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
             cwd,
             worktree: None,
             repo_root: None,
+            ports: Vec::new(),
+            recipe: None,
         });
     };
     let name = worktree_name()?;
@@ -583,14 +463,18 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
     std::fs::create_dir_all(wt.parent().unwrap_or(&wt))
         .map_err(|e| ApiError::internal("creating worktree dir", e))?;
     let branch = format!("blirp/{name}");
-    git::worktree_add(&repo.toplevel, &wt, &branch).map_err(|e| {
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "worktree_failed",
-            format!("git worktree add failed: {e}"),
-        )
-    })?;
-    bootstrap_worktree_files(&repo.toplevel, &wt);
+    git::worktree_add_from(&repo.main_root, &wt, &branch, req.base_branch.as_deref()).map_err(
+        |e| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "worktree_failed",
+                format!("git worktree add failed: {e}"),
+            )
+        },
+    )?;
+    let recipe = crate::worktrees::load_recipe(&repo.main_root);
+    crate::worktrees::bootstrap_worktree(&repo.main_root, &wt, &recipe);
+    let ports = crate::worktrees::allocate_ports(recipe.ports);
     // Keep the same subfolder inside the new worktree.
     let sub = cwd.strip_prefix(&repo.toplevel).unwrap_or(Path::new(""));
     // `join("")` would add a trailing separator.
@@ -608,7 +492,9 @@ fn prepare(state: &SharedState, req: &LaunchSession) -> ApiResult<Prepared> {
         },
         branch: Some(branch),
         worktree: Some(wt.display().to_string()),
-        repo_root: Some(repo.toplevel.clone()),
+        repo_root: Some(repo.main_root.clone()),
+        ports,
+        recipe: Some(recipe),
     })
 }
 
@@ -781,6 +667,10 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
     let store = state.store.clone();
     let row = session.clone();
     let src = source.clone();
+    let repo_root_for_env = prepared.repo_root.clone();
+    let wt_ports = prepared.ports;
+    let wt_ports_for_save = wt_ports.clone();
+    let wt_recipe = prepared.recipe;
     let repo_root = prepared.repo_root;
     let st = state.clone();
     let inject_memory = req.inject_memory;
@@ -797,6 +687,7 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
         if let Err(e) = write_launch_options(&st, &row.id, bypass, inject_memory) {
             tracing::warn!(session = %row.id, error = %e, "saving launch options failed; a resume starts without them");
         }
+        crate::worktrees::save_ports(&st.paths, &row.id, &wt_ports_for_save);
         Ok(match src {
             Some(s) => {
                 // Re-read: the refresh may have written a new summary.
@@ -814,6 +705,25 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
     state.emit(ServerEvent::SessionCreated {
         session: session.clone(),
     });
+    let worktree_env = match (session.worktree.as_deref(), repo_root_for_env.as_deref()) {
+        (Some(wt), Some(root)) => {
+            let env =
+                crate::worktrees::build_worktree_env(root, Path::new(wt), &session.id, &wt_ports);
+            if let Some(ref recipe) = wt_recipe {
+                run_worktree_setup_if_trusted(
+                    state,
+                    &session.id,
+                    root,
+                    Path::new(wt),
+                    recipe,
+                    &env,
+                )
+                .await;
+            }
+            env
+        }
+        _ => Vec::new(),
+    };
     // A fresh id is always free.
     let reservation = state
         .terminals
@@ -832,6 +742,7 @@ pub async fn launch(state: &SharedState, req: LaunchSession) -> ApiResult<Sessio
             handoff,
             bypass,
             inject: req.inject_memory,
+            extra_env: worktree_env,
         },
     )
     .await
@@ -930,7 +841,12 @@ async fn launch_harness(
     let store = state.store.clone();
     let row = session.clone();
     let src = source.clone();
+    let repo_root_for_env = prepared.repo_root.clone();
+    let wt_ports = prepared.ports;
+    let wt_ports_for_save = wt_ports.clone();
+    let wt_recipe = prepared.recipe;
     let repo_root = prepared.repo_root;
+    let paths_for_ports = state.paths.clone();
     let handoff_markdown = crate::api::blocking(move || {
         if let Err(e) = store.insert_session(&row) {
             if let (Some(wt), Some(root)) = (&row.worktree, &repo_root)
@@ -940,6 +856,7 @@ async fn launch_harness(
             }
             return Err(e.into());
         }
+        crate::worktrees::save_ports(&paths_for_ports, &row.id, &wt_ports_for_save);
         Ok(match src {
             Some(s) => {
                 let s = store.get_session(&s.id)?.unwrap_or(s);
@@ -993,12 +910,32 @@ async fn launch_harness(
         .await;
     }
 
+    let worktree_env = match (session.worktree.as_deref(), repo_root_for_env.as_deref()) {
+        (Some(wt), Some(root)) => {
+            let env =
+                crate::worktrees::build_worktree_env(root, Path::new(wt), &session.id, &wt_ports);
+            if let Some(ref recipe) = wt_recipe {
+                run_worktree_setup_if_trusted(
+                    state,
+                    &session.id,
+                    root,
+                    Path::new(wt),
+                    recipe,
+                    &env,
+                )
+                .await;
+            }
+            env
+        }
+        _ => Vec::new(),
+    };
     let start_req = blirp_agent::StartHarnessSession {
         session: session.clone(),
         cwd: prepared.cwd,
         initial_prompt: req.prompt,
         inject_memory,
         handoff_markdown,
+        extra_env: worktree_env,
     };
     match state.harness.start_session(start_req) {
         Ok(res) => Ok(res.session),
@@ -1046,12 +983,16 @@ pub async fn resume(state: &SharedState, id: &str) -> ApiResult<Session> {
         }
         let st = state.clone();
         let sid = id.to_string();
+        let sess_for_env = session.clone();
         return crate::api::blocking(move || {
-            st.harness.ensure_live_session(&sid).map_err(|e| match e {
-                blirp_agent::AgentError::SessionNotFound(_) => ApiError::not_found("session"),
-                blirp_agent::AgentError::Invalid(m) => ApiError::bad_request(m),
-                other => ApiError::internal("resuming harness session", other),
-            })?;
+            let worktree_env = build_resume_worktree_env(&st.paths, &sess_for_env);
+            st.harness
+                .ensure_live_session_with_env(&sid, worktree_env)
+                .map_err(|e| match e {
+                    blirp_agent::AgentError::SessionNotFound(_) => ApiError::not_found("session"),
+                    blirp_agent::AgentError::Invalid(m) => ApiError::bad_request(m),
+                    other => ApiError::internal("resuming harness session", other),
+                })?;
             st.store
                 .get_session(&sid)?
                 .ok_or_else(|| ApiError::not_found("session"))
@@ -1072,9 +1013,15 @@ pub async fn resume(state: &SharedState, id: &str) -> ApiResult<Session> {
         )));
     }
     let agent = resolve_agent(state, &session.agent).await?;
-    let (bypass, inject) = {
-        let (st, id) = (state.clone(), session.id.clone());
-        crate::api::blocking(move || Ok(read_launch_options(&st, &id))).await?
+    let ((bypass, inject), worktree_env) = {
+        let (st, id, sess_for_env) = (state.clone(), session.id.clone(), session.clone());
+        crate::api::blocking(move || {
+            Ok((
+                read_launch_options(&st, &id),
+                build_resume_worktree_env(&st.paths, &sess_for_env),
+            ))
+        })
+        .await?
     };
     start(
         state,
@@ -1089,6 +1036,7 @@ pub async fn resume(state: &SharedState, id: &str) -> ApiResult<Session> {
             handoff: None,
             bypass,
             inject,
+            extra_env: worktree_env,
         },
     )
     .await
@@ -1105,6 +1053,8 @@ struct StartOptions {
     bypass: bool,
     /// Per-launch memory override; None: config.
     inject: Option<bool>,
+    /// Extra environment variables (e.g. worktree ports/paths).
+    extra_env: Vec<(String, String)>,
 }
 
 /// Launch options kept as marker files in the session's launch dir (per
@@ -1220,6 +1170,7 @@ async fn start(
         handoff,
         bypass,
         inject,
+        extra_env,
     } = opts;
     // Resumed rows go back to `starting` before the process exists, so a
     // fast exit can never be overwritten by this update.
@@ -1281,10 +1232,12 @@ async fn start(
             integ.memory_file.display().to_string(),
         ),
     ];
-    if session.worktree.is_some()
-        && let Some(port) = allocate_free_port()
-    {
-        env.push(("BLIRP_PORT".to_string(), port.to_string()));
+    for (k, v) in extra_env {
+        if !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL")
+            && !env.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+        {
+            env.push((k, v));
+        }
     }
     let (term_env, term_remove) =
         terminal_env(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
@@ -1802,7 +1755,8 @@ mod tests {
         )
         .unwrap();
 
-        super::bootstrap_worktree_files(&repo, &wt);
+        let recipe = crate::worktrees::load_recipe(&repo);
+        crate::worktrees::bootstrap_worktree(&repo, &wt, &recipe);
 
         assert_eq!(
             std::fs::read_to_string(wt.join(".env")).unwrap(),
@@ -1862,7 +1816,8 @@ mod tests {
         )
         .unwrap();
 
-        super::bootstrap_worktree_files(&repo, &wt);
+        let recipe = crate::worktrees::load_recipe(&repo);
+        crate::worktrees::bootstrap_worktree(&repo, &wt, &recipe);
 
         assert!(!wt.join(".GIT").join("config").exists());
         assert!(!wt.join("sub").join(".Git").join("hooks").exists());

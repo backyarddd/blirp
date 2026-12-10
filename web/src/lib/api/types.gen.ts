@@ -747,6 +747,10 @@ prompt?: string,
  */
 worktree?: boolean, 
 /**
+ * Optional base branch/ref to branch the new worktree from (defaults to HEAD).
+ */
+base_branch?: string, 
+/**
  * Start with a handoff pack of this session (continue in / fork, §9).
  * Defaults the folder to the source session's folder.
  */
@@ -1604,7 +1608,7 @@ apply_default_rules: boolean,
 /**
  * Optional user-defined custom harness rules injected into every session.
  */
-custom_rules?: string, allow_rules: Array<string>, deny_rules: Array<string>, fallback_providers: Array<string>, max_session_usd: number, distill_provider?: string, distill_model?: string, hooks: Array<HarnessHookConfig>, presets: Array<SessionPreset>, trusted_mcp_projects: Array<string>, webhook_url?: string, };
+custom_rules?: string, allow_rules: Array<string>, deny_rules: Array<string>, fallback_providers: Array<string>, max_session_usd: number, distill_provider?: string, distill_model?: string, hooks: Array<HarnessHookConfig>, presets: Array<SessionPreset>, trusted_mcp_projects: Array<string>, trusted_worktree_projects: Array<string>, webhook_url?: string, };
 
 /**
  * Per-provider non-secret configuration (`[providers.<id>]`). API keys and
@@ -1911,7 +1915,15 @@ changes: number,
 /**
  * Why the state is `unknown`.
  */
-error: string | null, };
+error: string | null, 
+/**
+ * Named `[scripts.run]` scripts defined in this worktree's repository recipe.
+ */
+run_scripts: Array<string>, 
+/**
+ * Whether this worktree's repository is trusted to execute lifecycle/run scripts.
+ */
+recipe_trusted: boolean, };
 
 /**
  * One worktree of `POST /api/worktrees/prune`.
@@ -1921,6 +1933,26 @@ export type PrunedWorktree = { path: string, session_id: string, removed: boolea
  * Why it was kept.
  */
 reason: string | null, };
+
+/**
+ * Summary of a project's worktree lifecycle recipe (`GET /api/projects/:id/worktree-recipe`).
+ */
+export type WorktreeRecipeSummary = { source: string | null, repo_root: string | null, trusted: boolean, copy_files: Array<string>, symlink_dirs: Array<string>, ports: number, has_setup: boolean, has_archive: boolean, run_scripts: Array<string>, setup_command?: string, archive_command?: string, run_commands: { [key in string]: string }, };
+
+/**
+ * Output of a bounded worktree lifecycle or run script.
+ */
+export type WorktreeScriptOutput = { script: string, exit_code: number, stdout: string, stderr: string, timed_out: boolean, truncated: boolean, };
+
+/**
+ * Request body for `POST /api/sessions/:id/worktree/archive`.
+ */
+export type ArchiveWorktreeRequest = { force: boolean, };
+
+/**
+ * Response body for `POST /api/sessions/:id/worktree/archive`.
+ */
+export type ArchiveWorktreeResponse = { session: Session, script_output?: WorktreeScriptOutput, script_skipped_untrusted: boolean, };
 
 export type Summarizer = "auto" | "native" | "claude" | "codex" | "ollama" | "none";
 

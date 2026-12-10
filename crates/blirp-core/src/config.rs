@@ -393,6 +393,8 @@ pub struct HarnessConfig {
     pub presets: Vec<SessionPreset>,
     #[serde(default)]
     pub trusted_mcp_projects: Vec<String>,
+    #[serde(default)]
+    pub trusted_worktree_projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub webhook_url: Option<String>,
@@ -421,6 +423,7 @@ impl Default for HarnessConfig {
             hooks: Vec::new(),
             presets: Vec::new(),
             trusted_mcp_projects: Vec::new(),
+            trusted_worktree_projects: Vec::new(),
             webhook_url: None,
         }
     }
@@ -1128,6 +1131,7 @@ max_session_usd = 12.5
 distill_provider = "anthropic"
 distill_model = "claude-haiku-4-5"
 trusted_mcp_projects = ["proj-1"]
+trusted_worktree_projects = ["proj-wt"]
 webhook_url = "https://hooks.example.com/notify"
 
 [[harness.hooks]]
@@ -1163,6 +1167,7 @@ worktree = true
             Some("claude-haiku-4-5")
         );
         assert_eq!(parsed.harness.trusted_mcp_projects, ["proj-1"]);
+        assert_eq!(parsed.harness.trusted_worktree_projects, ["proj-wt"]);
         assert_eq!(
             parsed.harness.webhook_url.as_deref(),
             Some("https://hooks.example.com/notify")

@@ -72,6 +72,10 @@ impl AppState {
             Ok(h) => h,
             Err(e) => panic!("failed to initialize HarnessManager: {e}"),
         };
+        let paths_for_env = paths.clone();
+        harness.set_session_env_provider(Arc::new(move |session| {
+            crate::worktrees::worktree_env_for_session(&paths_for_env, session)
+        }));
         Self {
             paths,
             store,

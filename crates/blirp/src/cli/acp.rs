@@ -294,6 +294,7 @@ pub async fn run(paths: &Paths, args: AcpArgs) -> anyhow::Result<ExitCode> {
                     initial_prompt: None,
                     inject_memory,
                     handoff_markdown: None,
+                    extra_env: Vec::new(),
                 }) {
                     write_frame(
                         &stdout,

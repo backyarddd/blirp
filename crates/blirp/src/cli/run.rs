@@ -155,6 +155,7 @@ pub async fn run(paths: &Paths, args: RunArgs) -> anyhow::Result<ExitCode> {
             initial_prompt: None,
             inject_memory,
             handoff_markdown: None,
+            extra_env: Vec::new(),
         })
         .context("start harness session")?;
 

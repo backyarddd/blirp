@@ -214,7 +214,7 @@ struct WorkerProcess {
 }
 
 impl WorkerProcess {
-    async fn spawn() -> Result<Self, String> {
+    async fn spawn(extra_env: &[(String, String)]) -> Result<Self, String> {
         let bin = find_js_runtime().ok_or_else(|| {
             "Code Mode requires Node.js (`node`) or Bun (`bun`) on PATH".to_string()
         })?;
@@ -232,7 +232,13 @@ impl WorkerProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .env_remove("BLIRP_MCP_CONTROL");
+        for (k, v) in extra_env {
+            if !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL") {
+                cmd.env(k, v);
+            }
+        }
 
         let mut child = cmd
             .spawn()
@@ -337,6 +343,7 @@ impl Drop for WorkerProcess {
 pub struct CodeModeRuntime {
     worker: Mutex<Option<WorkerProcess>>,
     eval_seq: AtomicU64,
+    extra_env: Vec<(String, String)>,
 }
 
 impl std::fmt::Debug for CodeModeRuntime {
@@ -355,10 +362,19 @@ impl Default for CodeModeRuntime {
 
 impl CodeModeRuntime {
     pub fn new() -> Self {
+        Self::with_extra_env(Vec::new())
+    }
+
+    pub fn with_extra_env(extra_env: Vec<(String, String)>) -> Self {
         Self {
             worker: Mutex::new(None),
             eval_seq: AtomicU64::new(0),
+            extra_env,
         }
+    }
+
+    pub fn extra_env(&self) -> &[(String, String)] {
+        &self.extra_env
     }
 
     /// Tear down the persistent worker (e.g. on `/clear`, compaction, or session stop).
@@ -390,7 +406,7 @@ impl CodeModeRuntime {
             if let Some(mut old) = guard.take() {
                 old.kill().await;
             }
-            match WorkerProcess::spawn().await {
+            match WorkerProcess::spawn(&self.extra_env).await {
                 Ok(proc) => *guard = Some(proc),
                 Err(msg) => {
                     return CodeModeEvalOutcome {
@@ -1000,15 +1016,17 @@ pub struct CodeModeHostConfig {
     pub subagent_spawner: Option<crate::tools::SubagentSpawner>,
     pub external_shell: Option<crate::runtimes::ExternalShellCallback>,
     pub register_bg_shell_cancel: Option<crate::tools::BackgroundShellRegistrar>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 async fn run_code_mode_shell(
     cmd_str: &str,
     run_cwd: &Path,
+    extra_env: &[(String, String)],
     cancel: &CancellationToken,
     started: Instant,
 ) -> HostToolReply {
-    let mut cmd = crate::tools::shell::build_shell_command(cmd_str, run_cwd);
+    let mut cmd = crate::tools::shell::build_shell_command(cmd_str, run_cwd, extra_env);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1357,7 +1375,14 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                     .and_then(JsonValue::as_str)
                     .and_then(|d| resolve_workspace_path(&cfg.cwd, d).ok())
                     .unwrap_or_else(|| cfg.cwd.clone());
-                return run_code_mode_shell(&cmd_str, &run_cwd, &cfg.cancel, started).await;
+                return run_code_mode_shell(
+                    &cmd_str,
+                    &run_cwd,
+                    &cfg.extra_env,
+                    &cfg.cancel,
+                    started,
+                )
+                .await;
             }
 
             // 7. Execute via ToolRegistry (emits real FileDiff + rewind checkpoints!)
@@ -1377,6 +1402,7 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                 register_bg_shell_cancel: cfg.register_bg_shell_cancel.clone(),
                 http: cfg.http.clone(),
                 gate: Some(cfg.gate.clone()),
+                extra_env: cfg.extra_env.clone(),
             };
             let out = cfg.registry.execute(&ctx, &actual_name, &final_args).await;
             let ms = started.elapsed().as_millis() as u64;
@@ -1497,7 +1523,7 @@ const hasRequire = typeof require !== 'undefined';
                         .and_then(JsonValue::as_str)
                         .and_then(|d| resolve_workspace_path(&cwd, d).ok())
                         .unwrap_or_else(|| cwd.clone());
-                    return run_code_mode_shell(&cmd_str, &run_cwd, &cancel, started).await;
+                    return run_code_mode_shell(&cmd_str, &run_cwd, &[], &cancel, started).await;
                 }
                 HostToolReply::err(format!("unexpected tool: {tool}"), 0)
             })

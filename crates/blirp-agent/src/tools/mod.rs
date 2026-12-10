@@ -129,6 +129,7 @@ pub struct ToolContext {
     pub register_bg_shell_cancel: Option<BackgroundShellRegistrar>,
     pub http: reqwest::Client,
     pub gate: Option<Arc<ApprovalGate>>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// Result of executing one tool call.
@@ -1013,6 +1014,7 @@ mod tests {
             register_bg_shell_cancel: None,
             http: reqwest::Client::new(),
             gate: Some(gate.clone()),
+            extra_env: Vec::new(),
         };
 
         // 1. Multi-question structured payload

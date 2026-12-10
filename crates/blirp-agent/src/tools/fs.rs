@@ -566,6 +566,7 @@ mod tests {
             register_bg_shell_cancel: None,
             http: reqwest::Client::new(),
             gate: None,
+            extra_env: Vec::new(),
         };
         (ctx, rx, store)
     }

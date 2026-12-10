@@ -9,9 +9,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use blirp_agent::AgentError;
 use blirp_core::model::{
-    EngineKind, EventsPage, HarnessClientMessage, LaunchSession, MoveSession, PatchSession,
-    PromptQueueMode, PrunedWorktree, RemoveWorktree, ServerEvent, Session, SessionDetail,
-    SessionStatus, SessionsPage, WorktreeInfo,
+    ArchiveWorktreeRequest, EngineKind, EventsPage, HarnessClientMessage, LaunchSession,
+    MoveSession, PatchSession, PromptQueueMode, PrunedWorktree, RemoveWorktree, ServerEvent,
+    Session, SessionDetail, SessionStatus, SessionsPage, WorktreeInfo,
 };
 use blirp_core::store::SessionFilter;
 use serde::Deserialize;
@@ -28,6 +28,14 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/sessions/{id}/stop", post(stop))
         .route("/api/sessions/{id}/resume", post(resume))
         .route("/api/sessions/{id}/worktree/remove", post(remove_worktree))
+        .route(
+            "/api/sessions/{id}/worktree/archive",
+            post(archive_worktree),
+        )
+        .route(
+            "/api/sessions/{id}/worktree/run/{script}",
+            post(run_worktree_script),
+        )
         .route("/api/sessions/{id}/move", post(move_session))
         .route("/api/worktrees", get(worktrees))
         .route("/api/worktrees/prune", post(prune_worktrees))
@@ -370,7 +378,9 @@ async fn resume(
 /// (`blirp worktrees list`).
 async fn worktrees(State(s): State<SharedState>) -> ApiResult<Json<Vec<WorktreeInfo>>> {
     let (store, paths) = (s.store.clone(), s.paths.clone());
-    let list = blocking(move || Ok(crate::worktrees::list(&store, &paths)?)).await?;
+    let trusted = s.config().harness.trusted_worktree_projects;
+    let list =
+        blocking(move || Ok(crate::worktrees::list_with_trust(&store, &paths, &trusted)?)).await?;
     Ok(Json(list))
 }
 
@@ -395,6 +405,69 @@ async fn remove_worktree(
     let st = s.clone();
     let session = blocking(move || crate::sessions::remove_worktree(&st, &id, force)).await?;
     Ok(Json(session))
+}
+
+/// RFC 3986 path-segment percent encoder (keeps unreserved ASCII bytes).
+fn percent_encode_path_segment(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+async fn archive_worktree(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let req: ArchiveWorktreeRequest = if body.is_empty() {
+        ArchiveWorktreeRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))?
+    };
+    if let Some(m) = remote_machine(&s, &id).await? {
+        let encoded_id = percent_encode_path_segment(&id);
+        let path = format!("/api/sessions/{encoded_id}/worktree/archive");
+        let payload = serde_json::to_vec(&req)
+            .map_err(|e| ApiError::internal("encoding archive request", e))?;
+        return crate::sync::forward(
+            &s,
+            &m,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+    let resp = crate::worktrees::archive_worktree(&s, &id, req.force).await?;
+    Ok(axum::response::IntoResponse::into_response(Json(resp)))
+}
+
+async fn run_worktree_script(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath((id, script)): ApiPath<(String, String)>,
+) -> ApiResult<Response> {
+    if let Some(m) = remote_machine(&s, &id).await? {
+        let encoded_id = percent_encode_path_segment(&id);
+        let encoded_script = percent_encode_path_segment(&script);
+        let path = format!("/api/sessions/{encoded_id}/worktree/run/{encoded_script}");
+        return crate::sync::forward(&s, &m, &principal, axum::http::Method::POST, &path, None)
+            .await;
+    }
+    let out = crate::worktrees::run_worktree_script(&s, &id, &script).await?;
+    Ok(axum::response::IntoResponse::into_response(Json(out)))
 }
 
 /// DELETE /api/sessions/:id: a session that is not running, with its

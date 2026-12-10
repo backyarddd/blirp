@@ -868,6 +868,12 @@ pub struct WorktreeInfo {
     pub changes: i64,
     /// Why the state is `unknown`.
     pub error: Option<String>,
+    /// Named `[scripts.run]` scripts defined in this worktree's repository recipe.
+    #[serde(default)]
+    pub run_scripts: Vec<String>,
+    /// Whether this worktree's repository is trusted to execute lifecycle/run scripts.
+    #[serde(default)]
+    pub recipe_trusted: bool,
 }
 
 /// One worktree of `POST /api/worktrees/prune`.
@@ -878,6 +884,58 @@ pub struct PrunedWorktree {
     pub removed: bool,
     /// Why it was kept.
     pub reason: Option<String>,
+}
+
+/// Summary of a project's worktree lifecycle recipe (`GET /api/projects/:id/worktree-recipe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeRecipeSummary {
+    pub source: Option<String>,
+    pub repo_root: Option<String>,
+    pub trusted: bool,
+    pub copy_files: Vec<String>,
+    pub symlink_dirs: Vec<String>,
+    pub ports: u8,
+    pub has_setup: bool,
+    pub has_archive: bool,
+    pub run_scripts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub setup_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archive_command: Option<String>,
+    #[serde(default)]
+    pub run_commands: std::collections::BTreeMap<String, String>,
+}
+
+/// Output of a bounded worktree lifecycle or run script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeScriptOutput {
+    pub script: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+/// Request body for `POST /api/sessions/:id/worktree/archive`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveWorktreeRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Response body for `POST /api/sessions/:id/worktree/archive`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ArchiveWorktreeResponse {
+    pub session: Session,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub script_output: Option<WorktreeScriptOutput>,
+    #[serde(default)]
+    pub script_skipped_untrusted: bool,
 }
 
 /// `POST /api/sessions/:id/move`.
@@ -1248,6 +1306,10 @@ pub struct LaunchSession {
     #[serde(default)]
     #[ts(optional)]
     pub worktree: Option<bool>,
+    /// Optional base branch/ref to branch the new worktree from (defaults to HEAD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_branch: Option<String>,
     /// Start with a handoff pack of this session (continue in / fork, §9).
     /// Defaults the folder to the source session's folder.
     #[serde(default)]
@@ -3050,7 +3112,7 @@ mod tests {
             LocalFiles, FilesRoot, ProjectFiles, SetFilesMode, FilesOverview, PauseFiles, IncomingAction,
             IncomingFile, FilesIncoming, ApplyFiles, AppliedFiles, DownloadFiles, DownloadJob,
             HeldAction, ResolveHeld, LocalCopyMode, LocalCopy, LocalCopyAction, WorktreeState, WorktreeInfo,
-            PrunedWorktree,
+            PrunedWorktree, WorktreeRecipeSummary, WorktreeScriptOutput, ArchiveWorktreeRequest, ArchiveWorktreeResponse,
             Summarizer, BriefMode, MemoryConfig, SyncConfig, PortalConfig, UpdateConfig, FilesConfig,
         );
         let body = format!(

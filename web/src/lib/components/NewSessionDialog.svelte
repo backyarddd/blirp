@@ -19,8 +19,10 @@
     ProviderInfo,
     ProvidersOverview,
     SessionPreset,
+    WorktreeRecipeSummary,
   } from '../api/types.gen';
   import { app } from '../app.svelte';
+  import { dialogs } from '../dialogs.svelte';
   import { formatBytes, pickHubRoot } from '../files';
   import {
     EFFORT_ORDER,
@@ -50,6 +52,11 @@
   let agent = $state('');
   let prompt = $state('');
   let worktree = $state(false);
+  let baseBranch = $state('');
+  let lastBranchProjectId = '';
+  let branches = $state.raw<string[]>([]);
+  let worktreeRecipe = $state.raw<WorktreeRecipeSummary | null>(null);
+  let trustingRecipe = $state(false);
   let injectMemory = $state(true);
   /** Set once the user toggles the box: the agent's default no longer overrides it. */
   let injectTouched = false;
@@ -84,6 +91,7 @@
   const open = $derived(app.newSession.open);
   const synced = $derived((app.sync?.role ?? app.health?.role ?? 'standalone') !== 'standalone');
   const remote = $derived(target !== '');
+  const isLocalTarget = $derived(!target || target === app.selfId);
   const targetName = $derived(remote ? app.machineName(target) : (app.health?.machine.name ?? 'this machine'));
   const cloud = $derived(remote && app.remote(target)?.cloud === true);
   // The hub first (cloud sessions), then the other paired machines.
@@ -429,6 +437,10 @@
     target = '';
     agent = '';
     worktree = prefillWorktree ?? false;
+    baseBranch = '';
+    lastBranchProjectId = '';
+    branches = [];
+    worktreeRecipe = null;
     injectMemory = true;
     injectTouched = false;
     bypass = false;
@@ -595,6 +607,87 @@
         : Boolean(agent)),
   );
 
+  $effect(() => {
+    const open = app.newSession.open;
+    const pid = source === 'project' ? projectId : '';
+    const active = open && isLocalTarget && showWorktree && worktree && pid.length > 0;
+    if (!active) {
+      branches = [];
+      worktreeRecipe = null;
+      if (!open || pid !== lastBranchProjectId) {
+        baseBranch = '';
+        lastBranchProjectId = pid;
+      }
+      return;
+    }
+    let cancelled = false;
+    if (pid !== lastBranchProjectId) {
+      baseBranch = '';
+      lastBranchProjectId = pid;
+    }
+    void Promise.all([
+      api.projects.branches(pid).catch(() => null),
+      api.projects.worktreeRecipe(pid).catch(() => null),
+    ]).then(([br, rec]) => {
+      if (cancelled) return;
+      branches = br?.branches ?? [];
+      worktreeRecipe = rec;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  async function trustWorktreeRecipe(): Promise<void> {
+    const recipe = worktreeRecipe;
+    const repoRoot = recipe?.repo_root;
+    if (!recipe || !repoRoot || trustingRecipe || !app.admin) return;
+    const lines: string[] = [
+      `Repository: ${repoRoot}`,
+      '',
+      'Trusting this repository allows blirp to run these worktree commands:',
+    ];
+    if (recipe.setup_command) {
+      lines.push(`• setup: ${recipe.setup_command}`);
+    }
+    if (recipe.archive_command) {
+      lines.push(`• archive: ${recipe.archive_command}`);
+    }
+    for (const [name, cmd] of Object.entries(recipe.run_commands ?? {})) {
+      lines.push(`• run.${name}: ${cmd}`);
+    }
+    const ok = await dialogs.confirm({
+      title: 'Trust worktree scripts?',
+      body: lines.join('\n'),
+      confirm: 'Trust scripts',
+    });
+    if (!ok) return;
+    trustingRecipe = true;
+    try {
+      const cur = await api.settings.get();
+      const existing = cur.config.harness.trusted_worktree_projects;
+      const norm = (p: string) => p.trim().replace(/[\\/]+$/, '').toLowerCase();
+      const already = existing.some((p) => norm(p) === norm(repoRoot));
+      const next = {
+        ...cur.config,
+        harness: {
+          ...cur.config.harness,
+          trusted_worktree_projects: already ? existing : [...existing, repoRoot],
+        },
+      };
+      await api.settings.patch({ config: next, base: cur.config });
+      if (projectId) {
+        worktreeRecipe = await api.projects.worktreeRecipe(projectId);
+      }
+      app.toast('Trusted worktree scripts for this repository', 'info');
+    } catch (e) {
+      app.noteForbidden(e);
+      app.toast(`Could not trust worktree scripts: ${errorMessage(e)}`);
+    } finally {
+      trustingRecipe = false;
+    }
+  }
+
   async function submit(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     formError = null;
@@ -645,7 +738,10 @@
         formError = `${project?.name ?? 'This project'} has no folder on ${targetName} yet. ${cloneable ? `Clone it there first.` : `Pick a folder on ${targetName}.`}`;
         return;
       }
-      if (showWorktree && worktree) req.worktree = true;
+      if (showWorktree && worktree) {
+        req.worktree = true;
+        if (isLocalTarget && baseBranch.trim()) req.base_branch = baseBranch.trim();
+      }
     } else {
       const p = path.trim();
       if (!p) {
@@ -1325,6 +1421,48 @@
         <input type="checkbox" bind:checked={worktree} />
         <span>Run in a new git worktree <span class="faint">(isolated branch blirp/&lt;name&gt;)</span></span>
       </label>
+      {#if worktree && isLocalTarget}
+        <div class="wt-options">
+          <label class="field wt-branch-field">
+            <span class="label">Base branch</span>
+            <select class="select" bind:value={baseBranch}>
+              <option value="">Current HEAD</option>
+              {#each branches as b (b)}
+                <option value={b}>{b}</option>
+              {/each}
+            </select>
+          </label>
+          {#if worktreeRecipe?.source}
+            {@const hasScripts = worktreeRecipe.has_setup || worktreeRecipe.has_archive || worktreeRecipe.run_scripts.length > 0}
+            <div class="wt-recipe-badge">
+              <span class="mono">{worktreeRecipe.source}</span>
+              <span>· {worktreeRecipe.ports} {worktreeRecipe.ports === 1 ? 'port' : 'ports'}</span>
+              {#if hasScripts}
+                <span>
+                  · scripts: {[
+                    ...(worktreeRecipe.has_setup ? ['setup'] : []),
+                    ...(worktreeRecipe.has_archive ? ['archive'] : []),
+                    ...worktreeRecipe.run_scripts,
+                  ].join(', ')}
+                </span>
+                <span class="wt-trust-pill" class:trusted={worktreeRecipe.trusted}>
+                  {worktreeRecipe.trusted ? 'trusted' : 'untrusted'}
+                </span>
+                {#if !worktreeRecipe.trusted && app.admin && worktreeRecipe.repo_root}
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={trustingRecipe}
+                    onclick={trustWorktreeRecipe}
+                  >
+                    {trustingRecipe ? 'Trusting…' : 'Trust scripts'}
+                  </button>
+                {/if}
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
     {/if}
 
     {#if source !== 'chat'}
@@ -1597,5 +1735,36 @@
     background: var(--selected);
     color: var(--text);
     font-weight: 600;
+  }
+  .wt-options {
+    display: grid;
+    gap: 8px;
+    margin: -4px 0 8px 24px;
+  }
+  .wt-branch-field {
+    margin: 0;
+  }
+  .wt-recipe-badge {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .wt-trust-pill {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: var(--waiting-bg);
+    color: var(--warn);
+  }
+  .wt-trust-pill.trusted {
+    background: var(--selected);
+    color: var(--text);
   }
 </style>

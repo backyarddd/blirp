@@ -64,6 +64,7 @@ pub struct NativeTurnParams {
     pub system_prompt_override: Option<String>,
     pub code_mode: bool,
     pub code_mode_runtime: Option<Arc<crate::code_mode::CodeModeRuntime>>,
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// Result of one completed turn in [`NativeEngine`].
@@ -1350,6 +1351,7 @@ impl NativeEngine {
             subagent_spawner: params.subagent_spawner.clone(),
             external_shell: params.external_shell.clone(),
             register_bg_shell_cancel: params.register_bg_shell_cancel.clone(),
+            extra_env: params.extra_env.clone(),
         });
 
         let outcome = runtime
@@ -1401,6 +1403,7 @@ impl NativeEngine {
             register_bg_shell_cancel: params.register_bg_shell_cancel.clone(),
             http: self.http.clone(),
             gate: Some(gate.clone()),
+            extra_env: params.extra_env.clone(),
         }
     }
 
@@ -1941,6 +1944,7 @@ mod tests {
                     system_prompt_override: None,
                     code_mode: false,
                     code_mode_runtime: None,
+                    extra_env: Vec::new(),
                 },
                 gate,
                 tx,
@@ -2167,6 +2171,7 @@ mod tests {
                     system_prompt_override: None,
                     code_mode: false,
                     code_mode_runtime: None,
+                    extra_env: Vec::new(),
                 },
                 gate,
                 tx,
