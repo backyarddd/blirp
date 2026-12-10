@@ -25,11 +25,24 @@ import type {
   FilesOverview,
   FilesPreview,
   HeldAction,
+  GitBranchesResponse,
   GitCommitRequest,
   GitCommitResponse,
   GitCreatePrRequest,
   GitDiff,
+  GitHubIssue,
+  GitHubIssuesResponse,
+  GitMergeRequest,
+  GitMergeResponse,
+  GitPrCommentsResponse,
+  GitPrLogsResponse,
+  GitPrMergeRequest,
+  GitPrMergeResponse,
   GitPrStatus,
+  GitPrWatchRequest,
+  GitPrWatchStatus,
+  GitRebaseRequest,
+  GitRebaseResponse,
   GitStageRequest,
   GitStatus,
   Health,
@@ -316,6 +329,12 @@ export const api = {
     git: (id: string, q: Rooted = {}) => request<GitStatus>('GET', `${p(id)}/git`, undefined, { root: q.root }),
     gitDiff: (id: string, path: string, q: Rooted = {}) =>
       request<GitDiff>('GET', `${p(id)}/git/diff`, undefined, { path, root: q.root }),
+    branches: (id: string, q: Rooted = {}) =>
+      request<GitBranchesResponse>('GET', `${p(id)}/branches`, undefined, { root: q.root }),
+    issues: (id: string, q: Rooted = {}) =>
+      request<GitHubIssuesResponse>('GET', `${p(id)}/issues`, undefined, { root: q.root }),
+    issue: (id: string, number: number, q: Rooted = {}) =>
+      request<GitHubIssue>('GET', `${p(id)}/issues/${number}`, undefined, { root: q.root }),
     files: (id: string, path: string, q: Rooted = {}) =>
       request<DirListing>('GET', `${p(id)}/files`, undefined, { path, root: q.root }),
     fileContent: (id: string, path: string, q: Rooted = {}) =>
@@ -418,6 +437,9 @@ export const api = {
         model_id: body.model_id ?? null,
         prompt: body.prompt ?? null,
       }),
+    /** Current git working-tree status for the session's workspace. */
+    gitStatus: (id: string): Promise<GitStatus> =>
+      request<GitStatus>('GET', `${s(id)}/git/status`),
     /** Stage or unstage files in the session's working tree. */
     gitStage: (id: string, body: GitStageRequest): Promise<GitStatus> =>
       request<GitStatus>('POST', `${s(id)}/git/stage`, body),
@@ -430,6 +452,27 @@ export const api = {
     /** Create a GitHub PR for the session's branch via `gh`. */
     gitCreatePr: (id: string, body: GitCreatePrRequest): Promise<GitPrStatus> =>
       request<GitPrStatus>('POST', `${s(id)}/git/pr`, body),
+    /** Merge the session's branch into a target branch. */
+    gitMerge: (id: string, body: GitMergeRequest): Promise<GitMergeResponse> =>
+      request<GitMergeResponse>('POST', `${s(id)}/git/merge`, body),
+    /** Rebase the session's branch onto another branch. */
+    gitRebase: (id: string, body: GitRebaseRequest): Promise<GitRebaseResponse> =>
+      request<GitRebaseResponse>('POST', `${s(id)}/git/rebase`, body),
+    /** Merge the session's GitHub PR via `gh`. */
+    gitPrMerge: (id: string, body: GitPrMergeRequest): Promise<GitPrMergeResponse> =>
+      request<GitPrMergeResponse>('POST', `${s(id)}/git/pr/merge`, body),
+    /** Fetch redacted tail of failed CI logs for a PR check run. */
+    gitPrLogs: (id: string, runId?: number): Promise<GitPrLogsResponse> =>
+      request<GitPrLogsResponse>('GET', `${s(id)}/git/pr/logs`, undefined, runId !== undefined ? { run_id: runId } : undefined),
+    /** Fetch PR review comments via `gh api --paginate --slurp`. */
+    gitPrComments: (id: string): Promise<GitPrCommentsResponse> =>
+      request<GitPrCommentsResponse>('GET', `${s(id)}/git/pr/comments`),
+    /** Read PR watch loop status for a session. */
+    gitPrWatchStatus: (id: string): Promise<GitPrWatchStatus> =>
+      request<GitPrWatchStatus>('GET', `${s(id)}/git/pr/watch`),
+    /** Enable or disable PR watch loop for a session. */
+    gitPrWatch: (id: string, body: GitPrWatchRequest): Promise<GitPrWatchStatus> =>
+      request<GitPrWatchStatus>('POST', `${s(id)}/git/pr/watch`, body),
     /** Autocomplete `@`-mentions (files, symbols, git refs) for a session. */
     mentions: (id: string, q?: string): Promise<MentionItem[]> =>
       request<MentionItem[]>('GET', `${s(id)}/mentions`, undefined, { q }),

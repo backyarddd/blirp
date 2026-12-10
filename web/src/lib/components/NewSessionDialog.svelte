@@ -405,7 +405,9 @@
   async function init(token: number): Promise<void> {
     engineTab = 'harness';
     formError = null;
-    prompt = '';
+    const prefillPrompt = app.newSession.prompt;
+    const prefillWorktree = app.newSession.worktree;
+    prompt = prefillPrompt ?? '';
     const preset = app.newSession.projectId;
     const presetMachine = app.newSession.machineId;
     if (preset && app.realProjects.some((p) => p.id === preset)) {
@@ -426,7 +428,7 @@
     folder = '';
     target = '';
     agent = '';
-    worktree = false;
+    worktree = prefillWorktree ?? false;
     injectMemory = true;
     injectTouched = false;
     bypass = false;
@@ -471,7 +473,7 @@
     // Defaults arrive after the dialog is usable; never overwrite a choice made meanwhile.
     defaultAgent = settings?.config.agents.default;
     if (!agent) agent = installed.find((a) => a.id === defaultAgent)?.id ?? installed[0]?.id ?? '';
-    if (!worktree) worktree = settings?.config.sessions.worktree_default ?? false;
+    if (prefillWorktree === undefined && !worktree) worktree = settings?.config.sessions.worktree_default ?? false;
     memoryDefaults = {
       inject: settings?.config.memory.inject ?? true,
       disabled: settings?.config.memory.inject_disabled_agents ?? [],

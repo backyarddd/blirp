@@ -132,7 +132,13 @@ class AppState {
   toasts: Toast[] = $state([]);
 
   paletteOpen = $state(false);
-  newSession: { open: boolean; projectId: string | null; machineId: string | null } = $state({
+  newSession: {
+    open: boolean;
+    projectId: string | null;
+    machineId: string | null;
+    prompt?: string;
+    worktree?: boolean;
+  } = $state({
     open: false,
     projectId: null,
     machineId: null,
@@ -667,13 +673,23 @@ class AppState {
     if (nav.route.name !== 'grid') navigate(href.sessions(id));
   }
 
-  openNewSession(projectId: string | null = null, machineId: string | null = null): void {
+  openNewSession(
+    projectId: string | null = null,
+    machineId: string | null = null,
+    prefill?: { prompt?: string; worktree?: boolean },
+  ): void {
     this.paletteOpen = false;
     if (!this.control) {
       this.toast('This device may not start sessions. Allow terminal control for it under Settings > Machines & Sync on the hub.', 'info');
       return;
     }
-    this.newSession = { open: true, projectId, machineId };
+    this.newSession = {
+      open: true,
+      projectId,
+      machineId,
+      ...(prefill?.prompt !== undefined ? { prompt: prefill.prompt } : {}),
+      ...(prefill?.worktree !== undefined ? { worktree: prefill.worktree } : {}),
+    };
   }
 
   setMemoryPanel(open: boolean): void {

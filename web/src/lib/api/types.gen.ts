@@ -1468,9 +1468,51 @@ export type GitCommitRequest = { message: string, paths: Array<string>, push: bo
 
 export type GitCommitResponse = { commit_sha: string, branch: string | null, pushed: boolean, };
 
-export type GitPrStatus = { installed: boolean, number: number | null, title: string | null, url: string | null, state: string | null, checks_state: string | null, branch: string | null, };
+export type GitPrCheck = { name: string, 
+/**
+ * Normalized check state: `"passing" | "failing" | "pending" | "neutral"`.
+ */
+state: string, conclusion: string | null, status: string | null, url: string | null, 
+/**
+ * GitHub Actions run ID parsed from `url` when available.
+ */
+run_id: number | null, };
+
+export type GitPrStatus = { installed: boolean, number: number | null, title: string | null, url: string | null, state: string | null, checks_state: string | null, branch: string | null, checks: Array<GitPrCheck>, };
 
 export type GitCreatePrRequest = { title: string, body: string, draft: boolean, base: string | null, };
+
+export type GitMergeStrategy = "merge" | "squash" | "ff";
+
+export type GitMergeRequest = { target: string, strategy: GitMergeStrategy | null, delete_branch: boolean, message: string | null, };
+
+export type GitMergeResponse = { ok: boolean, commit_sha: string | null, backup_ref: string | null, conflicted_files: Array<string>, deleted_branch: boolean, message: string | null, };
+
+export type GitRebaseRequest = { onto: string, };
+
+export type GitRebaseResponse = { ok: boolean, head_sha: string | null, backup_ref: string | null, conflicted_files: Array<string>, message: string | null, };
+
+export type GitBranchesResponse = { default_branch: string | null, current: string | null, branches: Array<string>, };
+
+export type GitPrMergeStrategy = "merge" | "squash" | "rebase";
+
+export type GitPrMergeRequest = { strategy: GitPrMergeStrategy | null, delete_branch: boolean, };
+
+export type GitPrMergeResponse = { ok: boolean, pr: GitPrStatus, deleted_branch: boolean, message: string | null, };
+
+export type GitPrLogsResponse = { run_id: number | null, logs: string, truncated: boolean, };
+
+export type GitPrReviewComment = { id: number, author: string, author_association: string, is_bot: boolean, trusted: boolean, body: string, path: string | null, line: number | null, url: string | null, created_at: string | null, };
+
+export type GitPrCommentsResponse = { pr_number: number | null, comments: Array<GitPrReviewComment>, };
+
+export type GitPrWatchRequest = { enabled: boolean, max_wakes: number | null, poll_interval_secs: number | null, };
+
+export type GitPrWatchStatus = { enabled: boolean, wakes_used: number, max_wakes: number, poll_interval_secs: number, last_checked_at: number | null, last_event: string | null, };
+
+export type GitHubIssue = { number: number, title: string, state: string, url: string | null, author: string | null, labels: Array<string>, body: string | null, created_at: string | null, updated_at: string | null, };
+
+export type GitHubIssuesResponse = { installed: boolean, issues: Array<GitHubIssue>, hint: string | null, };
 
 export type CrossModelReviewRequest = { provider_id: string | null, model_id: string | null, prompt: string | null, };
 

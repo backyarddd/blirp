@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AlertTriangle from '@lucide/svelte/icons/alert-triangle';
   import Check from '@lucide/svelte/icons/check';
   import CheckCircle2 from '@lucide/svelte/icons/check-circle-2';
   import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -7,10 +8,13 @@
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import Columns2 from '@lucide/svelte/icons/columns-2';
   import ExternalLink from '@lucide/svelte/icons/external-link';
+  import Eye from '@lucide/svelte/icons/eye';
   import FileCode from '@lucide/svelte/icons/file-code';
   import GitCommitHorizontal from '@lucide/svelte/icons/git-commit-horizontal';
+  import GitMerge from '@lucide/svelte/icons/git-merge';
   import GitPullRequest from '@lucide/svelte/icons/git-pull-request';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
   import MessageSquarePlus from '@lucide/svelte/icons/message-square-plus';
   import Plug from '@lucide/svelte/icons/plug';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -18,14 +22,21 @@
   import Rows2 from '@lucide/svelte/icons/rows-2';
   import Send from '@lucide/svelte/icons/send';
   import Sparkles from '@lucide/svelte/icons/sparkles';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import X from '@lucide/svelte/icons/x';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
   import type {
     CrossModelReviewResponse,
     DiffLine,
+    GitBranchesResponse,
     GitCommitResponse,
+    GitMergeStrategy,
+    GitPrCheck,
+    GitPrMergeStrategy,
+    GitPrReviewComment,
     GitPrStatus,
+    GitPrWatchStatus,
     GitStatus,
     ModelSpec,
     ProvidersOverview,
@@ -173,6 +184,48 @@
   let prDraft = $state(false);
   let creatingPr = $state(false);
 
+  // PR checks, logs, review comments & Watch PR state
+  let prChecksOpen = $state(false);
+  let sendingCheckLog: string | null = $state(null);
+  let prComments: GitPrReviewComment[] = $state.raw([]);
+  let prCommentsLoaded = $state(false);
+  let prCommentsLoading = $state(false);
+  let prCommentsError: string | null = $state(null);
+  let prCommentsOpen = $state(false);
+  let prWatch: GitPrWatchStatus | null = $state.raw(null);
+  let prWatchBusy = $state(false);
+
+  // Merge / Rebase / PR Merge / Discard / Conflicts state
+  let branches: GitBranchesResponse | null = $state.raw(null);
+  let mergeTarget = $state('');
+  let mergeStrategy: GitMergeStrategy = $state('merge');
+  let mergeDeleteBranch = $state(false);
+  let merging = $state(false);
+  let rebasing = $state(false);
+  let mergeError: string | null = $state(null);
+  let prMergeStrategy: GitPrMergeStrategy = $state('squash');
+  let prMergeDeleteBranch = $state(true);
+  let prMerging = $state(false);
+  let discardingWorktree = $state(false);
+  let conflictFiles: string[] = $state.raw([]);
+  let conflictKind: 'merge' | 'rebase' | null = $state(null);
+
+  const trustedPrComments = $derived(prComments.filter((c) => c.trusted && !c.is_bot));
+  const failingPrChecks: GitPrCheck[] = $derived.by(() => {
+    const st: GitPrStatus | null = prStatus;
+    return (st?.checks ?? []).filter((c) => c.state === 'failing');
+  });
+
+  function safeHttpUrl(url: string | null | undefined): string | null {
+    if (!url) return null;
+    try {
+      const parsed = new URL(url);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
   // Cross-Model Review state
   let reviewing = $state(false);
   let reviewResult: CrossModelReviewResponse | null = $state.raw(null);
@@ -184,6 +237,16 @@
   let auditQuery = $state('');
   let diffReqGen = 0;
 
+  async function refreshGitStatus(sid = session.id): Promise<void> {
+    try {
+      const st = await api.sessions.gitStatus(sid);
+      if (session.id !== sid) return;
+      applyGitStatus(st);
+    } catch {
+      // Ignore non-git or transient status errors here.
+    }
+  }
+
   async function loadDiff(): Promise<void> {
     const sid = sessionId;
     const gen = ++diffReqGen;
@@ -191,11 +254,14 @@
     diffError = null;
     try {
       const res = await api.sessions.diff(sid);
-      if (gen === diffReqGen && sessionId === sid) {
+      if (gen === diffReqGen && session.id === sid) {
         fetchedDiff = res;
       }
+      if (conflictFiles.length > 0 && session.id === sid) {
+        await refreshGitStatus(sid);
+      }
     } catch (e) {
-      if (gen === diffReqGen && sessionId === sid) {
+      if (gen === diffReqGen && session.id === sid) {
         diffError = errorMessage(e);
       }
     } finally {
@@ -206,25 +272,120 @@
   }
 
   async function loadPrStatus(): Promise<void> {
+    const sid = session.id;
     prLoading = true;
     prError = null;
     try {
-      prStatus = await api.sessions.gitPrStatus(session.id);
+      const res = await api.sessions.gitPrStatus(sid);
+      if (session.id !== sid) return;
+      prStatus = res;
     } catch (e) {
+      if (session.id !== sid) return;
       prError = errorMessage(e);
     } finally {
-      prLoading = false;
+      if (session.id === sid) {
+        prLoading = false;
+      }
+    }
+  }
+
+  async function loadPrComments(): Promise<void> {
+    const sid = session.id;
+    prCommentsLoading = true;
+    prCommentsError = null;
+    try {
+      const res = await api.sessions.gitPrComments(sid);
+      if (session.id !== sid) return;
+      prComments = res.comments;
+      prCommentsLoaded = true;
+    } catch (e) {
+      if (session.id !== sid) return;
+      prCommentsError = errorMessage(e);
+    } finally {
+      if (session.id === sid) {
+        prCommentsLoading = false;
+      }
+    }
+  }
+
+  async function loadPrWatch(): Promise<void> {
+    const sid = session.id;
+    try {
+      const res = await api.sessions.gitPrWatchStatus(sid);
+      if (session.id !== sid) return;
+      prWatch = res;
+    } catch {
+      // Optional; ignore if unavailable.
+    }
+  }
+
+  async function loadBranches(): Promise<void> {
+    const pid = session.project_id;
+    const sid = session.id;
+    if (!pid) return;
+    try {
+      const res = await api.projects.branches(pid);
+      if (session.id !== sid) return;
+      branches = res;
+      if (!mergeTarget) {
+        mergeTarget = res.default_branch ?? res.branches.find((b) => b !== prStatus?.branch) ?? 'main';
+      }
+    } catch {
+      // Optional; user can still type target branch manually.
     }
   }
 
   function applyGitStatus(st: GitStatus): void {
     stagedPaths.clear();
+    const conflicts: string[] = [];
     for (const entry of st.entries) {
       if (entry.index !== '.' && entry.index !== '?') {
         stagedPaths.add(entry.path);
       }
+      if (entry.conflicted) {
+        conflicts.push(entry.path);
+      }
+    }
+    if (conflictKind === 'merge' && conflicts.length === 0) {
+      return;
+    }
+    conflictFiles = conflicts;
+    if (conflicts.length === 0) {
+      conflictKind = null;
     }
   }
+
+  // Reset per-session transient review state BEFORE any load effects run.
+  $effect(() => {
+    void sessionId;
+    diffReqGen++;
+    fetchedDiff = null;
+    diffError = null;
+    reviewComments = [];
+    commentTarget = null;
+    commentDraft = '';
+    stagedPaths.clear();
+    lastCommit = null;
+    prStatus = null;
+    prLoading = false;
+    prError = null;
+    prChecksOpen = false;
+    sendingCheckLog = null;
+    prComments = [];
+    prCommentsLoaded = false;
+    prCommentsLoading = false;
+    prCommentsError = null;
+    prCommentsOpen = false;
+    prWatch = null;
+    prWatchBusy = false;
+    branches = null;
+    mergeTarget = '';
+    mergeError = null;
+    conflictFiles = [];
+    conflictKind = null;
+    reviewResult = null;
+    reviewError = null;
+  });
 
   $effect(() => {
     void sessionId;
@@ -238,24 +399,11 @@
   $effect(() => {
     if (tab === 'review' && shipOpen && !prStatus && !prLoading && !prError) {
       void loadPrStatus();
+      void loadPrWatch();
+      if (!branches && session.project_id) {
+        void loadBranches();
+      }
     }
-  });
-
-  // Reset per-session transient review state when session changes.
-  $effect(() => {
-    void sessionId;
-    diffReqGen++;
-    fetchedDiff = null;
-    diffError = null;
-    reviewComments = [];
-    commentTarget = null;
-    commentDraft = '';
-    stagedPaths.clear();
-    lastCommit = null;
-    prStatus = null;
-    prError = null;
-    reviewResult = null;
-    reviewError = null;
   });
 
   function buildSplitRows(lines: readonly DiffLine[]): SplitDiffRow[] {
@@ -436,15 +584,18 @@
       prError = 'Enter a pull request title.';
       return;
     }
+    const sid = session.id;
     creatingPr = true;
     prError = null;
     try {
-      prStatus = await api.sessions.gitCreatePr(session.id, {
+      const res = await api.sessions.gitCreatePr(sid, {
         title,
         body: prBody.trim(),
         draft: prDraft,
         base: prBase.trim() || null,
       });
+      if (session.id !== sid) return;
+      prStatus = res;
       createPrOpen = false;
       prTitle = '';
       prBody = '';
@@ -452,10 +603,265 @@
       prDraft = false;
       app.toast(prStatus.number ? `Created PR #${prStatus.number}` : 'Pull request created', 'info');
     } catch (e) {
+      if (session.id !== sid) return;
       app.noteForbidden(e);
       prError = errorMessage(e);
     } finally {
-      creatingPr = false;
+      if (session.id === sid) {
+        creatingPr = false;
+      }
+    }
+  }
+
+  async function sendCheckLogToAgent(check: GitPrCheck): Promise<void> {
+    if (sendingCheckLog) return;
+    const sid = session.id;
+    sendingCheckLog = check.name;
+    try {
+      let logBlock = '';
+      if (check.run_id !== null) {
+        const res = await api.sessions.gitPrLogs(sid, check.run_id);
+        if (session.id !== sid) return;
+        if (res.logs.trim()) {
+          logBlock = `\n\nFailed CI log tail (run ${check.run_id}${res.truncated ? ', truncated to 16 KiB' : ''}):\n\`\`\`\n${res.logs}\n\`\`\``;
+        }
+      }
+      const safeUrl = safeHttpUrl(check.url);
+      const header = safeUrl ? `CI check **${check.name}** failed (${safeUrl}).` : `CI check **${check.name}** failed.`;
+      const prompt = `${header}${logBlock}\n\nPlease investigate the failure and fix it.`;
+      if (stream.sendPrompt(prompt)) {
+        app.toast(`Sent CI log for ${check.name} to agent`, 'info');
+      }
+    } catch (e) {
+      if (session.id !== sid) return;
+      app.toast(`Could not fetch CI log: ${errorMessage(e)}`);
+    } finally {
+      if (session.id === sid) {
+        sendingCheckLog = null;
+      }
+    }
+  }
+
+  async function sendCiFailureToAgent(): Promise<void> {
+    const failed = failingPrChecks;
+    if (failed.length === 0) return;
+    const firstWithRun = failed.find((c) => c.run_id !== null);
+    if (firstWithRun) {
+      await sendCheckLogToAgent(firstWithRun);
+      return;
+    }
+    const list = failed
+      .map((c) => {
+        const u = safeHttpUrl(c.url);
+        return u ? `- **${c.name}** (${u})` : `- **${c.name}**`;
+      })
+      .join('\n');
+    const prompt = `The following CI checks are failing on PR #${prStatus?.number ?? ''}:\n\n${list}\n\nPlease investigate and fix these CI failures.`;
+    if (stream.sendPrompt(prompt)) {
+      app.toast('Sent CI failure summary to agent', 'info');
+    }
+  }
+
+  async function fixPrCommentsWithAgent(): Promise<void> {
+    if (!prCommentsLoaded && !prCommentsLoading) {
+      await loadPrComments();
+    }
+    const trusted = trustedPrComments;
+    if (trusted.length === 0) {
+      app.toast('No trusted non-bot PR comments found to send.', 'info');
+      return;
+    }
+    const formatted = trusted.map((c) => {
+      const loc = c.path ? (c.line !== null ? ` (\`${c.path}:${c.line}\`)` : ` (\`${c.path}\`)`) : '';
+      return `- **@${c.author}**${loc}: ${c.body.trim()}`;
+    });
+    const prompt = `Please address these PR review comments on PR #${prStatus?.number ?? ''}:\n\n${formatted.join('\n')}`;
+    if (stream.sendPrompt(prompt)) {
+      app.toast(`Sent ${trusted.length} trusted PR ${trusted.length === 1 ? 'comment' : 'comments'} to agent`, 'info');
+    }
+  }
+
+  async function togglePrWatch(): Promise<void> {
+    if (prWatchBusy) return;
+    const sid = session.id;
+    const nextEnabled = !(prWatch?.enabled ?? false);
+    prWatchBusy = true;
+    try {
+      const res = await api.sessions.gitPrWatch(sid, {
+        enabled: nextEnabled,
+        max_wakes: null,
+        poll_interval_secs: null,
+      });
+      if (session.id !== sid) return;
+      prWatch = res;
+      app.toast(res.enabled ? `Watching PR (0/${res.max_wakes} wakes)` : 'Stopped PR watch', 'info');
+    } catch (e) {
+      if (session.id !== sid) return;
+      app.noteForbidden(e);
+      app.toast(`PR Watch failed: ${errorMessage(e)}`);
+    } finally {
+      if (session.id === sid) {
+        prWatchBusy = false;
+      }
+    }
+  }
+
+  async function runGitMerge(): Promise<void> {
+    const target = mergeTarget.trim();
+    if (!target || merging) return;
+    const sid = session.id;
+    merging = true;
+    mergeError = null;
+    try {
+      const res = await api.sessions.gitMerge(sid, {
+        target,
+        strategy: mergeStrategy,
+        delete_branch: mergeDeleteBranch,
+        message: null,
+      });
+      if (session.id !== sid) return;
+      if (res.ok) {
+        conflictFiles = [];
+        conflictKind = null;
+        app.toast(
+          `Merged into ${target}${res.commit_sha ? ` (${res.commit_sha.slice(0, 7)})` : ''}${res.deleted_branch ? ' · branch deleted' : ''}`,
+          'info',
+        );
+        await Promise.all([loadDiff(), loadPrStatus(), loadBranches()]);
+      } else {
+        conflictFiles = res.conflicted_files;
+        conflictKind = 'merge';
+        mergeError = res.message ?? `Merge into ${target} conflicted (${res.conflicted_files.length} files).`;
+      }
+    } catch (e) {
+      if (session.id !== sid) return;
+      app.noteForbidden(e);
+      mergeError = errorMessage(e);
+    } finally {
+      if (session.id === sid) {
+        merging = false;
+      }
+    }
+  }
+
+  async function runGitRebase(): Promise<void> {
+    const onto = mergeTarget.trim();
+    if (!onto || rebasing) return;
+    const sid = session.id;
+    rebasing = true;
+    mergeError = null;
+    try {
+      const res = await api.sessions.gitRebase(sid, { onto });
+      if (session.id !== sid) return;
+      if (res.ok) {
+        conflictFiles = [];
+        conflictKind = null;
+        app.toast(`Rebased onto ${onto}${res.head_sha ? ` (${res.head_sha.slice(0, 7)})` : ''}`, 'info');
+        await Promise.all([loadDiff(), loadPrStatus()]);
+      } else {
+        conflictFiles = res.conflicted_files;
+        conflictKind = 'rebase';
+        mergeError = res.message ?? `Rebase onto ${onto} paused on conflicts (${res.conflicted_files.length} files).`;
+      }
+    } catch (e) {
+      if (session.id !== sid) return;
+      app.noteForbidden(e);
+      mergeError = errorMessage(e);
+    } finally {
+      if (session.id === sid) {
+        rebasing = false;
+      }
+    }
+  }
+
+  async function runPrMerge(): Promise<void> {
+    if (prMerging) return;
+    const sid = session.id;
+    prMerging = true;
+    prError = null;
+    try {
+      const res = await api.sessions.gitPrMerge(sid, {
+        strategy: prMergeStrategy,
+        delete_branch: prMergeDeleteBranch,
+      });
+      if (session.id !== sid) return;
+      prStatus = res.pr;
+      app.toast(
+        `Merged PR #${res.pr.number ?? ''}${res.deleted_branch ? ' · branch deleted' : ''}`,
+        'info',
+      );
+      await loadBranches();
+    } catch (e) {
+      if (session.id !== sid) return;
+      app.noteForbidden(e);
+      prError = errorMessage(e);
+    } finally {
+      if (session.id === sid) {
+        prMerging = false;
+      }
+    }
+  }
+
+  async function discardWorktree(): Promise<void> {
+    if (discardingWorktree) return;
+    const ok = await dialogs.confirm({
+      title: 'Discard worktree',
+      body: `Remove this session's linked worktree${session.branch ? ` (${session.branch})` : ''}? Uncommitted changes will be lost if forced.`,
+      confirm: 'Discard worktree',
+      danger: true,
+    });
+    if (!ok) return;
+    const sid = session.id;
+    discardingWorktree = true;
+    mergeError = null;
+    try {
+      await api.sessions.removeWorktree(sid, false);
+      if (session.id !== sid) return;
+      app.toast('Removed session worktree', 'info');
+    } catch (e) {
+      if (session.id !== sid) return;
+      const msg = errorMessage(e);
+      if (msg.toLowerCase().includes('dirty') || msg.toLowerCase().includes('worktree_dirty')) {
+        const forceOk = await dialogs.confirm({
+          title: 'Worktree has uncommitted changes',
+          body: 'Force-remove the dirty worktree anyway? All uncommitted changes in this worktree will be deleted.',
+          confirm: 'Force discard',
+          danger: true,
+        });
+        if (forceOk) {
+          try {
+            await api.sessions.removeWorktree(sid, true);
+            if (session.id !== sid) return;
+            app.toast('Force-removed session worktree', 'info');
+            return;
+          } catch (e2) {
+            if (session.id !== sid) return;
+            mergeError = errorMessage(e2);
+            return;
+          }
+        }
+      }
+      app.noteForbidden(e);
+      mergeError = msg;
+    } finally {
+      if (session.id === sid) {
+        discardingWorktree = false;
+      }
+    }
+  }
+
+  function resolveConflictsWithAgent(): void {
+    const filesList = conflictFiles.map((f) => `- \`${f}\``).join('\n');
+    let prompt: string;
+    if (conflictKind === 'rebase') {
+      prompt = `A git rebase paused with conflicts in:\n\n${filesList}\n\nPlease resolve all conflict markers in these files, stage them with \`git add\`, and finish with \`git rebase --continue\`.`;
+    } else if (conflictKind === 'merge') {
+      prompt = `Merging this branch into \`${mergeTarget.trim() || 'the target branch'}\` had conflicts in:\n\n${filesList}\n\nPlease rebase or merge the target branch here, resolve all conflict markers cleanly, verify tests pass, and commit.`;
+    } else {
+      prompt = `There are git conflicts in the working tree:\n\n${filesList}\n\nPlease resolve all conflict markers in these files, stage the resolved files, and continue any in-progress git operation if applicable.`;
+    }
+    if (stream.sendPrompt(prompt)) {
+      app.toast('Sent conflict resolution task to agent', 'info');
     }
   }
 
@@ -696,18 +1102,27 @@
               <span>Ship (Commit / Push / PR)</span>
             </button>
             {#if prStatus?.number}
-              <a
-                class="pr-pill mono small"
-                href={prStatus.url ?? '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={prStatus.title ?? `PR #${prStatus.number}`}
-              >
-                <GitPullRequest size={11} aria-hidden="true" />
-                <span>#{prStatus.number}</span>
-                {#if prStatus.state}<span class="faint">{prStatus.state.toLowerCase()}</span>{/if}
-                <ExternalLink size={10} aria-hidden="true" />
-              </a>
+              {@const safePrPillUrl = safeHttpUrl(prStatus.url)}
+              {#if safePrPillUrl}
+                <a
+                  class="pr-pill mono small"
+                  href={safePrPillUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={prStatus.title ?? `PR #${prStatus.number}`}
+                >
+                  <GitPullRequest size={11} aria-hidden="true" />
+                  <span>#{prStatus.number}</span>
+                  {#if prStatus.state}<span class="faint">{prStatus.state.toLowerCase()}</span>{/if}
+                  <ExternalLink size={10} aria-hidden="true" />
+                </a>
+              {:else}
+                <span class="pr-pill mono small" title={prStatus.title ?? `PR #${prStatus.number}`}>
+                  <GitPullRequest size={11} aria-hidden="true" />
+                  <span>#{prStatus.number}</span>
+                  {#if prStatus.state}<span class="faint">{prStatus.state.toLowerCase()}</span>{/if}
+                </span>
+              {/if}
             {/if}
           </div>
         {/if}
@@ -811,6 +1226,7 @@
               {:else if prStatus && !prStatus.installed}
                 <p class="faint small m0">GitHub CLI (<code>gh</code>) is not installed on this machine.</p>
               {:else if prStatus?.number}
+                {@const safePrUrl = safeHttpUrl(prStatus.url)}
                 <div class="pr-summary">
                   <div class="row wrap">
                     <GitPullRequest size={13} aria-hidden="true" />
@@ -823,13 +1239,175 @@
                       </span>
                     {/if}
                     {#if prStatus.checks_state}
-                      <span class="badge mono small">{prStatus.checks_state}</span>
+                      <button
+                        type="button"
+                        class="badge mono small check-toggle"
+                        class:ok={prStatus.checks_state === 'passing'}
+                        class:fail={prStatus.checks_state === 'failing'}
+                        aria-expanded={prChecksOpen}
+                        onclick={() => (prChecksOpen = !prChecksOpen)}
+                      >
+                        {prStatus.checks_state} ({prStatus.checks.length})
+                      </button>
                     {/if}
                   </div>
-                  {#if prStatus.url}
-                    <a class="small pr-link" href={prStatus.url} target="_blank" rel="noopener noreferrer">
-                      View on GitHub <ExternalLink size={11} aria-hidden="true" />
-                    </a>
+                  <div class="row wrap pr-actions">
+                    {#if safePrUrl}
+                      <a class="small pr-link" href={safePrUrl} target="_blank" rel="noopener noreferrer">
+                        View on GitHub <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    {/if}
+                    {#if prStatus.checks.length > 0}
+                      <button
+                        type="button"
+                        class="btn sm ghost rev-btn"
+                        aria-expanded={prChecksOpen}
+                        onclick={() => (prChecksOpen = !prChecksOpen)}
+                      >
+                        {#if prChecksOpen}<ChevronDown size={11} aria-hidden="true" />{:else}<ChevronRight size={11} aria-hidden="true" />{/if}
+                        Checks ({prStatus.checks.length})
+                      </button>
+                    {/if}
+                    {#if failingPrChecks.length > 0}
+                      <button
+                        type="button"
+                        class="btn sm"
+                        disabled={sendingCheckLog !== null}
+                        onclick={() => void sendCiFailureToAgent()}
+                      >
+                        <Send size={11} aria-hidden="true" />Send CI failure to agent
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="btn sm ghost rev-btn"
+                      disabled={prCommentsLoading}
+                      onclick={() => {
+                        prCommentsOpen = !prCommentsOpen;
+                        if (prCommentsOpen && !prCommentsLoaded) void loadPrComments();
+                      }}
+                    >
+                      <MessageSquare size={11} aria-hidden="true" />
+                      Comments{prCommentsLoaded ? ` (${prComments.length})` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn sm"
+                      disabled={prCommentsLoading}
+                      onclick={() => void fixPrCommentsWithAgent()}
+                    >
+                      Fix PR comments
+                    </button>
+                    <button
+                      type="button"
+                      class="btn sm"
+                      class:primary={prWatch?.enabled}
+                      disabled={prWatchBusy || !isLive(session.status)}
+                      title={prWatch?.last_event ?? 'Auto-wake agent on new CI failures or trusted PR comments'}
+                      onclick={() => void togglePrWatch()}
+                    >
+                      <Eye size={11} aria-hidden="true" />
+                      {prWatch?.enabled ? 'Watching PR' : 'Watch PR'}
+                      {#if prWatch}
+                        <span class="mono">({prWatch.wakes_used}/{prWatch.max_wakes})</span>
+                      {/if}
+                    </button>
+                  </div>
+
+                  {#if prChecksOpen && prStatus.checks.length > 0}
+                    <ul class="pr-checks-list">
+                      {#each prStatus.checks as c (c.name + (c.url ?? ''))}
+                        {@const safeCheckUrl = safeHttpUrl(c.url)}
+                        <li class="row wrap pr-check-item">
+                          <span
+                            class="badge mono small"
+                            class:ok={c.state === 'passing'}
+                            class:fail={c.state === 'failing'}
+                          >
+                            {c.state}
+                          </span>
+                          {#if safeCheckUrl}
+                            <a class="small ellipsis pr-link" href={safeCheckUrl} target="_blank" rel="noopener noreferrer">
+                              {c.name} <ExternalLink size={10} aria-hidden="true" />
+                            </a>
+                          {:else}
+                            <span class="small ellipsis">{c.name}</span>
+                          {/if}
+                          <span class="spacer"></span>
+                          {#if c.state === 'failing' && c.run_id !== null}
+                            <button
+                              type="button"
+                              class="btn sm ghost rev-btn"
+                              disabled={sendingCheckLog === c.name}
+                              onclick={() => void sendCheckLogToAgent(c)}
+                            >
+                              <Send size={10} aria-hidden="true" />{sendingCheckLog === c.name ? 'Loading…' : 'Send log'}
+                            </button>
+                          {/if}
+                        </li>
+                      {/each}
+                    </ul>
+                  {/if}
+
+                  {#if prCommentsOpen}
+                    <div class="pr-comments-box">
+                      {#if prCommentsLoading}
+                        <p class="faint small m0">Loading PR comments…</p>
+                      {:else if prCommentsError}
+                        <p class="err small m0" role="alert">{prCommentsError}</p>
+                      {:else if prComments.length === 0}
+                        <p class="faint small m0">No PR review comments yet.</p>
+                      {:else}
+                        <ul class="pr-checks-list">
+                          {#each prComments as comment (comment.id)}
+                            {@const safeCommentUrl = safeHttpUrl(comment.url)}
+                            <li class="pr-comment-item">
+                              <div class="row wrap">
+                                <strong class="small mono">@{comment.author}</strong>
+                                <span class="badge mono small">{comment.author_association}</span>
+                                {#if comment.is_bot}<span class="badge mono small">bot</span>{/if}
+                                {#if !comment.trusted}<span class="faint small">untrusted</span>{/if}
+                                {#if comment.path}
+                                  <span class="mono small faint ellipsis">
+                                    {comment.path}{comment.line !== null ? `:${comment.line}` : ''}
+                                  </span>
+                                {/if}
+                                <span class="spacer"></span>
+                                {#if safeCommentUrl}
+                                  <a class="small pr-link" href={safeCommentUrl} target="_blank" rel="noopener noreferrer">
+                                    Open <ExternalLink size={10} aria-hidden="true" />
+                                  </a>
+                                {/if}
+                              </div>
+                              <p class="small m0 pr-comment-body">{comment.body}</p>
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if prStatus.state === 'OPEN'}
+                    <div class="row wrap pr-merge-row">
+                      <select class="select sm" aria-label="PR merge strategy" bind:value={prMergeStrategy}>
+                        <option value="squash">Squash</option>
+                        <option value="merge">Merge</option>
+                        <option value="rebase">Rebase</option>
+                      </select>
+                      <label class="check small">
+                        <input type="checkbox" bind:checked={prMergeDeleteBranch} />
+                        <span>Delete branch</span>
+                      </label>
+                      <span class="spacer"></span>
+                      <button
+                        type="button"
+                        class="btn sm primary"
+                        disabled={!app.control || prMerging}
+                        onclick={() => void runPrMerge()}
+                      >
+                        <GitMerge size={11} aria-hidden="true" />{prMerging ? 'Merging PR…' : 'Merge PR'}
+                      </button>
+                    </div>
                   {/if}
                 </div>
               {:else}
@@ -881,6 +1459,81 @@
                     </div>
                   </form>
                 {/if}
+              {/if}
+            </div>
+
+            <div class="ship-sec ship-pr">
+              <div class="row wrap">
+                <strong class="small">Branch &amp; Worktree</strong>
+                <span class="spacer"></span>
+                {#if session.worktree}
+                  <button
+                    type="button"
+                    class="btn sm ghost rev-btn"
+                    disabled={!app.control || discardingWorktree}
+                    onclick={() => void discardWorktree()}
+                  >
+                    <Trash2 size={11} aria-hidden="true" />{discardingWorktree ? 'Discarding…' : 'Discard'}
+                  </button>
+                {/if}
+              </div>
+              <div class="row wrap">
+                {#if branches && branches.branches.length > 0}
+                  <select class="select sm pr-base" aria-label="Target branch" bind:value={mergeTarget}>
+                    {#each branches.branches as b (b)}
+                      <option value={b}>{b}</option>
+                    {/each}
+                  </select>
+                {:else}
+                  <input
+                    class="input sm pr-base"
+                    type="text"
+                    bind:value={mergeTarget}
+                    placeholder="Target branch (e.g. main)"
+                    aria-label="Target branch"
+                  />
+                {/if}
+                <select class="select sm" aria-label="Merge strategy" bind:value={mergeStrategy}>
+                  <option value="merge">Merge</option>
+                  <option value="squash">Squash</option>
+                  <option value="ff">Fast-forward</option>
+                </select>
+                <label class="check small">
+                  <input type="checkbox" bind:checked={mergeDeleteBranch} />
+                  <span>Delete branch</span>
+                </label>
+              </div>
+              <div class="row wrap">
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={!app.control || merging || rebasing || !mergeTarget.trim()}
+                  onclick={() => void runGitMerge()}
+                >
+                  <GitMerge size={11} aria-hidden="true" />{merging ? 'Merging…' : `Merge into ${mergeTarget.trim() || 'branch'}`}
+                </button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={!app.control || merging || rebasing || !mergeTarget.trim()}
+                  onclick={() => void runGitRebase()}
+                >
+                  {rebasing ? 'Rebasing…' : `Rebase onto ${mergeTarget.trim() || 'branch'}`}
+                </button>
+              </div>
+              {#if mergeError}<p class="err small m0" role="alert">{mergeError}</p>{/if}
+              {#if conflictFiles.length > 0}
+                <div class="conflict-bar" role="alert">
+                  <div class="row wrap">
+                    <AlertTriangle size={12} aria-hidden="true" />
+                    <strong class="small">{conflictFiles.length} conflicted {conflictFiles.length === 1 ? 'file' : 'files'}</strong>
+                    <span class="spacer"></span>
+                    <button type="button" class="btn sm primary" onclick={resolveConflictsWithAgent}>
+                      <Send size={11} aria-hidden="true" />Resolve conflicts with agent
+                    </button>
+                  </div>
+                  <p class="mono small faint m0">{conflictFiles.join(', ')}</p>
+                </div>
               {/if}
             </div>
           </section>
@@ -1754,6 +2407,64 @@
   }
   .pr-base {
     width: 140px;
+  }
+  .pr-actions {
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .pr-checks-list {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 4px 0 0;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 4px;
+  }
+  .pr-check-item {
+    gap: 6px;
+  }
+  .pr-comments-box {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+  .pr-comment-item {
+    display: grid;
+    gap: 3px;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .pr-comment-item:last-child {
+    border-bottom: 0;
+  }
+  .pr-comment-body {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .pr-merge-row {
+    gap: 6px;
+    margin-top: 4px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .check-toggle {
+    cursor: pointer;
+    border: 1px solid var(--border);
+  }
+  .badge.fail {
+    color: var(--failed);
+    background: var(--failed-bg);
+  }
+  .conflict-bar {
+    display: grid;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid color-mix(in srgb, var(--failed) 45%, var(--border));
+    background: var(--failed-bg);
+  }
+  .m0 {
+    margin: 0;
   }
   .comment-queue-bar {
     padding: 7px 9px;

@@ -7,9 +7,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use blirp_core::git::{self, GitError};
 use blirp_core::model::{
-    AddProjectFolder, CreateProject, MergeProject, PatchProject, ProjectMemory, ProjectSummary,
-    RecordStatus, RemoveProjectFolder, ServerEvent,
+    AddProjectFolder, CreateProject, GitBranchesResponse, GitHubIssue, GitHubIssuesResponse,
+    MergeProject, PatchProject, ProjectMemory, ProjectSummary, RecordStatus, RemoveProjectFolder,
+    ServerEvent,
 };
 use blirp_core::store::RecordFilter;
 use serde::Deserialize;
@@ -32,6 +34,9 @@ pub fn routes() -> Router<SharedState> {
         )
         .route("/api/projects/{id}/to-chats", post(to_chats))
         .route("/api/projects/{id}/memory", get(memory))
+        .route("/api/projects/{id}/issues", get(project_issues))
+        .route("/api/projects/{id}/issues/{number}", get(project_issue))
+        .route("/api/projects/{id}/branches", get(project_branches))
 }
 
 /// A project with no folder on any machine starts its sessions in this
@@ -349,4 +354,80 @@ async fn memory(
         })
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootQuery {
+    #[serde(default)]
+    root: Option<String>,
+}
+
+fn project_git_err(e: GitError) -> ApiError {
+    match e {
+        GitError::NotInstalled => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "git_not_installed",
+            "git is not installed or not on PATH",
+        ),
+        GitError::DirtyTree(msg) => ApiError::conflict("dirty_tree", msg),
+        GitError::Failed { ref stderr, .. } => {
+            let msg = if stderr.is_empty() {
+                e.to_string()
+            } else {
+                stderr.clone()
+            };
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "git_failed", msg)
+        }
+        other => ApiError::internal("git", other),
+    }
+}
+
+async fn project_issues(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<RootQuery>,
+) -> ApiResult<Json<GitHubIssuesResponse>> {
+    let st = s.clone();
+    blocking(move || {
+        let root = super::files::project_root(&st, &id, q.root.as_deref())?;
+        Ok(git::list_issues(&root))
+    })
+    .await
+    .map(Json)
+}
+
+async fn project_issue(
+    State(s): State<SharedState>,
+    ApiPath((id, number)): ApiPath<(String, u64)>,
+    ApiQuery(q): ApiQuery<RootQuery>,
+) -> ApiResult<Json<GitHubIssue>> {
+    let st = s.clone();
+    blocking(move || {
+        let root = super::files::project_root(&st, &id, q.root.as_deref())?;
+        git::get_issue(&root, number).map_err(project_git_err)
+    })
+    .await
+    .map(Json)
+}
+
+async fn project_branches(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<RootQuery>,
+) -> ApiResult<Json<GitBranchesResponse>> {
+    let st = s.clone();
+    blocking(move || {
+        let root = super::files::project_root(&st, &id, q.root.as_deref())?;
+        let branches = git::list_branches(&root).map_err(project_git_err)?;
+        let current = git::current_branch(&root);
+        let default_branch = git::default_branch(&root);
+        Ok(GitBranchesResponse {
+            default_branch,
+            current,
+            branches,
+        })
+    })
+    .await
+    .map(Json)
 }

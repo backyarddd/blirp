@@ -37,12 +37,13 @@ use blirp_agent::{AgentError, LiveHarnessSession};
 use blirp_core::git::{self, GitError};
 use blirp_core::model::{
     ApprovalDecision, AttentionItem, CrossModelReviewRequest, CustomCommandItem, EngineKind,
-    FileEntry, FileKind, GitCommitRequest, GitCommitResponse, GitCreatePrRequest, GitStageRequest,
+    FileEntry, FileKind, GitCommitRequest, GitCommitResponse, GitCreatePrRequest, GitMergeRequest,
+    GitPrMergeRequest, GitPrWatchRequest, GitPrWatchStatus, GitRebaseRequest, GitStageRequest,
     HarnessClientMessage, HarnessEvent, HarnessServerMessage, MentionItem, OAuthStartResponse,
-    ProviderAuthSource, ProviderInfo, ProviderKind, ProvidersOverview, RecordStatus,
-    RevertCheckpointRequest, RewindRequest, SaveHooksRequest, SaveSessionFileRequest,
-    SequencedHarnessEvent, Session, SessionFileResponse, SessionHooksOverview, SessionStatus,
-    SetProviderSecret, UsageSummary,
+    PromptQueueMode, ProviderAuthSource, ProviderInfo, ProviderKind, ProvidersOverview,
+    RecordStatus, RevertCheckpointRequest, RewindRequest, SaveHooksRequest, SaveSessionFileRequest,
+    SequencedHarnessEvent, ServerEvent, Session, SessionFileResponse, SessionHooksOverview,
+    SessionStatus, SetProviderSecret, UsageSummary,
 };
 use blirp_core::secrets::{
     ProviderSecretPayload, SecretError, clear_provider_secret, read_provider_secret,
@@ -50,10 +51,11 @@ use blirp_core::secrets::{
 };
 use blirp_core::store::{RecordFilter, SessionFilter};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::broadcast::error::RecvError;
 
 pub fn routes() -> Router<SharedState> {
@@ -65,11 +67,27 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/sessions/{id}/revert", post(revert_checkpoint))
         .route("/api/sessions/{id}/rewind", post(rewind_session))
         .route("/api/sessions/{id}/review", post(cross_model_review))
+        .route("/api/sessions/{id}/git/status", get(session_git_status))
         .route("/api/sessions/{id}/git/stage", post(session_git_stage))
         .route("/api/sessions/{id}/git/commit", post(session_git_commit))
+        .route("/api/sessions/{id}/git/merge", post(session_git_merge))
+        .route("/api/sessions/{id}/git/rebase", post(session_git_rebase))
         .route(
             "/api/sessions/{id}/git/pr",
             get(session_git_pr).post(session_git_create_pr),
+        )
+        .route(
+            "/api/sessions/{id}/git/pr/merge",
+            post(session_git_pr_merge),
+        )
+        .route("/api/sessions/{id}/git/pr/logs", get(session_git_pr_logs))
+        .route(
+            "/api/sessions/{id}/git/pr/comments",
+            get(session_git_pr_comments),
+        )
+        .route(
+            "/api/sessions/{id}/git/pr/watch",
+            get(session_git_pr_watch_get).post(session_git_pr_watch_set),
         )
         .route("/api/sessions/{id}/mentions", get(session_mentions))
         .route("/api/sessions/{id}/commands", get(session_commands))
@@ -459,6 +477,7 @@ fn git_err(e: GitError) -> ApiError {
             "git_not_installed",
             "git is not installed or not on PATH",
         ),
+        GitError::DirtyTree(msg) => ApiError::conflict("dirty_tree", msg),
         GitError::Failed { ref stderr, .. } => {
             let msg = if stderr.is_empty() {
                 e.to_string()
@@ -522,6 +541,35 @@ async fn cross_model_review(
         .await
         .map_err(agent_err)?;
     Ok(Json(resp).into_response())
+}
+
+async fn session_git_status(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/status");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let status = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::status(&cwd).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(status).into_response())
 }
 
 async fn session_git_stage(
@@ -664,6 +712,585 @@ async fn session_git_create_pr(
     })
     .await?;
     Ok(Json(status).into_response())
+}
+
+async fn session_git_merge(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<GitMergeRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/merge");
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("serializing git merge request", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let resp = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::merge_into(&cwd, &body).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+async fn session_git_rebase(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<GitRebaseRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/rebase");
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("serializing git rebase request", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let resp = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::rebase_onto(&cwd, &body).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+async fn session_git_pr_merge(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<GitPrMergeRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/pr/merge");
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("serializing PR merge request", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let resp = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::pr_merge(&cwd, &body).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+#[derive(Deserialize)]
+struct PrLogsQuery {
+    run_id: Option<u64>,
+}
+
+async fn session_git_pr_logs(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<PrLogsQuery>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = match q.run_id {
+            Some(rid) => format!("/api/sessions/{id}/git/pr/logs?run_id={rid}"),
+            None => format!("/api/sessions/{id}/git/pr/logs"),
+        };
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let resp = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::pr_failed_logs(&cwd, q.run_id).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+async fn session_git_pr_comments(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/pr/comments");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let store = s.store.clone();
+    let resp = blocking(move || {
+        let session = store
+            .get_session(&id)?
+            .ok_or_else(|| ApiError::not_found("session"))?;
+        let cwd = PathBuf::from(&session.cwd);
+        git::pr_review_comments(&cwd).map_err(git_err)
+    })
+    .await?;
+    Ok(Json(resp).into_response())
+}
+
+const DEFAULT_PR_WATCH_MAX_WAKES: u32 = 3;
+const DEFAULT_PR_WATCH_INTERVAL_SECS: u64 = 30;
+
+struct PrWatchEntry {
+    token: u64,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    status: Arc<Mutex<GitPrWatchStatus>>,
+}
+
+static WATCHES: LazyLock<Mutex<HashMap<String, PrWatchEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static WATCH_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_watch_status() -> GitPrWatchStatus {
+    GitPrWatchStatus {
+        enabled: false,
+        wakes_used: 0,
+        max_wakes: DEFAULT_PR_WATCH_MAX_WAKES,
+        poll_interval_secs: DEFAULT_PR_WATCH_INTERVAL_SECS,
+        last_checked_at: None,
+        last_event: None,
+    }
+}
+
+fn watch_session_live(s: &SharedState, id: &str) -> bool {
+    if s.harness.get_live(id).is_none() {
+        return false;
+    }
+    s.store
+        .get_session(id)
+        .ok()
+        .flatten()
+        .is_some_and(|sess| sess.status.is_live())
+}
+
+async fn session_git_pr_watch_get(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    principal: Principal,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/pr/watch");
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::GET,
+            &path,
+            None,
+        )
+        .await;
+    }
+    let st = {
+        let map = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id)
+            .map(|entry| {
+                entry
+                    .status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
+            .unwrap_or_else(default_watch_status)
+    };
+    Ok(Json(st).into_response())
+}
+
+async fn session_git_pr_watch_set(
+    State(s): State<SharedState>,
+    Control(principal): Control,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<GitPrWatchRequest>,
+) -> ApiResult<Response> {
+    if let Some(machine) = super::sessions::remote_machine(&s, &id).await? {
+        let path = format!("/api/sessions/{id}/git/pr/watch");
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::internal("serializing PR watch request", e))?;
+        return crate::sync::forward(
+            &s,
+            &machine,
+            &principal,
+            axum::http::Method::POST,
+            &path,
+            Some(payload),
+        )
+        .await;
+    }
+
+    if !body.enabled {
+        let mut out = default_watch_status();
+        let mut map = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.remove(&id) {
+            if let Some(handle) = prev.handle {
+                handle.abort();
+            }
+            let mut st = prev.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.enabled = false;
+            st.last_event = Some("stopped".into());
+            out = st.clone();
+        }
+        return Ok(Json(out).into_response());
+    }
+
+    let store = s.store.clone();
+    let sid = id.clone();
+    let session = blocking(move || {
+        store
+            .get_session(&sid)?
+            .ok_or_else(|| ApiError::not_found("session"))
+    })
+    .await?;
+    if !watch_session_live(&s, &id) {
+        return Err(ApiError::conflict(
+            "session_not_live",
+            "cannot watch PR for a session that is not live",
+        ));
+    }
+
+    let max_wakes = body
+        .max_wakes
+        .unwrap_or(DEFAULT_PR_WATCH_MAX_WAKES)
+        .clamp(1, 20);
+    let poll_interval_secs = body
+        .poll_interval_secs
+        .unwrap_or(DEFAULT_PR_WATCH_INTERVAL_SECS)
+        .clamp(10, 300);
+    let cwd = PathBuf::from(&session.cwd);
+
+    let initial = GitPrWatchStatus {
+        enabled: true,
+        wakes_used: 0,
+        max_wakes,
+        poll_interval_secs,
+        last_checked_at: None,
+        last_event: Some("watching".into()),
+    };
+    let status = Arc::new(Mutex::new(initial.clone()));
+
+    // Remove + spawn + insert under ONE WATCHES lock with a unique per-task token.
+    {
+        let mut map = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.remove(&id)
+            && let Some(handle) = prev.handle
+        {
+            handle.abort();
+        }
+        let token = WATCH_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let handle = tokio::spawn(run_pr_watch(
+            s.clone(),
+            id.clone(),
+            cwd,
+            token,
+            status.clone(),
+            max_wakes,
+            poll_interval_secs,
+        ));
+        map.insert(
+            id,
+            PrWatchEntry {
+                token,
+                handle: Some(handle),
+                status,
+            },
+        );
+    }
+
+    Ok(Json(initial).into_response())
+}
+
+async fn run_pr_watch(
+    s: SharedState,
+    id: String,
+    cwd: PathBuf,
+    token: u64,
+    status: Arc<Mutex<GitPrWatchStatus>>,
+    max_wakes: u32,
+    poll_interval_secs: u64,
+) {
+    let mut events_rx = s.events.subscribe();
+    let mut first_iteration = true;
+    let mut checks_baseline_ready = false;
+    let mut comments_baseline_ready = false;
+    let mut seen_checks: HashMap<String, String> = HashMap::new();
+    let mut seen_comments: HashSet<u64> = HashSet::new();
+    let mut wakes_used: u32 = 0;
+    let mut session_deleted = false;
+
+    loop {
+        if !first_iteration {
+            let sleep = tokio::time::sleep(Duration::from_secs(poll_interval_secs));
+            tokio::pin!(sleep);
+            let mut should_exit = false;
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    ev = events_rx.recv() => {
+                        match ev {
+                            Ok(ServerEvent::SessionDeleted { session_id }) if session_id == id => {
+                                session_deleted = true;
+                                should_exit = true;
+                                break;
+                            }
+                            Ok(ServerEvent::SessionUpdated { session })
+                                if session.id == id && !session.status.is_live() =>
+                            {
+                                should_exit = true;
+                                break;
+                            }
+                            Err(RecvError::Closed) => {
+                                should_exit = true;
+                                break;
+                            }
+                            Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        }
+                    }
+                }
+            }
+            if should_exit {
+                break;
+            }
+        }
+        first_iteration = false;
+
+        // Always verify session is still live before polling.
+        if !watch_session_live(&s, &id) {
+            if s.store.get_session(&id).ok().flatten().is_none() {
+                session_deleted = true;
+            }
+            break;
+        }
+
+        let poll_cwd = cwd.clone();
+        let polled = tokio::task::spawn_blocking(move || {
+            let pr = git::pr_status(&poll_cwd);
+            let comments = if pr.number.is_some() {
+                git::pr_review_comments(&poll_cwd)
+                    .ok()
+                    .filter(|r| r.pr_number.is_some())
+                    .map(|r| r.comments)
+            } else {
+                None
+            };
+            (pr, comments)
+        })
+        .await;
+
+        let Ok((pr, comments_opt)) = polled else {
+            break;
+        };
+
+        {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_checked_at = Some(blirp_core::now_ms());
+        }
+
+        if matches!(pr.state.as_deref(), Some("MERGED" | "CLOSED")) {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.enabled = false;
+            st.last_event = Some(format!(
+                "PR {} — watch stopped",
+                pr.state.as_deref().unwrap_or("closed").to_lowercase()
+            ));
+            break;
+        }
+
+        let mut new_failures = Vec::new();
+        // Only update/retain seen_checks when PR exists and checks are non-empty.
+        if pr.number.is_some() && !pr.checks.is_empty() {
+            for c in &pr.checks {
+                let sig = format!("{}|{}", c.state, c.url.as_deref().unwrap_or(""));
+                if c.state == "failing" {
+                    let prev = seen_checks.get(&c.name);
+                    if checks_baseline_ready && prev.map(String::as_str) != Some(sig.as_str()) {
+                        new_failures.push(c.clone());
+                    }
+                    seen_checks.insert(c.name.clone(), sig);
+                } else if c.state == "passing" {
+                    // Remove passing checks so a repeat failure wakes again.
+                    seen_checks.remove(&c.name);
+                }
+            }
+        }
+        if pr.number.is_some() {
+            checks_baseline_ready = true;
+        }
+
+        let mut new_comments = Vec::new();
+        if let Some(comments) = comments_opt {
+            for c in comments {
+                if !git::is_trusted_comment(&c) {
+                    continue;
+                }
+                if comments_baseline_ready && !seen_comments.contains(&c.id) {
+                    new_comments.push(c.clone());
+                }
+                seen_comments.insert(c.id);
+            }
+            comments_baseline_ready = true;
+        }
+
+        if new_failures.is_empty() && new_comments.is_empty() {
+            continue;
+        }
+
+        if wakes_used >= max_wakes {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.enabled = false;
+            st.last_event = Some("wake cap reached".into());
+            break;
+        }
+
+        // Verify live again right before waking so an ended session is NEVER revived.
+        if !watch_session_live(&s, &id) {
+            if s.store.get_session(&id).ok().flatten().is_none() {
+                session_deleted = true;
+            }
+            break;
+        }
+        let Some(live) = s.harness.get_live(&id) else {
+            break;
+        };
+
+        let mut sections = Vec::new();
+        if !new_failures.is_empty() {
+            let mut lines = Vec::new();
+            for check in &new_failures {
+                let mut line = format!("- **{}** ({})", check.name, check.state);
+                if let Some(ref url) = check.url {
+                    line.push_str(&format!(" — {url}"));
+                }
+                lines.push(line);
+            }
+            // Fetch redacted tail log for the first failing check with a run_id.
+            let first_run = new_failures.iter().find_map(|c| c.run_id);
+            let mut log_snippet = String::new();
+            if let Some(rid) = first_run {
+                let log_cwd = cwd.clone();
+                if let Ok(Ok(res)) =
+                    tokio::task::spawn_blocking(move || git::pr_failed_logs(&log_cwd, Some(rid)))
+                        .await
+                    && !res.logs.trim().is_empty()
+                {
+                    log_snippet =
+                        format!("\n\nFailed log tail (run {rid}):\n```\n{}\n```", res.logs);
+                }
+            }
+            sections.push(format!(
+                "New failing CI checks on PR #{}:\n{}{}",
+                pr.number.unwrap_or(0),
+                lines.join("\n"),
+                log_snippet
+            ));
+        }
+
+        if !new_comments.is_empty() {
+            let lines: Vec<String> = new_comments
+                .iter()
+                .map(|c| {
+                    let loc = match (&c.path, c.line) {
+                        (Some(p), Some(l)) => format!(" (`{p}:{l}`)"),
+                        (Some(p), None) => format!(" (`{p}`)"),
+                        _ => String::new(),
+                    };
+                    format!("- **@{}**{loc}: {}", c.author, c.body.trim())
+                })
+                .collect();
+            sections.push(format!(
+                "New PR review comments on PR #{}:\n{}",
+                pr.number.unwrap_or(0),
+                lines.join("\n")
+            ));
+        }
+
+        let prompt = format!(
+            "PR Watch detected updates that need attention:\n\n{}\n\nPlease investigate and fix these issues.",
+            sections.join("\n\n")
+        );
+        live.enqueue_prompt(prompt, Vec::new(), PromptQueueMode::Queue);
+
+        wakes_used += 1;
+        {
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.wakes_used = wakes_used;
+            st.last_event = Some(format!(
+                "woke agent ({wakes_used}/{max_wakes}): {} CI failure(s), {} comment(s)",
+                new_failures.len(),
+                new_comments.len()
+            ));
+            if wakes_used >= max_wakes {
+                st.enabled = false;
+            }
+        }
+        if wakes_used >= max_wakes {
+            break;
+        }
+    }
+
+    // Mark disabled. On session deletion remove the entry; otherwise clear the
+    // task handle and preserve status (wakes_used, max_wakes, last_event) so
+    // `GET .../git/pr/watch` shows why watching stopped.
+    {
+        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+        st.enabled = false;
+    }
+    let mut map = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if session_deleted {
+        if map.get(&id).is_some_and(|entry| entry.token == token) {
+            map.remove(&id);
+        }
+    } else if let Some(entry) = map.get_mut(&id)
+        && entry.token == token
+    {
+        entry.handle = None;
+    }
 }
 
 #[derive(Deserialize)]

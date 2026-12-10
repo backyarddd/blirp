@@ -2653,7 +2653,19 @@ pub struct GitCommitResponse {
     pub pushed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrCheck {
+    pub name: String,
+    /// Normalized check state: `"passing" | "failing" | "pending" | "neutral"`.
+    pub state: String,
+    pub conclusion: Option<String>,
+    pub status: Option<String>,
+    pub url: Option<String>,
+    /// GitHub Actions run ID parsed from `url` when available.
+    pub run_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct GitPrStatus {
     pub installed: bool,
     pub number: Option<u64>,
@@ -2662,6 +2674,8 @@ pub struct GitPrStatus {
     pub state: Option<String>,
     pub checks_state: Option<String>,
     pub branch: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<GitPrCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2673,6 +2687,146 @@ pub struct GitCreatePrRequest {
     pub draft: bool,
     #[serde(default)]
     pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GitMergeStrategy {
+    Merge,
+    Squash,
+    Ff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitMergeRequest {
+    pub target: String,
+    #[serde(default)]
+    pub strategy: Option<GitMergeStrategy>,
+    #[serde(default)]
+    pub delete_branch: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitMergeResponse {
+    pub ok: bool,
+    pub commit_sha: Option<String>,
+    pub backup_ref: Option<String>,
+    pub conflicted_files: Vec<String>,
+    pub deleted_branch: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRebaseRequest {
+    pub onto: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRebaseResponse {
+    pub ok: bool,
+    pub head_sha: Option<String>,
+    pub backup_ref: Option<String>,
+    pub conflicted_files: Vec<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitBranchesResponse {
+    pub default_branch: Option<String>,
+    pub current: Option<String>,
+    pub branches: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPrMergeStrategy {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrMergeRequest {
+    #[serde(default)]
+    pub strategy: Option<GitPrMergeStrategy>,
+    #[serde(default)]
+    pub delete_branch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrMergeResponse {
+    pub ok: bool,
+    pub pr: GitPrStatus,
+    pub deleted_branch: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrLogsResponse {
+    pub run_id: Option<u64>,
+    pub logs: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrReviewComment {
+    pub id: u64,
+    pub author: String,
+    pub author_association: String,
+    pub is_bot: bool,
+    pub trusted: bool,
+    pub body: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub url: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrCommentsResponse {
+    pub pr_number: Option<u64>,
+    pub comments: Vec<GitPrReviewComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrWatchRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_wakes: Option<u32>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitPrWatchStatus {
+    pub enabled: bool,
+    pub wakes_used: u32,
+    pub max_wakes: u32,
+    pub poll_interval_secs: u64,
+    pub last_checked_at: Option<i64>,
+    pub last_event: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitHubIssue {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: Option<String>,
+    pub author: Option<String>,
+    pub labels: Vec<String>,
+    pub body: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitHubIssuesResponse {
+    pub installed: bool,
+    pub issues: Vec<GitHubIssue>,
+    pub hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2882,7 +3036,11 @@ mod tests {
             HarnessEvent, SequencedHarnessEvent, HarnessServerMessage, HarnessClientMessage,
             SessionLoop, HookOverviewItem, SessionHooksOverview, SaveHooksRequest,
             HookEvent, HarnessHookConfig, SessionPreset, RewindRequest, RewindResponse,
-            GitStageRequest, GitCommitRequest, GitCommitResponse, GitPrStatus, GitCreatePrRequest,
+            GitStageRequest, GitCommitRequest, GitCommitResponse, GitPrCheck, GitPrStatus, GitCreatePrRequest,
+            GitMergeStrategy, GitMergeRequest, GitMergeResponse, GitRebaseRequest, GitRebaseResponse,
+            GitBranchesResponse, GitPrMergeStrategy, GitPrMergeRequest, GitPrMergeResponse,
+            GitPrLogsResponse, GitPrReviewComment, GitPrCommentsResponse, GitPrWatchRequest, GitPrWatchStatus,
+            GitHubIssue, GitHubIssuesResponse,
             CrossModelReviewRequest, CrossModelReviewResponse, MentionItem, CustomCommandItem,
             ProviderUsageSummary, QuotaWindow, ProviderQuota, UsageSummary, AttentionItem,
             Config, DaemonConfig, MachineConfig, AgentsConfig, CustomAgent, SessionsConfig,
