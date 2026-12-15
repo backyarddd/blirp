@@ -10,6 +10,21 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
+### Added
+
+- **Free offline local Whisper voice dictation**: replaced broken Web Speech-only dictation with a local `@huggingface/transformers` ONNX Whisper Web Worker (`whisper-tiny.en`, `whisper-tiny`, `whisper-base.en`, `whisper-base`) backed by a strictly allowlisted same-origin daemon cache proxy (`GET /api/voice/models/{*path}`, `GET/DELETE /api/voice/cache`) that caches models and ONNX Runtime Web WASM once in `BLIRP_HOME/cache/voice_models/` under strict `connect-src 'self'` CSP, with live recording timer, download/transcribing badges, macOS mic plist usage description, and actionable Web Speech fallback error reporting.
+- **Full Settings overhaul & visual customization**: reorganized Settings into **General & Behavior**, **Providers & Models**, **Rules, Hooks & Presets**, **MCP Servers**, **CLI Hooks & Terminal**, **Memory**, **Machines & Sync**, **Appearance**, **Advanced**, and **About**; exposed previously hidden `config.toml` knobs (`keep_awake`, `distill_provider`/`distill_model`, lifecycle shell hooks CRUD, session presets CRUD, trusted MCP/worktree project revocation, custom CLI agents CRUD, file sync quotas/bandwidth limits, daemon port, and a validated Admin-only raw `config.toml` editor via `GET/PUT /api/settings/raw`), plus rich visual preferences (Default/OLED/Midnight/Graphite/Warm Paper surfaces, 7 accent colors, UI density, font scale & families, chat width & alignment, Grid View centering toggle, reduced motion, Enter vs Ctrl/Cmd+Enter send, timestamps, thinking expansion, and diff auto-collapse threshold).
+- **Code Mode VM hardening & developer ergonomics**: exposed safe standard JS/Node globals (`Buffer`, `btoa`, `atob`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, Web Crypto, `performance`, `AbortController`, pure `path`, minimal frozen `process.cwd()`/`platform`, and allowlisted `require()` with actionable hints for blocked modules), isolated the Node worker with `env_clear()` and `--disallow-code-generation-from-strings`, added `.env(obj)` and `.timeout(ms)` on `$` shell tasks, raised default `timeout_ms` to 90s with in-flight op timeout reporting, handled regex literals in `splitTopLevelStatements`, and improved directory-read and `file().json()` errors.
+
+### Fixed
+
+- **Bypass mode popups in workspaces & worktrees**: exempted `BLIRP_HOME/workspaces` and `BLIRP_HOME/worktrees` from `PolicyEngine`'s hard `BLIRP_HOME` write guard (file paths and quote-aware shell command checks, including symlinked homes), while keeping `blirp.db`, `config.toml`, `runtime.json`, traversal paths, and `.git/config|hooks` strictly protected.
+- **Chat ghost-text reply suggestions**: `POST /api/sessions/{id}/suggest-prompt` now analyzes the assistant's latest message using the session's currently selected provider and model (both native API providers and isolated read-only ephemeral CLI/ACP runtime turns) and drops hardcoded canned heuristic fallbacks (`"Yes, run the tests"`).
+- **Grid View bottom tile alignment**: centered chat stream and composer content inside wide spanning Grid View tiles instead of anchoring them to one side.
+- **Usage & cost tracking across all providers**: estimated missing `cost_usd` for CLI runtimes that don't report cost (Antigravity, Codex runtime, Gemini CLI, Copilot, OpenCode ACP) and fallback native models using unified 2026 model-family pricing; switched runtime persistence to incremental deltas so mid-turn subagent rollups are never overwritten; subtracted `cachedInputTokens` from Codex runtime `tokens_in`; attributed cross-provider harness subagents to their own provider rows in `provider_usage_summary` without double-counting; added a one-time startup backfill for historical `$0.00` harness rows; updated PTY ingest pricing (`gpt-6`, `gemini-4`, `gemini-3/4-flash`, `claude-fable`) and fixed Claude PTY JSONL streaming `output_tokens` delta accumulation.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
@@ -750,7 +765,11 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/backyarddd/blirp/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/backyarddd/blirp/compare/v0.6.7...v0.7.0
+[0.6.7]: https://github.com/backyarddd/blirp/compare/v0.6.6...v0.6.7
+[0.6.6]: https://github.com/backyarddd/blirp/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/backyarddd/blirp/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/backyarddd/blirp/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/backyarddd/blirp/compare/v0.6.2...v0.6.3
