@@ -262,7 +262,7 @@ impl PolicyEngine {
                         ),
                     };
                 }
-                if self.is_inside_blirp_home(&resolved) {
+                if self.is_protected_blirp_home_path(&resolved) {
                     return PolicyDecision::Prompt {
                         risk: RiskLevel::High,
                         reason: format!(
@@ -276,12 +276,11 @@ impl PolicyEngine {
             // Also guard obvious shell redirects/writes touching `.git/config` or `BLIRP_HOME` in Bypass.
             if let Some(cmd) = req.command {
                 let lower = cmd.to_ascii_lowercase();
-                let home_str = self.blirp_home.to_string_lossy().to_ascii_lowercase();
                 if lower.contains(".git/config")
                     || lower.contains(".git\\config")
                     || lower.contains(".git/hooks")
                     || lower.contains(".git\\hooks")
-                    || (!home_str.is_empty() && lower.contains(&home_str))
+                    || self.command_references_protected_blirp_home(&lower)
                 {
                     return PolicyDecision::Prompt {
                         risk: RiskLevel::High,
@@ -368,8 +367,98 @@ impl PolicyEngine {
         PolicyDecision::Prompt { risk, reason }
     }
 
-    fn is_inside_blirp_home(&self, path: &Path) -> bool {
-        is_within_dir(&self.blirp_home, path)
+    fn is_protected_blirp_home_path(&self, path: &Path) -> bool {
+        if !is_within_dir(&self.blirp_home, path) {
+            return false;
+        }
+        // Session worktrees and folderless-project workspaces hold user repos, not blirp internals.
+        !is_within_dir(&self.blirp_home.join("workspaces"), path)
+            && !is_within_dir(&self.blirp_home.join("worktrees"), path)
+    }
+
+    fn command_references_protected_blirp_home(&self, cmd_lower: &str) -> bool {
+        let native = self.blirp_home.to_string_lossy().to_ascii_lowercase();
+        let native = native.trim_end_matches(['/', '\\']);
+        if native.is_empty() {
+            return false;
+        }
+        let swapped: String = native
+            .chars()
+            .map(|c| match c {
+                '/' => '\\',
+                '\\' => '/',
+                other => other,
+            })
+            .collect();
+
+        let mut variants = Vec::with_capacity(2);
+        variants.push(native);
+        if swapped != native {
+            variants.push(swapped.as_str());
+        }
+
+        let is_shell_sep = |c: char| {
+            matches!(
+                c,
+                ' ' | '\t' | '\r' | '\n' | ';' | '|' | '&' | ')' | '(' | '>' | '<' | '`'
+            )
+        };
+
+        for pat in variants {
+            let mut offset = 0;
+            while let Some(rel_idx) = cmd_lower[offset..].find(pat) {
+                let idx = offset + rel_idx;
+                let after = idx + pat.len();
+                offset = after;
+
+                // Determine the active quote state at `idx` so quoted spaces and adjacent
+                // quote-concatenated segments (e.g. `"home/workspaces""/../config.toml"`) stay
+                // inside the same shell word.
+                let mut quote: Option<char> = None;
+                for c in cmd_lower[..idx].chars() {
+                    match quote {
+                        Some(q) if c == q => quote = None,
+                        None if c == '"' || c == '\'' => quote = Some(c),
+                        _ => {}
+                    }
+                }
+
+                // Collect the remainder of this shell word after `pat`, stripping quotes.
+                let mut unquoted_tail = String::new();
+                for c in cmd_lower[after..].chars() {
+                    match quote {
+                        Some(q) if c == q => {
+                            quote = None;
+                        }
+                        Some(_) => {
+                            unquoted_tail.push(c);
+                        }
+                        None if c == '"' || c == '\'' => {
+                            quote = Some(c);
+                        }
+                        None if is_shell_sep(c) => break,
+                        None => unquoted_tail.push(c),
+                    }
+                }
+
+                if unquoted_tail.contains("..") {
+                    return true;
+                }
+
+                let exempt_rest = unquoted_tail
+                    .strip_prefix("/workspaces")
+                    .or_else(|| unquoted_tail.strip_prefix("\\workspaces"))
+                    .or_else(|| unquoted_tail.strip_prefix("/worktrees"))
+                    .or_else(|| unquoted_tail.strip_prefix("\\worktrees"));
+                let is_exempt = exempt_rest.is_some_and(|tail| {
+                    tail.is_empty() || tail.starts_with('/') || tail.starts_with('\\')
+                });
+                if !is_exempt {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -473,7 +562,12 @@ pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
 
 /// True if `candidate` is equal to or inside `dir`.
 pub fn is_within_dir(dir: &Path, candidate: &Path) -> bool {
-    let base = dunce::canonicalize(dir).unwrap_or_else(|_| normalize_lexical(dir));
+    let base_lex = normalize_lexical(dir);
+    let base = if is_safe_local_target(&base_lex) {
+        canonicalize_deepest_ancestor(&base_lex)
+    } else {
+        base_lex
+    };
     let cand_lex = normalize_lexical(candidate);
     let cand = if is_safe_local_target(&cand_lex) {
         canonicalize_deepest_ancestor(&cand_lex)
@@ -1133,5 +1227,174 @@ mod tests {
             (ApprovalDecision::AllowSession, None)
         );
         assert!(gate.pending_approvals().is_empty());
+    }
+
+    #[test]
+    fn blirp_home_exempts_workspaces_and_worktrees_but_protects_internals() {
+        let (_dir, paths, store, work) = test_env();
+        let engine = PolicyEngine::new(&paths);
+
+        let ws_dir = paths.home().join("workspaces").join("p1");
+        let wt_dir = paths.home().join("worktrees").join("wt1");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        let ws_file = ws_dir.join("src").join("lib.rs");
+        let wt_file = wt_dir.join("src").join("main.rs");
+
+        // Workspace and worktree edits are allowed under Bypass and under AutoEdit when cwd matches.
+        for (tool, target, cwd) in [
+            ("edit_file", &ws_file, &ws_dir),
+            ("write_file", &ws_file, &ws_dir),
+            ("edit_file", &wt_file, &wt_dir),
+            ("write_file", &wt_file, &wt_dir),
+        ] {
+            let bypass = engine.evaluate(
+                &store,
+                &PolicyCheck {
+                    mode: PermissionMode::Bypass,
+                    tool,
+                    category: ToolCategory::Edit,
+                    target_path: Some(target),
+                    command: None,
+                    cwd: &work,
+                    project_id: "p1",
+                    session_id: "s1",
+                },
+            );
+            assert_eq!(bypass, PolicyDecision::Allow, "{tool} {target:?} in Bypass");
+
+            let auto_edit = engine.evaluate(
+                &store,
+                &PolicyCheck {
+                    mode: PermissionMode::AutoEdit,
+                    tool,
+                    category: ToolCategory::Edit,
+                    target_path: Some(target),
+                    command: None,
+                    cwd,
+                    project_id: "p1",
+                    session_id: "s1",
+                },
+            );
+            assert_eq!(
+                auto_edit,
+                PolicyDecision::Allow,
+                "{tool} {target:?} in AutoEdit"
+            );
+        }
+
+        // BLIRP_HOME internals, traversal escapes, lookalike dirs, and .git/config stay protected.
+        let protected_paths = [
+            paths.home().join("config.toml"),
+            paths.home().join("blirp.db"),
+            paths.home().join("runtime.json"),
+            paths
+                .home()
+                .join("workspaces")
+                .join("..")
+                .join("config.toml"),
+            ws_dir.join(".git").join("config"),
+            paths.home().join("workspaces_evil").join("foo.txt"),
+        ];
+        for target in &protected_paths {
+            for tool in ["edit_file", "write_file"] {
+                let d = engine.evaluate(
+                    &store,
+                    &PolicyCheck {
+                        mode: PermissionMode::Bypass,
+                        tool,
+                        category: ToolCategory::Edit,
+                        target_path: Some(target),
+                        command: None,
+                        cwd: &work,
+                        project_id: "p1",
+                        session_id: "s1",
+                    },
+                );
+                assert!(
+                    matches!(
+                        d,
+                        PolicyDecision::Prompt {
+                            risk: RiskLevel::High,
+                            ..
+                        }
+                    ),
+                    "expected High prompt for {tool} on {target:?}, got {d:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_command_exempts_workspaces_and_worktrees_but_protects_internals() {
+        let (_dir, paths, store, work) = test_env();
+        let engine = PolicyEngine::new(&paths);
+
+        let home_fwd = paths.home().to_string_lossy().replace('\\', "/");
+        let home_back = paths.home().to_string_lossy().replace('/', "\\");
+
+        let allowed_cmds = [
+            format!("cat {home_fwd}/workspaces/p1/README.md"),
+            format!(r"type {home_back}\workspaces\p1\README.md"),
+            format!("cat {home_fwd}/worktrees/wt1/src/lib.rs"),
+            format!(r"type {home_back}\worktrees\wt1\src\lib.rs"),
+            format!(r#"cat "{home_fwd}/workspaces/my app/src/lib.rs""#),
+        ];
+        for cmd in &allowed_cmds {
+            let d = engine.evaluate(
+                &store,
+                &PolicyCheck {
+                    mode: PermissionMode::Bypass,
+                    tool: "run_shell",
+                    category: ToolCategory::Shell,
+                    target_path: None,
+                    command: Some(cmd),
+                    cwd: &work,
+                    project_id: "p1",
+                    session_id: "s1",
+                },
+            );
+            assert_eq!(d, PolicyDecision::Allow, "expected Allow for {cmd:?}");
+        }
+
+        let protected_cmds = [
+            format!("cat {home_fwd}/config.toml"),
+            format!(r"type {home_back}\config.toml"),
+            format!("cat {home_fwd}/workspaces/../config.toml"),
+            format!(r"type {home_back}\workspaces\..\config.toml"),
+            format!("ls {home_fwd}"),
+            format!("dir {home_back}"),
+            format!("cat {home_fwd}/workspaces_evil/foo.txt"),
+            format!("cp {home_fwd}/workspaces/p1/a {home_fwd}/blirp.db"),
+            format!("cp {home_fwd}/workspaces/p1/a {home_fwd}/config.toml"),
+            format!(r#"cat "{home_fwd}/workspaces""/../config.toml""#),
+            format!(r#"cat "{home_fwd}/workspaces/my app/../../config.toml""#),
+        ];
+        for cmd in &protected_cmds {
+            let d = engine.evaluate(
+                &store,
+                &PolicyCheck {
+                    mode: PermissionMode::Bypass,
+                    tool: "run_shell",
+                    category: ToolCategory::Shell,
+                    target_path: None,
+                    command: Some(cmd),
+                    cwd: &work,
+                    project_id: "p1",
+                    session_id: "s1",
+                },
+            );
+            assert!(
+                matches!(
+                    d,
+                    PolicyDecision::Prompt {
+                        risk: RiskLevel::High,
+                        ..
+                    }
+                ),
+                "expected High prompt for {cmd:?}, got {d:?}"
+            );
+        }
     }
 }
