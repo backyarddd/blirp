@@ -178,7 +178,13 @@ jobs:
           if command -v sha256sum >/dev/null; then got=$(sha256sum < "$dir/$asset"); else got=$(shasum -a 256 < "$dir/$asset"); fi
           [ "${got%% *}" = "$sum" ] || { echo "::error::$asset does not match its pinned sha256"; exit 1; }
           case $asset in
-            *.zip) unzip -oq "$dir/$asset" -d "$dir" ;;
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -oq "$dir/$asset" -d "$dir"
+              else
+                pwsh -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$dir/$asset")' -DestinationPath '$(cygpath -w "$dir")'"
+              fi
+              ;;
             *) tar -xzf "$dir/$asset" -C "$dir" ;;
           esac
           chmod +x "$dir/cargo-nextest" 2>/dev/null || true
@@ -214,7 +220,13 @@ jobs:
           if command -v sha256sum >/dev/null; then got=$(sha256sum < "$dir/$asset"); else got=$(shasum -a 256 < "$dir/$asset"); fi
           [ "${got%% *}" = "$sum" ] || { echo "::error::$asset does not match its pinned sha256"; exit 1; }
           case $asset in
-            *.zip) unzip -oq "$dir/$asset" -d "$dir" ;;
+            *.zip)
+              if command -v unzip >/dev/null; then
+                unzip -oq "$dir/$asset" -d "$dir"
+              else
+                pwsh -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$dir/$asset")' -DestinationPath '$(cygpath -w "$dir")'"
+              fi
+              ;;
             *) tar -xzf "$dir/$asset" -C "$dir" --warning=no-unknown-keyword ;;
           esac
           chmod +x "$dir/$exe"

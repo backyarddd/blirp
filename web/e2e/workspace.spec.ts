@@ -138,7 +138,8 @@ test('rejects a missing login, then signs in with /#token= and keeps no cookie',
   expect(await page.context().cookies()).toEqual([]);
   consoleErrors.length = 0; // the 401 before signing in is expected
   const csp = (await page.request.get(`${env.url}/`)).headers()['content-security-policy'] ?? '';
-  expect(csp).toContain("script-src 'self';");
+  expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval' blob:;");
+  expect(csp).toContain("worker-src 'self' blob:;");
   expect(csp).toContain("style-src 'self' 'unsafe-inline'");
   expect(csp).toContain("img-src 'self' data:");
   expect(csp).toContain(`connect-src 'self' ws://${new URL(env.url).host}`);
