@@ -14,6 +14,7 @@ mod terminal;
 pub(crate) mod ticket;
 mod update;
 mod uploads;
+mod voice;
 
 use crate::state::SharedState;
 use axum::extract::{FromRequest, FromRequestParts, Query, Request, State};
@@ -381,6 +382,7 @@ fn build(state: SharedState, listener: Listener) -> Router {
         .merge(machines::routes())
         .merge(update::routes())
         .merge(uploads::routes())
+        .merge(voice::routes())
         .route("/api/terminals/{id}/ws", get(terminal::attach));
     if listener == Listener::Local {
         api = api
@@ -586,10 +588,12 @@ async fn check_origin(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Scripts are self-only (no inline, no eval). Inline styles are allowed because
-/// xterm.js and Svelte `style:` directives set element styles. Images allow
-/// `data:` for generated QR codes and icons.
-const CSP_BASE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+/// Scripts are self-only plus `'wasm-unsafe-eval'` (for local ONNX/Whisper
+/// WebAssembly execution, no JS `eval`), with `blob:` workers for worker
+/// threads. Inline styles are allowed because xterm.js and Svelte `style:`
+/// directives set element styles. Images allow `data:` for generated QR codes
+/// and icons.
+const CSP_BASE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; \
 img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; \
 form-action 'self'; frame-ancestors 'none'";
 
@@ -641,7 +645,7 @@ async fn security_headers(State(local): State<bool>, req: Request, next: Next) -
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    if is_api {
+    if is_api && !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     resp
@@ -683,7 +687,9 @@ mod tests {
     #[test]
     fn csp_allows_same_origin_websockets_only() {
         let p = csp(Some("127.0.0.1:47770"), true);
-        assert!(p.contains("script-src 'self';"));
+        assert!(p.contains("default-src 'self';"));
+        assert!(p.contains("script-src 'self' 'wasm-unsafe-eval' blob:;"));
+        assert!(p.contains("worker-src 'self' blob:;"));
         assert!(p.ends_with(
             "connect-src 'self' ws://127.0.0.1:47770 wss://127.0.0.1:47770 http://ipc.localhost ipc:"
         ));

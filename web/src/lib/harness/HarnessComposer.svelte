@@ -31,6 +31,7 @@
     Session,
   } from '../api/types.gen';
   import { app } from '../app.svelte';
+  import { uiPrefs } from '../appearance.svelte';
   import { resumeSession, sessionOps } from '../manage';
   import { sessionKey } from '../marks';
   import { isMac } from '../prefs';
@@ -38,6 +39,7 @@
   import { navigate } from '../router.svelte';
   import { canResume, isLive } from '../status';
   import { MAX_UPLOAD_BYTES, dropAction, pasteAction } from '../terminal/paste';
+  import { createDictationController, formatElapsed } from '../voice/dictation.svelte';
   import {
     buildWorkflowPrompt,
     commandNeedsArg,
@@ -142,48 +144,6 @@
     onfiledrop,
   }: Props = $props();
 
-  interface SpeechRecognitionResultItem {
-    readonly transcript: string;
-  }
-
-  interface SpeechRecognitionResultLike {
-    readonly isFinal: boolean;
-    readonly length: number;
-    readonly [index: number]: SpeechRecognitionResultItem | undefined;
-  }
-
-  interface SpeechRecognitionResultListLike {
-    readonly length: number;
-    readonly [index: number]: SpeechRecognitionResultLike | undefined;
-  }
-
-  interface SpeechRecognitionEventLike {
-    readonly resultIndex: number;
-    readonly results: SpeechRecognitionResultListLike;
-  }
-
-  interface SpeechRecognitionLike {
-    continuous: boolean;
-    interimResults: boolean;
-    lang: string;
-    onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
-    onerror: (() => void) | null;
-    onend: (() => void) | null;
-    start(): void;
-    stop(): void;
-  }
-
-  type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-  function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-    if (typeof window === 'undefined') return null;
-    const raw: unknown =
-      Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
-    return typeof raw === 'function' ? (raw as SpeechRecognitionCtor) : null;
-  }
-
-  const speechCtor = getSpeechRecognitionCtor();
-
   const initialDraft = untrack(() => draftStore.load(session.id));
   let loadedSessionId = untrack(() => session.id);
 
@@ -206,9 +166,11 @@
   let mentionIndex = $state(0);
   let mentionDismissedAt: number | null = $state(null);
 
-  // Voice dictation state
-  let listening = $state(false);
-  let recognition: SpeechRecognitionLike | null = null;
+  // Voice dictation controller (local Whisper or Web Speech API)
+  const dictation = createDictationController({
+    onTranscript: (text) => insertDictatedText(text),
+    onError: (msg) => app.toast(msg, 'error'),
+  });
 
   const sessionId = $derived(session.id);
 
@@ -242,10 +204,7 @@
     return () => {
       unmounted = true;
       commandsReqSeq++;
-      if (recognition) {
-        recognition.stop();
-        recognition = null;
-      }
+      dictation.destroy();
     };
   });
 
@@ -561,50 +520,25 @@
     });
   }
 
-  function toggleVoice(): void {
-    if (!speechCtor || disabled) return;
-    if (listening && recognition) {
-      recognition.stop();
-      recognition = null;
-      listening = false;
-      return;
-    }
-    try {
-      const rec = new speechCtor();
-      rec.continuous = true;
-      rec.interimResults = false;
-      rec.lang = navigator.language || 'en-US';
-      rec.onresult = (ev: SpeechRecognitionEventLike) => {
-        let spoken = '';
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const res = ev.results[i];
-          if (res?.isFinal && res[0]?.transcript) {
-            spoken += res[0].transcript;
-          }
-        }
-        const cleaned = spoken.trim();
-        if (cleaned) {
-          const sep = draft.length > 0 && !/\s$/.test(draft) ? ' ' : '';
-          draft = `${draft}${sep}${cleaned}`;
-          caretPos = draft.length;
-        }
-      };
-      rec.onerror = () => {
-        listening = false;
-        recognition = null;
-      };
-      rec.onend = () => {
-        listening = false;
-        recognition = null;
-      };
-      recognition = rec;
-      listening = true;
-      rec.start();
-    } catch (e) {
-      listening = false;
-      recognition = null;
-      app.toast(`Could not start voice dictation: ${errorMessage(e)}`);
-    }
+  function insertDictatedText(text: string): void {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    const start = Math.max(0, Math.min(textareaEl?.selectionStart ?? caretPos, draft.length));
+    const end = Math.max(start, Math.min(textareaEl?.selectionEnd ?? start, draft.length));
+    const before = draft.slice(0, start);
+    const after = draft.slice(end);
+    const leadSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+    const trailSpace = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+    const nextText = `${before}${leadSpace}${cleaned}${trailSpace}${after}`;
+    const nextCaret = before.length + leadSpace.length + cleaned.length;
+    draft = nextText;
+    caretPos = nextCaret;
+    draftStore.saveText(session.id, draft);
+    requestAnimationFrame(() => {
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(nextCaret, nextCaret);
+    });
   }
 
   async function rewindFromSlash(targetTurnSeq: number): Promise<void> {
@@ -1317,6 +1251,13 @@
       }
     }
 
+    if (uiPrefs.sendKey === 'mod-enter') {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        submit(stream.isWorking);
+      }
+      return;
+    }
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       submit(true);
@@ -2257,18 +2198,40 @@
                 e.currentTarget.value = '';
               }}
             />
-            {#if speechCtor}
+            {#if uiPrefs.voiceEngine !== 'off'}
+              {@const voiceBusy = dictation.phase === 'loading-model' || dictation.phase === 'transcribing'}
+              {@const voiceRecording = dictation.phase === 'recording'}
+              {#if voiceBusy && dictation.statusLabel}
+                <span class="voice-status" role="status" aria-live="polite">{dictation.statusLabel}</span>
+              {/if}
               <button
                 type="button"
                 class="icon-btn sm mic-btn"
-                class:listening
-                title={listening ? 'Stop voice dictation' : 'Voice dictation'}
-                aria-label={listening ? 'Stop voice dictation' : 'Voice dictation'}
-                aria-pressed={listening}
-                {disabled}
-                onclick={toggleVoice}
+                class:recording={voiceRecording}
+                class:busy={voiceBusy}
+                title={voiceRecording
+                  ? 'Stop voice dictation'
+                  : voiceBusy
+                    ? dictation.statusLabel
+                    : 'Voice dictation'}
+                aria-label={voiceRecording
+                  ? 'Stop voice dictation'
+                  : voiceBusy
+                    ? dictation.statusLabel
+                    : 'Voice dictation'}
+                aria-pressed={voiceRecording}
+                disabled={disabled || voiceBusy}
+                onclick={() => {
+                  if (!disabled) dictation.toggle();
+                }}
               >
-                {#if listening}<MicOff size={14} />{:else}<Mic size={14} />{/if}
+                {#if voiceRecording}
+                  <span class="mic-dot" aria-hidden="true"></span>
+                  <MicOff size={14} />
+                  <span class="mic-timer">{formatElapsed(dictation.elapsedSecs)}</span>
+                {:else}
+                  <Mic size={14} />
+                {/if}
               </button>
             {/if}
             <button
@@ -2319,7 +2282,13 @@
             <button
               type="button"
               class="btn sm primary send-btn"
-              title={stream.isWorking ? `Enter to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer` : 'Send prompt (Enter)'}
+              title={uiPrefs.sendKey === 'mod-enter'
+                ? stream.isWorking
+                  ? `Click to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer`
+                  : `Send prompt (${isMac ? '⌘' : 'Ctrl+'}Enter)`
+                : stream.isWorking
+                  ? `Enter to queue · ${isMac ? '⌘' : 'Ctrl+'}Enter to steer`
+                  : 'Send prompt (Enter)'}
               disabled={disabled || (!draft.trim() && attachments.length === 0)}
               onclick={() => submit(false)}
             >
@@ -2667,11 +2636,42 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .mic-btn.listening {
+  .mic-btn.recording {
+    width: auto;
+    padding: 0 7px;
+    gap: 5px;
     color: var(--accent);
     background: var(--accent-soft);
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  }
+  .mic-btn.busy {
+    opacity: 0.65;
+  }
+  .mic-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--danger, #e5484d);
+    flex: none;
     animation: pulse 1.2s ease-in-out infinite;
+  }
+  .mic-timer {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .voice-status {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.3;
+    white-space: nowrap;
   }
 
   .att-list {
