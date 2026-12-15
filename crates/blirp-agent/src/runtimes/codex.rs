@@ -1271,14 +1271,19 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
         .unwrap_or(root);
     let last_bucket = root.get("last");
 
-    let tokens_in = read_i64(total_bucket, &["inputTokens", "input_tokens"]).unwrap_or(0);
-    let base_out = read_i64(total_bucket, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let raw_in = read_i64(total_bucket, &["inputTokens", "input_tokens"])
+        .unwrap_or(0)
+        .max(0);
+    let base_out = read_i64(total_bucket, &["outputTokens", "output_tokens"])
+        .unwrap_or(0)
+        .max(0);
     let reasoning_out = read_i64(
         total_bucket,
         &["reasoningOutputTokens", "reasoning_output_tokens"],
     )
-    .unwrap_or(0);
-    let tokens_out = base_out + reasoning_out;
+    .unwrap_or(0)
+    .max(0);
+    let tokens_out = base_out.saturating_add(reasoning_out);
     let cache_read = read_i64(
         total_bucket,
         &[
@@ -1287,12 +1292,15 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
             "cacheReadTokens",
         ],
     )
-    .unwrap_or(0);
+    .unwrap_or(0)
+    .max(0);
+    let tokens_in = raw_in.saturating_sub(cache_read).max(0);
     let cache_write = read_i64(
         total_bucket,
         &["cacheCreationInputTokens", "cache_write_tokens"],
     )
-    .unwrap_or(0);
+    .unwrap_or(0)
+    .max(0);
 
     let context_used = match last_bucket {
         Some(lb) => {
@@ -1311,7 +1319,8 @@ fn parse_codex_usage(turn_id: &str, params: &JsonValue) -> Option<HarnessEvent> 
     .or_else(|| read_i64(total_bucket, &["modelContextWindow", "contextLimit"]))
     .unwrap_or(0);
 
-    if tokens_in == 0 && tokens_out == 0 && context_used == 0 && context_limit == 0 {
+    if raw_in == 0 && tokens_out == 0 && cache_read == 0 && context_used == 0 && context_limit == 0
+    {
         return None;
     }
 
@@ -2977,7 +2986,7 @@ mod tests {
             usage.events,
             vec![HarnessEvent::UsageUpdated {
                 turn_id: "t2".into(),
-                tokens_in: 12000,
+                tokens_in: 4000,
                 tokens_out: 450,
                 cache_read: 8000,
                 cache_write: 0,
@@ -3232,7 +3241,7 @@ mod tests {
             parsed.events,
             vec![HarnessEvent::UsageUpdated {
                 turn_id: "t5".into(),
-                tokens_in: 45000,
+                tokens_in: 15000,
                 tokens_out: 1500,
                 cache_read: 30000,
                 cache_write: 0,
@@ -3345,7 +3354,7 @@ mod tests {
             total_only.events,
             vec![HarnessEvent::UsageUpdated {
                 turn_id: "t_u1".into(),
-                tokens_in: 120000,
+                tokens_in: 30000,
                 tokens_out: 4500,
                 cache_read: 90000,
                 cache_write: 0,
@@ -3376,7 +3385,7 @@ mod tests {
             no_total_tokens.events,
             vec![HarnessEvent::UsageUpdated {
                 turn_id: "t_u2".into(),
-                tokens_in: 50000,
+                tokens_in: 10000,
                 tokens_out: 1000,
                 cache_read: 40000,
                 cache_write: 0,
@@ -4008,7 +4017,7 @@ mod tests {
             ExternalSubagentAction::Event {
                 call_id,
                 event: HarnessEvent::UsageUpdated {
-                    tokens_in: 1200,
+                    tokens_in: 700,
                     tokens_out: 300,
                     cache_read: 500,
                     ..
@@ -4019,7 +4028,7 @@ mod tests {
             a,
             ExternalSubagentAction::Progress {
                 call_id,
-                tokens_used: Some(2000),
+                tokens_used: Some(1500),
                 tool_uses: Some(1),
             } if call_id == "call_collab_42"
         )));
@@ -4046,7 +4055,7 @@ mod tests {
                 call_id,
                 status: SessionStatus::Completed,
                 summary: Some(sum),
-                tokens_used: Some(2000),
+                tokens_used: Some(1500),
                 tool_uses: Some(1),
             } if call_id == "call_collab_42" && sum == "All clear"
         )));

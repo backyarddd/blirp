@@ -396,12 +396,15 @@ impl RuntimeEngine {
         let fwd_hooks = effective_hooks.clone();
         let fwd_cwd = req_cwd_for_hooks.clone();
         let fwd_provider = req_provider_for_hooks.clone();
+        let fwd_model = params.model_id.clone();
         let fwd_task = tokio::spawn(async move {
-            let mut turn_in: i64 = 0;
-            let mut turn_out: i64 = 0;
-            let mut turn_cr: i64 = 0;
-            let mut turn_cw: i64 = 0;
-            let mut turn_cost: f64 = 0.0;
+            let mut usage_tracker = RuntimeUsageTracker::new(
+                fwd_provider.clone(),
+                fwd_model,
+                (base_in, base_out, base_cr, base_cw, base_cost),
+                codex_cumulative_tokens,
+                acp_cumulative_cost,
+            );
             let mut prev_ctx_used: i64 = init_ctx_used;
             let mut prev_ctx_limit: i64 = init_ctx_limit;
             let mut tool_names: std::collections::HashMap<String, String> =
@@ -419,13 +422,13 @@ impl RuntimeEngine {
                         context_limit,
                         cost_usd,
                     } => {
-                        turn_in = turn_in.max(tokens_in);
-                        turn_out = turn_out.max(tokens_out);
-                        turn_cr = turn_cr.max(cache_read);
-                        turn_cw = turn_cw.max(cache_write);
-                        if cost_usd > 0.0 {
-                            turn_cost = turn_cost.max(cost_usd);
-                        }
+                        let (d_in, d_out, d_cr, d_cw, d_cost) = usage_tracker.apply(
+                            tokens_in,
+                            tokens_out,
+                            cache_read,
+                            cache_write,
+                            cost_usd,
+                        );
                         let eff_ctx_used = if context_used > 0 {
                             context_used
                         } else {
@@ -439,20 +442,13 @@ impl RuntimeEngine {
                         prev_ctx_used = eff_ctx_used;
                         prev_ctx_limit = eff_ctx_limit;
 
-                        let (cum_in, cum_out, cum_cr, cum_cw, cum_cost) = accumulate_runtime_usage(
-                            (base_in, base_out, base_cr, base_cw, base_cost),
-                            (turn_in, turn_out, turn_cr, turn_cw, turn_cost),
-                            codex_cumulative_tokens,
-                            acp_cumulative_cost,
-                        );
-
                         let now = blirp_core::now_ms();
-                        let _ = fwd_store.modify_session(&fwd_sid, |s| {
-                            s.tokens_in = cum_in;
-                            s.tokens_out = cum_out;
-                            s.cache_read_tokens = cum_cr;
-                            s.cache_write_tokens = cum_cw;
-                            s.cost_usd = cum_cost;
+                        let updated = fwd_store.modify_session(&fwd_sid, |s| {
+                            s.tokens_in = s.tokens_in.saturating_add(d_in);
+                            s.tokens_out = s.tokens_out.saturating_add(d_out);
+                            s.cache_read_tokens = s.cache_read_tokens.saturating_add(d_cr);
+                            s.cache_write_tokens = s.cache_write_tokens.saturating_add(d_cw);
+                            s.cost_usd = (s.cost_usd + d_cost).max(0.0);
                             s.context_used = eff_ctx_used;
                             if eff_ctx_limit > 0 {
                                 s.context_limit = eff_ctx_limit;
@@ -465,6 +461,22 @@ impl RuntimeEngine {
                                 s.context_near_full_at.get_or_insert(now);
                             }
                         });
+                        let (cum_in, cum_out, cum_cr, cum_cw, cum_cost) = match updated.as_ref() {
+                            Ok(s) => (
+                                s.tokens_in,
+                                s.tokens_out,
+                                s.cache_read_tokens,
+                                s.cache_write_tokens,
+                                s.cost_usd,
+                            ),
+                            Err(_) => (
+                                base_in.saturating_add(d_in),
+                                base_out.saturating_add(d_out),
+                                base_cr.saturating_add(d_cr),
+                                base_cw.saturating_add(d_cw),
+                                base_cost + d_cost,
+                            ),
+                        };
 
                         let _ = fwd_tx.send(HarnessEvent::UsageUpdated {
                             turn_id,
@@ -862,35 +874,95 @@ fn runtime_usage_modes(
     (codex_cumulative_tokens, acp_cumulative_cost)
 }
 
-fn accumulate_runtime_usage(
-    base: (i64, i64, i64, i64, f64),
-    turn: (i64, i64, i64, i64, f64),
-    codex_cumulative_tokens: bool,
-    acp_cumulative_cost: bool,
-) -> (i64, i64, i64, i64, f64) {
-    let (base_in, base_out, base_cr, base_cw, base_cost) = base;
-    let (turn_in, turn_out, turn_cr, turn_cw, turn_cost) = turn;
-    let (cum_in, cum_out, cum_cr, cum_cw) = if codex_cumulative_tokens {
-        (
-            base_in.max(turn_in),
-            base_out.max(turn_out),
-            base_cr.max(turn_cr),
-            base_cw.max(turn_cw),
-        )
-    } else {
-        (
-            base_in.saturating_add(turn_in),
-            base_out.saturating_add(turn_out),
-            base_cr.saturating_add(turn_cr),
-            base_cw.saturating_add(turn_cw),
-        )
-    };
-    let cum_cost = if acp_cumulative_cost {
-        base_cost.max(turn_cost)
-    } else {
-        base_cost + turn_cost
-    };
-    (cum_in, cum_out, cum_cr, cum_cw, cum_cost)
+/// Tracks per-turn runtime usage watermarks and computes strictly positive
+/// incremental deltas (including model-based cost estimates when a runtime
+/// reports `cost_usd == 0.0`) so `modify_session` never clobbers concurrent
+/// mid-turn subagent rollups.
+struct RuntimeUsageTracker {
+    provider_id: String,
+    model_id: String,
+    applied_in: i64,
+    applied_out: i64,
+    applied_cr: i64,
+    applied_cw: i64,
+    base_reported_cost: f64,
+    turn_applied_cost_delta: f64,
+    turn_reported_cost: f64,
+}
+
+impl RuntimeUsageTracker {
+    fn new(
+        provider_id: String,
+        model_id: String,
+        base: (i64, i64, i64, i64, f64),
+        codex_cumulative_tokens: bool,
+        acp_cumulative_cost: bool,
+    ) -> Self {
+        let (base_in, base_out, base_cr, base_cw, base_cost) = base;
+        let (applied_in, applied_out, applied_cr, applied_cw) = if codex_cumulative_tokens {
+            (base_in, base_out, base_cr, base_cw)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let base_reported_cost = if acp_cumulative_cost { base_cost } else { 0.0 };
+        Self {
+            provider_id,
+            model_id,
+            applied_in,
+            applied_out,
+            applied_cr,
+            applied_cw,
+            base_reported_cost,
+            turn_applied_cost_delta: 0.0,
+            turn_reported_cost: 0.0,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        tokens_in: i64,
+        tokens_out: i64,
+        cache_read: i64,
+        cache_write: i64,
+        cost_usd: f64,
+    ) -> (i64, i64, i64, i64, f64) {
+        let d_in = tokens_in.saturating_sub(self.applied_in).max(0);
+        self.applied_in = self.applied_in.max(tokens_in);
+        let d_out = tokens_out.saturating_sub(self.applied_out).max(0);
+        self.applied_out = self.applied_out.max(tokens_out);
+        let d_cr = cache_read.saturating_sub(self.applied_cr).max(0);
+        self.applied_cr = self.applied_cr.max(cache_read);
+        let d_cw = cache_write.saturating_sub(self.applied_cw).max(0);
+        self.applied_cw = self.applied_cw.max(cache_write);
+
+        let d_cost = if cost_usd > 0.0 {
+            self.turn_reported_cost = self.turn_reported_cost.max(cost_usd);
+            let target_delta = (self.turn_reported_cost - self.base_reported_cost).max(0.0);
+            // Reconcile against any mid-turn estimate (may be negative if the streaming
+            // estimate overshot the runtime's authoritative cost).
+            let delta = target_delta - self.turn_applied_cost_delta;
+            self.turn_applied_cost_delta = target_delta;
+            delta
+        } else if self.turn_reported_cost == 0.0 && (d_in > 0 || d_out > 0 || d_cr > 0 || d_cw > 0)
+        {
+            let est_delta = crate::catalog::estimate_cost_for_model(
+                &self.provider_id,
+                &self.model_id,
+                &crate::ir::UsageReport {
+                    tokens_in: d_in,
+                    tokens_out: d_out,
+                    cache_read: d_cr,
+                    cache_write: d_cw,
+                },
+            );
+            self.turn_applied_cost_delta += est_delta;
+            est_delta
+        } else {
+            0.0
+        };
+
+        (d_in, d_out, d_cr, d_cw, d_cost)
+    }
 }
 
 #[cfg(test)]
@@ -903,51 +975,277 @@ mod tests {
         let (codex_cum, acp_cum) = runtime_usage_modes("codex", None, Some("claude_code"));
         assert!(!codex_cum);
         assert!(!acp_cum);
-        let (ti, to, cr, cw, cost) = accumulate_runtime_usage(
+        let mut tracker = RuntimeUsageTracker::new(
+            "codex".into(),
+            String::new(),
             (50_000, 2_000, 10_000, 1_000, 0.25),
-            (12_000, 500, 4_000, 0, 0.0),
             codex_cum,
             acp_cum,
         );
-        assert_eq!((ti, to, cr, cw), (62_000, 2_500, 14_000, 1_000));
-        assert!((cost - 0.25).abs() < 1e-9);
+        let (di, do_, dcr, dcw, dcost) = tracker.apply(12_000, 500, 4_000, 0, 0.0);
+        assert_eq!(
+            (50_000 + di, 2_000 + do_, 10_000 + dcr, 1_000 + dcw),
+            (62_000, 2_500, 14_000, 1_000)
+        );
+        assert!(((0.25 + dcost) - 0.25).abs() < 1e-9);
 
-        // Resumed Codex thread with matching prior provider uses max for thread-cumulative totals.
+        // Resumed Codex thread with matching prior provider uses deltas above base for cumulative totals.
         let (codex_cum, acp_cum) = runtime_usage_modes("codex", Some("thr_1"), Some("codex"));
         assert!(codex_cum);
         assert!(!acp_cum);
-        let (ti, to, cr, cw, _) = accumulate_runtime_usage(
-            (12_000, 500, 4_000, 0, 0.0),
-            (28_000, 1_100, 14_000, 0, 0.0),
+        let mut tracker = RuntimeUsageTracker::new(
+            "codex".into(),
+            "gpt-6-luna".into(),
+            (12_000, 500, 4_000, 0, 0.04),
             codex_cum,
             acp_cum,
         );
-        assert_eq!((ti, to, cr, cw), (28_000, 1_100, 14_000, 0));
+        let (di, do_, dcr, dcw, dcost) = tracker.apply(28_000, 1_100, 14_000, 0, 0.0);
+        assert_eq!((di, do_, dcr, dcw), (16_000, 600, 10_000, 0));
+        assert_eq!(
+            (12_000 + di, 500 + do_, 4_000 + dcr, dcw),
+            (28_000, 1_100, 14_000, 0)
+        );
+        let expected_codex_delta = crate::catalog::estimate_cost_for_model(
+            "codex",
+            "gpt-6-luna",
+            &crate::ir::UsageReport {
+                tokens_in: 16_000,
+                tokens_out: 600,
+                cache_read: 10_000,
+                cache_write: 0,
+            },
+        );
+        assert!(expected_codex_delta > 0.0);
+        assert!((dcost - expected_codex_delta).abs() < 1e-9);
 
         // Resumed ACP session avoids double-counting session-cumulative `cost.amount`.
         let (codex_cum, acp_cum) = runtime_usage_modes("opencode", Some("acp_1"), Some("opencode"));
         assert!(!codex_cum);
         assert!(acp_cum);
-        let (ti, to, _, _, cost) = accumulate_runtime_usage(
+        let mut tracker = RuntimeUsageTracker::new(
+            "opencode".into(),
+            "claude-sonnet-4-6".into(),
             (3_000, 400, 0, 0, 0.04),
-            (2_000, 300, 0, 0, 0.07),
             codex_cum,
             acp_cum,
         );
-        assert_eq!((ti, to), (5_000, 700));
-        assert!((cost - 0.07).abs() < 1e-9);
+        let (di, do_, _, _, dcost) = tracker.apply(2_000, 300, 0, 0, 0.07);
+        assert_eq!((3_000 + di, 400 + do_), (5_000, 700));
+        assert!(((0.04 + dcost) - 0.07).abs() < 1e-9);
 
         // Fresh ACP session adds cost on top of prior session cost.
         let (codex_cum, acp_cum) = runtime_usage_modes("opencode", None, Some("claude_code"));
         assert!(!codex_cum);
         assert!(!acp_cum);
-        let (_, _, _, _, cost) = accumulate_runtime_usage(
+        let mut tracker = RuntimeUsageTracker::new(
+            "opencode".into(),
+            "claude-sonnet-4-6".into(),
             (3_000, 400, 0, 0, 0.04),
-            (2_000, 300, 0, 0, 0.03),
             codex_cum,
             acp_cum,
         );
-        assert!((cost - 0.07).abs() < 1e-9);
+        let (_, _, _, _, dcost) = tracker.apply(2_000, 300, 0, 0, 0.03);
+        assert!(((0.04 + dcost) - 0.07).abs() < 1e-9);
+    }
+
+    #[test]
+    fn runtime_usage_tracker_estimates_antigravity_multiturn_and_respects_claude_reported_cost() {
+        // Antigravity Turn 1 (fresh, cost_usd == 0.0).
+        let (codex_cum, acp_cum) = runtime_usage_modes("antigravity", None, None);
+        let mut t1 = RuntimeUsageTracker::new(
+            "antigravity".into(),
+            "gemini-4-neon-high".into(),
+            (0, 0, 0, 0, 0.0),
+            codex_cum,
+            acp_cum,
+        );
+        let (d1_in, d1_out, d1_cr, d1_cw, d1_cost) = t1.apply(100_000, 10_000, 50_000, 0, 0.0);
+        let expected_t1 = crate::catalog::estimate_cost_for_model(
+            "antigravity",
+            "gemini-4-neon-high",
+            &crate::ir::UsageReport {
+                tokens_in: 100_000,
+                tokens_out: 10_000,
+                cache_read: 50_000,
+                cache_write: 0,
+            },
+        );
+        assert!(expected_t1 > 0.0);
+        assert_eq!((d1_in, d1_out, d1_cr, d1_cw), (100_000, 10_000, 50_000, 0));
+        assert!((d1_cost - expected_t1).abs() < 1e-9);
+
+        // Antigravity Turn 2 (resumed ACP session, still reports cost_usd == 0.0 -> additive).
+        let (codex_cum, acp_cum) =
+            runtime_usage_modes("antigravity", Some("agy_1"), Some("antigravity"));
+        assert!(!codex_cum);
+        assert!(acp_cum);
+        let mut t2 = RuntimeUsageTracker::new(
+            "antigravity".into(),
+            "gemini-4-neon-high".into(),
+            (d1_in, d1_out, d1_cr, d1_cw, d1_cost),
+            codex_cum,
+            acp_cum,
+        );
+        let (d2_in, d2_out, d2_cr, d2_cw, d2_cost) = t2.apply(200_000, 20_000, 100_000, 0, 0.0);
+        let expected_t2 = crate::catalog::estimate_cost_for_model(
+            "antigravity",
+            "gemini-4-neon-high",
+            &crate::ir::UsageReport {
+                tokens_in: 200_000,
+                tokens_out: 20_000,
+                cache_read: 100_000,
+                cache_write: 0,
+            },
+        );
+        assert_eq!((d2_in, d2_out, d2_cr, d2_cw), (200_000, 20_000, 100_000, 0));
+        assert!((d2_cost - expected_t2).abs() < 1e-9);
+        assert!(((d1_cost + d2_cost) - (expected_t1 + expected_t2)).abs() < 1e-9);
+
+        // Claude Code reports authoritative cost_usd > 0.0: never double-charged with estimate.
+        let (codex_cum, acp_cum) = runtime_usage_modes("claude_code", None, None);
+        let mut claude = RuntimeUsageTracker::new(
+            "claude_code".into(),
+            "claude-sonnet-4-6".into(),
+            (0, 0, 0, 0, 0.0),
+            codex_cum,
+            acp_cum,
+        );
+        let (_, _, _, _, c1) = claude.apply(50_000, 4_000, 10_000, 2_000, 0.27);
+        assert!((c1 - 0.27).abs() < 1e-9);
+        // Subsequent token update with cost_usd == 0.0 after reported cost does not double-charge.
+        let (_, _, _, _, c2) = claude.apply(60_000, 5_000, 10_000, 2_000, 0.0);
+        assert_eq!(c2, 0.0);
+
+        // Streaming estimate (cost_usd == 0.0) followed by a LOWER authoritative cost_usd > 0.0
+        // reconciles back down to the exact authoritative cost.
+        let mut claude_stream = RuntimeUsageTracker::new(
+            "claude_code".into(),
+            "claude-opus-4-6".into(),
+            (0, 0, 0, 0, 0.0),
+            false,
+            false,
+        );
+        let (_, _, _, _, est_c) = claude_stream.apply(100_000, 10_000, 0, 0, 0.0);
+        assert!(
+            est_c > 0.50,
+            "expected streaming estimate > 0.50, got {est_c}"
+        );
+        let (_, _, _, _, recon_c) = claude_stream.apply(100_000, 10_000, 0, 0, 0.42);
+        assert!(
+            ((est_c + recon_c) - 0.42).abs() < 1e-9,
+            "expected net reconciled cost 0.42, got {}",
+            est_c + recon_c
+        );
+    }
+
+    #[test]
+    fn runtime_usage_delta_update_preserves_mid_turn_subagent_rollup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = blirp_core::paths::Paths::at(dir.path().join("blirp"));
+        std::fs::create_dir_all(paths.home()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+
+        let parent = blirp_core::model::Session {
+            id: "sess-parent".into(),
+            project_id: "proj-1".into(),
+            machine_id: "m1".into(),
+            agent: "antigravity".into(),
+            agent_session_id: None,
+            origin: blirp_core::model::SessionOrigin::Blirp,
+            cwd: dir.path().to_string_lossy().into_owned(),
+            title: None,
+            status: SessionStatus::Working,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 1,
+            ended_at: None,
+            last_activity_at: 1,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 1_000,
+            tokens_out: 100,
+            cost_usd: 0.01,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: blirp_core::model::EngineKind::Runtime,
+            provider_id: Some("antigravity".into()),
+            model_id: Some("gemini-4-neon".into()),
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 1_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+        store.insert_session(&parent).unwrap();
+
+        let mut tracker = RuntimeUsageTracker::new(
+            "antigravity".into(),
+            "gemini-4-neon".into(),
+            (1_000, 100, 0, 0, 0.01),
+            false,
+            false,
+        );
+
+        // Parent applies its first mid-turn usage tick.
+        let (d1_in, d1_out, d1_cr, d1_cw, d1_cost) = tracker.apply(10_000, 1_000, 0, 0, 0.0);
+        store
+            .modify_session(&parent.id, |s| {
+                s.tokens_in = s.tokens_in.saturating_add(d1_in);
+                s.tokens_out = s.tokens_out.saturating_add(d1_out);
+                s.cache_read_tokens = s.cache_read_tokens.saturating_add(d1_cr);
+                s.cache_write_tokens = s.cache_write_tokens.saturating_add(d1_cw);
+                s.cost_usd += d1_cost;
+            })
+            .unwrap();
+
+        // Concurrent subagent rolls up its tokens and cost into parent DB mid-turn.
+        store
+            .modify_session(&parent.id, |s| {
+                s.tokens_in = s.tokens_in.saturating_add(50_000);
+                s.tokens_out = s.tokens_out.saturating_add(5_000);
+                s.cache_read_tokens = s.cache_read_tokens.saturating_add(20_000);
+                s.cost_usd += 0.35;
+            })
+            .unwrap();
+
+        // Parent applies its second usage tick (cumulative within parent's turn: 25k in, 2k out).
+        let (d2_in, d2_out, d2_cr, d2_cw, d2_cost) = tracker.apply(25_000, 2_000, 0, 0, 0.0);
+        let final_sess = store
+            .modify_session(&parent.id, |s| {
+                s.tokens_in = s.tokens_in.saturating_add(d2_in);
+                s.tokens_out = s.tokens_out.saturating_add(d2_out);
+                s.cache_read_tokens = s.cache_read_tokens.saturating_add(d2_cr);
+                s.cache_write_tokens = s.cache_write_tokens.saturating_add(d2_cw);
+                s.cost_usd += d2_cost;
+            })
+            .unwrap();
+
+        // Base (1k) + parent turn (25k) + subagent rollup (50k) = 76k! Subagent NOT clobbered.
+        assert_eq!(final_sess.tokens_in, 76_000);
+        assert_eq!(final_sess.tokens_out, 7_100);
+        assert_eq!(final_sess.cache_read_tokens, 20_000);
+        let expected_parent_turn_cost = crate::catalog::estimate_cost_for_model(
+            "antigravity",
+            "gemini-4-neon",
+            &crate::ir::UsageReport {
+                tokens_in: 25_000,
+                tokens_out: 2_000,
+                cache_read: 0,
+                cache_write: 0,
+            },
+        );
+        assert!((final_sess.cost_usd - (0.01 + 0.35 + expected_parent_turn_cost)).abs() < 1e-9);
     }
 
     #[test]

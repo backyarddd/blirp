@@ -48,7 +48,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
             "codex" => EngineCapabilities {
                 steer_mode: SteerCapability::Inject,
                 supports_effort: true,
-                supports_cost_usd: false,
+                supports_cost_usd: true,
                 supports_code_rewind: false,
                 supports_ask_user: true,
                 supports_background_shells: true,
@@ -60,7 +60,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
             "antigravity" => EngineCapabilities {
                 steer_mode: SteerCapability::Interrupt,
                 supports_effort: true,
-                supports_cost_usd: false,
+                supports_cost_usd: true,
                 supports_code_rewind: false,
                 supports_ask_user: true,
                 supports_background_shells: true,
@@ -72,7 +72,7 @@ pub fn capabilities_for_provider(engine_kind: EngineKind, provider_id: &str) -> 
             _ => EngineCapabilities {
                 steer_mode: SteerCapability::Interrupt,
                 supports_effort: false,
-                supports_cost_usd: false,
+                supports_cost_usd: true,
                 supports_code_rewind: false,
                 supports_ask_user: true,
                 supports_background_shells: true,
@@ -958,15 +958,164 @@ pub fn infer_max_output_tokens(provider_id: &str, model_id: &str) -> i64 {
     infer_model_limits_heuristic(model_id).1
 }
 
-/// Compute USD cost from a [`ModelSpec`] and [`UsageReport`].
-pub fn estimate_cost(model: &ModelSpec, usage: &UsageReport) -> f64 {
-    let p = &model.pricing;
+fn estimate_cost_with_pricing(p: &ModelPricing, usage: &UsageReport) -> f64 {
     let per_m = 1_000_000.0;
     let input = (usage.tokens_in.max(0) as f64 / per_m) * p.input_per_million;
     let output = (usage.tokens_out.max(0) as f64 / per_m) * p.output_per_million;
     let cache_read = (usage.cache_read.max(0) as f64 / per_m) * p.cache_read_per_million;
     let cache_write = (usage.cache_write.max(0) as f64 / per_m) * p.cache_write_per_million;
     input + output + cache_read + cache_write
+}
+
+/// Infer per-million-token pricing for a `(provider_id, model_id)` pair from
+/// built-in specs or model-family heuristics.
+pub fn infer_model_pricing(provider_id: &str, model_id: &str) -> Option<ModelPricing> {
+    if provider_id.eq_ignore_ascii_case("ollama") {
+        return None;
+    }
+    if let Some(spec) = lookup_builtin_inferred(provider_id, model_id)
+        && (spec.pricing.input_per_million > 0.0 || spec.pricing.output_per_million > 0.0)
+    {
+        return Some(spec.pricing);
+    }
+    let stripped = strip_effort_suffix(model_id.trim());
+    let unprefixed = stripped.rsplit_once('/').map_or(stripped, |(_, tail)| tail);
+    let lower = unprefixed.to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    let mp =
+        |input_per_million, output_per_million, cache_read_per_million, cache_write_per_million| {
+            Some(ModelPricing {
+                input_per_million,
+                output_per_million,
+                cache_read_per_million,
+                cache_write_per_million,
+            })
+        };
+
+    // Gemini family
+    if lower.contains("gemini-4")
+        || lower.contains("gemini-pro-orchestrator")
+        || lower.contains("orchestrator-neon")
+        || lower.contains("orchestrator-carbon")
+        || lower.contains("orchestrator-argon")
+    {
+        return if lower.contains("flash") || lower.contains("lite") {
+            mp(0.30, 2.50, 0.075, 0.0)
+        } else {
+            mp(1.25, 10.0, 0.3125, 0.0)
+        };
+    }
+    if lower.contains("gemini-3") {
+        return if lower.contains("flash") {
+            mp(0.30, 2.50, 0.075, 0.0)
+        } else {
+            mp(2.0, 12.0, 0.20, 0.0)
+        };
+    }
+    if lower.contains("gemini-2.5-flash-lite") {
+        return mp(0.10, 0.40, 0.01, 0.0);
+    }
+    if lower.contains("gemini-2.5-flash") {
+        return mp(0.30, 2.50, 0.075, 0.0);
+    }
+    if lower.contains("gemini-2.5-pro") {
+        return mp(1.25, 10.0, 0.3125, 0.0);
+    }
+    if lower.contains("gemini-2.0-flash") {
+        return mp(0.10, 0.40, 0.025, 0.0);
+    }
+    if lower.contains("gemini") {
+        return mp(1.25, 10.0, 0.3125, 0.0);
+    }
+
+    // Anthropic / Claude family
+    if lower.contains("opus-4-1")
+        || lower.contains("opus-4-0")
+        || lower.contains("opus-4-2025")
+        || lower.contains("3-opus")
+    {
+        return mp(15.0, 75.0, 1.50, 18.75);
+    }
+    if lower.contains("opus") {
+        return mp(5.0, 25.0, 0.50, 6.25);
+    }
+    if lower.contains("sonnet") || lower.contains("fable") {
+        return mp(3.0, 15.0, 0.30, 3.75);
+    }
+    if lower.contains("3-5-haiku") {
+        return mp(0.80, 4.0, 0.08, 1.0);
+    }
+    if lower.contains("3-haiku") {
+        return mp(0.25, 1.25, 0.025, 0.3125);
+    }
+    if lower.contains("haiku") {
+        return mp(1.0, 5.0, 0.10, 1.25);
+    }
+
+    // OpenAI / Codex family
+    if lower.contains("gpt-6") {
+        return mp(2.50, 15.0, 0.25, 0.0);
+    }
+    if lower.contains("gpt-5-nano") {
+        return mp(0.05, 0.40, 0.005, 0.0);
+    }
+    if lower.contains("gpt-5-mini") {
+        return mp(0.25, 2.0, 0.025, 0.0);
+    }
+    if lower.contains("gpt-5.6") || lower.contains("gpt-5.4") {
+        return mp(2.0, 12.0, 0.20, 0.0);
+    }
+    if lower.contains("codex-mini") {
+        return mp(1.50, 6.0, 0.375, 0.0);
+    }
+    if lower.contains("gpt-5") {
+        return mp(1.25, 10.0, 0.125, 0.0);
+    }
+    if lower.contains("gpt-4.1-nano") {
+        return mp(0.10, 0.40, 0.025, 0.0);
+    }
+    if lower.contains("gpt-4.1-mini") {
+        return mp(0.40, 1.60, 0.10, 0.0);
+    }
+    if lower.contains("gpt-4.1") {
+        return mp(2.0, 8.0, 0.50, 0.0);
+    }
+    if lower.contains("gpt-4o-mini") {
+        return mp(0.15, 0.60, 0.075, 0.0);
+    }
+    if lower.contains("gpt-4o") {
+        return mp(2.50, 10.0, 1.25, 0.0);
+    }
+    if lower.contains("o4-mini") {
+        return mp(1.10, 4.40, 0.275, 0.0);
+    }
+    if lower == "o3" || lower.starts_with("o3-") || lower.starts_with("o3_") {
+        return mp(2.0, 8.0, 0.50, 0.0);
+    }
+
+    // DeepSeek family
+    if lower.contains("deepseek") {
+        return mp(0.28, 0.42, 0.028, 0.0);
+    }
+
+    None
+}
+
+/// Compute USD cost from a [`ModelSpec`] and [`UsageReport`].
+pub fn estimate_cost(model: &ModelSpec, usage: &UsageReport) -> f64 {
+    estimate_cost_with_pricing(&model.pricing, usage)
+}
+
+/// Compute USD cost for a `(provider_id, model_id)` pair using built-in or
+/// inferred model pricing. Returns `0.0` for Ollama or unknown models.
+pub fn estimate_cost_for_model(provider_id: &str, model_id: &str, usage: &UsageReport) -> f64 {
+    let Some(pricing) = infer_model_pricing(provider_id, model_id) else {
+        return 0.0;
+    };
+    estimate_cost_with_pricing(&pricing, usage)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1889,5 +2038,71 @@ mod tests {
 
         assert_eq!(infer_context_limit("custom", "unknown-model"), 200_000);
         assert_eq!(infer_max_output_tokens("custom", "unknown-model"), 32_000);
+    }
+
+    #[test]
+    fn estimate_cost_for_model_covers_runtime_2026_models_and_ollama() {
+        let usage = UsageReport {
+            tokens_in: 1_000_000,
+            tokens_out: 100_000,
+            cache_read: 500_000,
+            cache_write: 200_000,
+        };
+
+        // Antigravity Gemini 4 models (exact, effort-suffixed, and orchestrator).
+        let expected_gemini4 = 1.25 + 1.0 + 0.15625;
+        assert!(
+            (estimate_cost_for_model("antigravity", "gemini-4-neon", &usage) - expected_gemini4)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (estimate_cost_for_model("antigravity", "gemini-4-neon-high", &usage)
+                - expected_gemini4)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (estimate_cost_for_model("antigravity", "gemini-pro-orchestrator-neon", &usage)
+                - expected_gemini4)
+                .abs()
+                < 1e-9
+        );
+
+        // Codex 2026 models.
+        let expected_gpt6 = 2.50 + 1.50 + 0.125;
+        assert!(
+            (estimate_cost_for_model("codex", "gpt-6-luna", &usage) - expected_gpt6).abs() < 1e-9
+        );
+        let expected_gpt56 = 2.0 + 1.20 + 0.10;
+        assert!(
+            (estimate_cost_for_model("codex", "gpt-5.6-luna", &usage) - expected_gpt56).abs()
+                < 1e-9
+        );
+
+        // Claude Code 2026 models.
+        let expected_haiku = 1.0 + 0.50 + 0.05 + 0.25;
+        assert!(
+            (estimate_cost_for_model("claude_code", "claude-haiku-5-5", &usage) - expected_haiku)
+                .abs()
+                < 1e-9
+        );
+        let expected_fable = 3.0 + 1.50 + 0.15 + 0.75;
+        assert!(
+            (estimate_cost_for_model("claude_code", "claude-fable-5-2", &usage) - expected_fable)
+                .abs()
+                < 1e-9
+        );
+
+        // Ollama is always free; unknown models return 0.0.
+        assert_eq!(
+            estimate_cost_for_model("ollama", "gemini-4-neon", &usage),
+            0.0
+        );
+        assert_eq!(estimate_cost_for_model("ollama", "llama3.3", &usage), 0.0);
+        assert_eq!(
+            estimate_cost_for_model("custom", "completely-unknown-model", &usage),
+            0.0
+        );
     }
 }

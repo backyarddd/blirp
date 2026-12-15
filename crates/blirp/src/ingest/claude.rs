@@ -43,6 +43,8 @@ struct State {
     pos: FilePos,
     /// Usage of one API message repeats on every line of that message.
     last_msg_id: Option<String>,
+    #[serde(default)]
+    last_msg_usage: Option<SumUsage>,
     usage: SumUsage,
     cost_est: f64,
     cost_reported: Option<f64>,
@@ -51,7 +53,7 @@ struct State {
     launch: Option<Launches>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 struct SumUsage {
     input: i64,
     output: i64,
@@ -451,21 +453,56 @@ fn assistant_line(v: &Value, ts: Option<i64>, e: &mut Emit<'_>, st: &mut State) 
         st.model = Some(m.clone());
     }
     let msg_id = msg.get("id").and_then(Value::as_str).map(str::to_string);
-    if let Some(u) = msg.get("usage")
-        && (msg_id.is_none() || msg_id != st.last_msg_id)
-    {
+    if let Some(u) = msg.get("usage") {
         let usage = Usage {
             input: i64_at(u, "input_tokens"),
             output: i64_at(u, "output_tokens"),
             cache_read: i64_at(u, "cache_read_input_tokens"),
             cache_write: i64_at(u, "cache_creation_input_tokens"),
         };
-        st.usage.input += usage.input;
-        st.usage.output += usage.output;
-        st.usage.cache_read += usage.cache_read;
-        st.usage.cache_write += usage.cache_write;
-        st.cost_est += pricing::estimate(model.as_deref().unwrap_or(""), usage);
-        st.last_msg_id.clone_from(&msg_id);
+        if msg_id.is_some() && msg_id == st.last_msg_id {
+            if let Some(prev) = st.last_msg_usage {
+                let delta = Usage {
+                    input: usage.input.saturating_sub(prev.input).max(0),
+                    output: usage.output.saturating_sub(prev.output).max(0),
+                    cache_read: usage.cache_read.saturating_sub(prev.cache_read).max(0),
+                    cache_write: usage.cache_write.saturating_sub(prev.cache_write).max(0),
+                };
+                st.usage.input += delta.input;
+                st.usage.output += delta.output;
+                st.usage.cache_read += delta.cache_read;
+                st.usage.cache_write += delta.cache_write;
+                st.cost_est += pricing::estimate(model.as_deref().unwrap_or(""), delta);
+                st.last_msg_usage = Some(SumUsage {
+                    input: prev.input.max(usage.input),
+                    output: prev.output.max(usage.output),
+                    cache_read: prev.cache_read.max(usage.cache_read),
+                    cache_write: prev.cache_write.max(usage.cache_write),
+                });
+            } else {
+                // Legacy cursor already counted this `msg_id` before `last_msg_usage` existed:
+                // preserve legacy dedup without double-counting and seed the watermark.
+                st.last_msg_usage = Some(SumUsage {
+                    input: usage.input,
+                    output: usage.output,
+                    cache_read: usage.cache_read,
+                    cache_write: usage.cache_write,
+                });
+            }
+        } else {
+            st.usage.input += usage.input;
+            st.usage.output += usage.output;
+            st.usage.cache_read += usage.cache_read;
+            st.usage.cache_write += usage.cache_write;
+            st.cost_est += pricing::estimate(model.as_deref().unwrap_or(""), usage);
+            st.last_msg_id = msg_id;
+            st.last_msg_usage = Some(SumUsage {
+                input: usage.input,
+                output: usage.output,
+                cache_read: usage.cache_read,
+                cache_write: usage.cache_write,
+            });
+        }
     }
     let Some(Value::Array(blocks)) = msg.get("content") else {
         return Ok(());
@@ -515,5 +552,74 @@ mod tests {
             Some("C:\\x\\s1\\tool-results\\ab.txt")
         );
         assert_eq!(spilled_path("no spill"), None);
+    }
+
+    struct NoopSink;
+
+    impl EventSink for NoopSink {
+        fn session(&mut self, _: &str, _: SessionMeta) {}
+        fn event(&mut self, _: &str, _: super::super::NormEvent) -> Result<()> {
+            Ok(())
+        }
+        fn warn(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn repeated_msg_id_accumulates_positive_deltas() {
+        let mut sink = NoopSink;
+        let mut st = State::default();
+        let chunk1 = json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_01",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 4,
+                    "cache_read_input_tokens": 5000,
+                    "cache_creation_input_tokens": 0
+                },
+                "content": []
+            }
+        });
+        let chunk2 = json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_01",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "cache_read_input_tokens": 5000,
+                    "cache_creation_input_tokens": 0
+                },
+                "content": []
+            }
+        });
+
+        let mut e1 = Emit::line(&mut sink, "s1", 0);
+        assistant_line(&chunk1, None, &mut e1, &mut st).unwrap();
+        let mut e2 = Emit::line(&mut sink, "s1", 1);
+        assistant_line(&chunk2, None, &mut e2, &mut st).unwrap();
+
+        assert_eq!(
+            (
+                st.usage.input,
+                st.usage.output,
+                st.usage.cache_read,
+                st.usage.cache_write
+            ),
+            (1000, 500, 5000, 0)
+        );
+        let expected_cost = pricing::estimate(
+            "claude-sonnet-4-5",
+            Usage {
+                input: 1000,
+                output: 500,
+                cache_read: 5000,
+                cache_write: 0,
+            },
+        );
+        assert!((st.cost_est - expected_cost).abs() < 1e-12);
     }
 }

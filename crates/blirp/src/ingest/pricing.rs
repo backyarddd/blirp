@@ -46,7 +46,11 @@ const TABLE: &[(&str, Price)] = &[
     ("3-5-haiku", anthropic(0.8, 4.0)),
     ("3-haiku", anthropic(0.25, 1.25)),
     ("haiku", anthropic(1.0, 5.0)),
+    ("fable", anthropic(3.0, 15.0)),
     // OpenAI
+    ("gpt-6", openai(2.5, 15.0, 0.25)),
+    ("gpt-5.6", openai(2.0, 12.0, 0.2)),
+    ("gpt-5.4", openai(2.0, 12.0, 0.2)),
     ("gpt-5-nano", openai(0.05, 0.4, 0.005)),
     ("gpt-5-mini", openai(0.25, 2.0, 0.025)),
     ("codex-mini", openai(1.5, 6.0, 0.375)),
@@ -59,6 +63,13 @@ const TABLE: &[(&str, Price)] = &[
     ("o4-mini", openai(1.1, 4.4, 0.275)),
     ("o3", openai(2.0, 8.0, 0.5)),
     // Google
+    ("gemini-4-flash", openai(0.3, 2.5, 0.075)),
+    ("gemini-4-lite", openai(0.3, 2.5, 0.075)),
+    ("gemini-4", openai(1.25, 10.0, 0.3125)),
+    ("gemini-pro-orchestrator", openai(1.25, 10.0, 0.3125)),
+    ("gemini-3.7-flash", openai(0.3, 2.5, 0.075)),
+    ("gemini-3.5-flash", openai(0.3, 2.5, 0.075)),
+    ("gemini-3-flash", openai(0.3, 2.5, 0.075)),
     ("gemini-3", openai(2.0, 12.0, 0.2)),
     ("gemini-2.5-pro", openai(1.25, 10.0, 0.125)),
     ("gemini-2.5-flash-lite", openai(0.1, 0.4, 0.01)),
@@ -106,6 +117,16 @@ mod tests {
         assert_eq!(price("claude-sonnet-4-5").unwrap().output, 15.0);
         assert_eq!(price("gpt-5-codex").unwrap().input, 1.25);
         assert_eq!(price("gpt-5-mini").unwrap().input, 0.25);
+        assert_eq!(price("gpt-6-luna").unwrap().input, 2.5);
+        assert_eq!(price("gpt-6-luna").unwrap().output, 15.0);
+        assert_eq!(price("gpt-5.6-luna").unwrap().input, 2.0);
+        assert_eq!(price("gpt-5.6-luna").unwrap().output, 12.0);
+        assert_eq!(price("gemini-4-neon").unwrap().input, 1.25);
+        assert_eq!(price("gemini-4-neon").unwrap().cache_read, 0.3125);
+        assert_eq!(price("gemini-pro-orchestrator-neon").unwrap().input, 1.25);
+        assert_eq!(price("gemini-pro-orchestrator-neon").unwrap().output, 10.0);
+        assert_eq!(price("claude-fable-5-2").unwrap().input, 3.0);
+        assert_eq!(price("claude-fable-5-2").unwrap().output, 15.0);
         assert!(price("some-local-model").is_none());
         let u = Usage {
             input: 1_000_000,

@@ -459,9 +459,19 @@ impl NativeEngine {
 
             // Update session usage, cost, and context watermark.
             if let Some(usage) = step.usage {
-                let step_cost = model_spec
-                    .as_ref()
-                    .map_or(0.0, |m| estimate_cost(m, &usage));
+                let step_cost = match model_spec.as_ref() {
+                    Some(m)
+                        if m.pricing.input_per_million > 0.0
+                            || m.pricing.output_per_million > 0.0 =>
+                    {
+                        estimate_cost(m, &usage)
+                    }
+                    _ => crate::catalog::estimate_cost_for_model(
+                        &active_provider,
+                        &active_model,
+                        &usage,
+                    ),
+                };
                 let reported_ctx = usage.total_context_tokens();
                 let ctx_used = if reported_ctx > 0 {
                     reported_ctx

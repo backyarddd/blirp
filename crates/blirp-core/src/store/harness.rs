@@ -533,36 +533,84 @@ impl Store {
         })
     }
 
-    /// Per-provider usage rollup across non-deleted projects (excluding child
-    /// subagent sessions whose usage/cost already rolls up into their parent),
-    /// grouped by `COALESCE(NULLIF(provider_id, ''), agent)` and `engine_kind`.
+    /// Per-provider usage rollup across non-deleted projects, grouped by
+    /// `COALESCE(NULLIF(provider_id, ''), agent)` and `engine_kind`.
+    ///
+    /// Harness sessions (`engine_kind != 'pty'`) include both root and child
+    /// subagent sessions, subtracting each session's direct harness children so
+    /// every session's own usage is attributed to its own provider without
+    /// double-counting. PTY child subagent sessions remain excluded (matching
+    /// [`Self::spend_summary`]).
     pub fn provider_usage_summary(&self, now_ms: i64) -> Result<Vec<ProviderUsageSummary>> {
         let today_cutoff = now_ms.saturating_sub(86_400_000);
         let week_cutoff = now_ms.saturating_sub(7 * 86_400_000);
         let sql = format!(
-            "SELECT
-                 COALESCE(NULLIF(provider_id, ''), agent) AS resolved_provider,
-                 engine_kind,
-                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN cost_usd ELSE 0.0 END), 0.0),
-                 COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN cost_usd ELSE 0.0 END), 0.0),
-                 COALESCE(SUM(cost_usd), 0.0),
-                 COALESCE(SUM(tokens_in), 0),
-                 COALESCE(SUM(tokens_out), 0),
-                 COALESCE(SUM(cache_read_tokens), 0),
-                 COALESCE(SUM(cache_write_tokens), 0),
-                 COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0),
-                 COUNT(*)
+            "WITH child_rollup AS (
+               SELECT
+                 parent_session_id AS pid,
+                 COALESCE(SUM(cost_usd), 0.0) AS child_cost,
+                 COALESCE(SUM(tokens_in), 0) AS child_in,
+                 COALESCE(SUM(tokens_out), 0) AS child_out,
+                 COALESCE(SUM(cache_read_tokens), 0) AS child_cr,
+                 COALESCE(SUM(cache_write_tokens), 0) AS child_cw
                FROM sessions
-              WHERE NOT {IS_CHILD}
-                AND NOT EXISTS (
-                  SELECT 1 FROM projects p
-                   WHERE p.id = sessions.project_id
-                     AND p.deleted = 1
-                     AND p.merged_into IS NULL
-              )
-              GROUP BY resolved_provider, engine_kind
-              ORDER BY COALESCE(SUM(cost_usd), 0.0) DESC,
-                       (COALESCE(SUM(tokens_in), 0) + COALESCE(SUM(tokens_out), 0)) DESC"
+               WHERE parent_session_id IS NOT NULL
+                 AND engine_kind != 'pty'
+                 AND {IS_CHILD}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM projects p
+                    WHERE p.id = sessions.project_id
+                      AND p.deleted = 1
+                      AND p.merged_into IS NULL
+                 )
+               GROUP BY parent_session_id
+             ),
+             effective AS (
+               SELECT
+                 COALESCE(NULLIF(s.provider_id, ''), s.agent) AS resolved_provider,
+                 s.engine_kind AS engine_kind,
+                 s.last_activity_at AS last_activity_at,
+                 CASE WHEN s.engine_kind != 'pty'
+                      THEN MAX(0.0, s.cost_usd - COALESCE(cr.child_cost, 0.0))
+                      ELSE s.cost_usd END AS own_cost,
+                 CASE WHEN s.engine_kind != 'pty'
+                      THEN MAX(0, s.tokens_in - COALESCE(cr.child_in, 0))
+                      ELSE s.tokens_in END AS own_in,
+                 CASE WHEN s.engine_kind != 'pty'
+                      THEN MAX(0, s.tokens_out - COALESCE(cr.child_out, 0))
+                      ELSE s.tokens_out END AS own_out,
+                 CASE WHEN s.engine_kind != 'pty'
+                      THEN MAX(0, s.cache_read_tokens - COALESCE(cr.child_cr, 0))
+                      ELSE s.cache_read_tokens END AS own_cr,
+                 CASE WHEN s.engine_kind != 'pty'
+                      THEN MAX(0, s.cache_write_tokens - COALESCE(cr.child_cw, 0))
+                      ELSE s.cache_write_tokens END AS own_cw
+               FROM sessions s
+               LEFT JOIN child_rollup cr ON cr.pid = s.id
+               WHERE (s.engine_kind != 'pty' OR NOT {IS_CHILD})
+                 AND NOT EXISTS (
+                   SELECT 1 FROM projects p
+                    WHERE p.id = s.project_id
+                      AND p.deleted = 1
+                      AND p.merged_into IS NULL
+                 )
+             )
+             SELECT
+               resolved_provider,
+               engine_kind,
+               COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN own_cost ELSE 0.0 END), 0.0),
+               COALESCE(SUM(CASE WHEN last_activity_at >= ?2 THEN own_cost ELSE 0.0 END), 0.0),
+               COALESCE(SUM(own_cost), 0.0),
+               COALESCE(SUM(own_in), 0),
+               COALESCE(SUM(own_out), 0),
+               COALESCE(SUM(own_cr), 0),
+               COALESCE(SUM(own_cw), 0),
+               COALESCE(SUM(CASE WHEN last_activity_at >= ?1 THEN 1 ELSE 0 END), 0),
+               COUNT(*)
+             FROM effective
+             GROUP BY resolved_provider, engine_kind
+             ORDER BY COALESCE(SUM(own_cost), 0.0) DESC,
+                      (COALESCE(SUM(own_in), 0) + COALESCE(SUM(own_out), 0)) DESC"
         );
         self.read(|c| {
             all(c, &sql, params![today_cutoff, week_cutoff], |r| {
@@ -1075,16 +1123,20 @@ mod tests {
         parent.tokens_out = 600;
         store.insert_session(&parent).unwrap();
 
-        // Native subagent child row records its own usage ($0.50, 500 in, 200 out).
+        // Native subagent child row records its own usage ($0.50, 500 in, 200 out)
+        // under its own provider ("openai").
         let mut child = sample_session("child-rollup", "p-active", now - 900, 0.50);
+        child.provider_id = Some("openai".into());
         child.agent = "subagent:coder".into();
         child.parent_session_id = Some("parent-rollup".into());
         child.tokens_in = 500;
         child.tokens_out = 200;
         store.insert_session(&child).unwrap();
 
-        // External CLI subagent child row must also be excluded.
+        // External CLI (PTY) subagent child row must be excluded from both spend
+        // and provider usage summaries.
         let mut ext_child = sample_session("ext-child-rollup", "p-active", now - 800, 0.75);
+        ext_child.engine_kind = EngineKind::Pty;
         ext_child.origin = SessionOrigin::External;
         ext_child.agent = "subagent:research".into();
         ext_child.parent_session_id = Some("parent-rollup".into());
@@ -1108,13 +1160,117 @@ mod tests {
         assert!((total - 1.75).abs() < 1e-9, "total={total}");
         assert_eq!(sessions_today, 2);
 
+        // Provider usage attributes parent's own usage ($1.00) + fork ($0.25) to anthropic
+        // and the harness subagent's own usage ($0.50) to openai, while excluding the PTY child.
         let providers = store.provider_usage_summary(now).unwrap();
-        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.len(), 2);
+
         assert_eq!(providers[0].provider_id, "anthropic");
-        assert!((providers[0].total_usd - 1.75).abs() < 1e-9);
-        assert_eq!(providers[0].tokens_in, 1750);
-        assert_eq!(providers[0].tokens_out, 700);
+        assert_eq!(providers[0].engine_kind, EngineKind::Native);
+        assert!((providers[0].total_usd - 1.25).abs() < 1e-9);
+        assert_eq!(providers[0].tokens_in, 1250);
+        assert_eq!(providers[0].tokens_out, 500);
         assert_eq!(providers[0].sessions_today, 2);
         assert_eq!(providers[0].sessions_total, 2);
+
+        assert_eq!(providers[1].provider_id, "openai");
+        assert_eq!(providers[1].engine_kind, EngineKind::Native);
+        assert!((providers[1].total_usd - 0.50).abs() < 1e-9);
+        assert_eq!(providers[1].tokens_in, 500);
+        assert_eq!(providers[1].tokens_out, 200);
+        assert_eq!(providers[1].sessions_today, 1);
+        assert_eq!(providers[1].sessions_total, 1);
+
+        let sum_usd: f64 = providers.iter().map(|p| p.total_usd).sum();
+        assert!((sum_usd - total).abs() < 1e-9, "sum_usd={sum_usd}");
+    }
+
+    #[test]
+    fn provider_usage_summary_attributes_cross_provider_subagents_without_double_counting() {
+        let (_dir, store) = temp_store();
+        let now = 100 * 86_400_000_i64;
+
+        let active_proj = Project {
+            id: "p-active".into(),
+            name: "Active".into(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            chats: false,
+            merged_into: None,
+        };
+        store.apply(Change::Project(active_proj)).unwrap();
+
+        // Depth-2 cross-provider hierarchy:
+        // Antigravity root: $9.00 total (own $5.00 + Claude Code child $4.00)
+        let mut root = sample_session("ag-root", "p-active", now - 1_000, 9.0);
+        root.engine_kind = EngineKind::Runtime;
+        root.provider_id = Some("antigravity".into());
+        root.agent = "antigravity".into();
+        root.tokens_in = 9_000;
+        root.tokens_out = 900;
+        root.cache_read_tokens = 900;
+        root.cache_write_tokens = 180;
+        store.insert_session(&root).unwrap();
+
+        // Claude Code child: $4.00 total (own $3.00 + Codex grandchild $1.00)
+        let mut child = sample_session("cc-child", "p-active", now - 900, 4.0);
+        child.engine_kind = EngineKind::Runtime;
+        child.provider_id = Some("claude_code".into());
+        child.agent = "subagent:coder".into();
+        child.parent_session_id = Some("ag-root".into());
+        child.tokens_in = 4_000;
+        child.tokens_out = 400;
+        child.cache_read_tokens = 400;
+        child.cache_write_tokens = 80;
+        store.insert_session(&child).unwrap();
+
+        // Codex grandchild: $1.00 own
+        let mut grandchild = sample_session("cx-grandchild", "p-active", now - 800, 1.0);
+        grandchild.engine_kind = EngineKind::Runtime;
+        grandchild.provider_id = Some("codex".into());
+        grandchild.agent = "subagent:research".into();
+        grandchild.parent_session_id = Some("cc-child".into());
+        grandchild.tokens_in = 1_000;
+        grandchild.tokens_out = 100;
+        grandchild.cache_read_tokens = 100;
+        grandchild.cache_write_tokens = 20;
+        store.insert_session(&grandchild).unwrap();
+
+        let (_, _, spend_total, _) = store.spend_summary(now).unwrap();
+        assert!(
+            (spend_total - 9.0).abs() < 1e-9,
+            "spend_total={spend_total}"
+        );
+
+        let providers = store.provider_usage_summary(now).unwrap();
+        assert_eq!(providers.len(), 3);
+
+        assert_eq!(providers[0].provider_id, "antigravity");
+        assert!((providers[0].total_usd - 5.0).abs() < 1e-9);
+        assert_eq!(providers[0].tokens_in, 5_000);
+        assert_eq!(providers[0].tokens_out, 500);
+        assert_eq!(providers[0].cache_read_tokens, 500);
+        assert_eq!(providers[0].cache_write_tokens, 100);
+        assert_eq!(providers[0].sessions_total, 1);
+
+        assert_eq!(providers[1].provider_id, "claude_code");
+        assert!((providers[1].total_usd - 3.0).abs() < 1e-9);
+        assert_eq!(providers[1].tokens_in, 3_000);
+        assert_eq!(providers[1].tokens_out, 300);
+        assert_eq!(providers[1].cache_read_tokens, 300);
+        assert_eq!(providers[1].cache_write_tokens, 60);
+        assert_eq!(providers[1].sessions_total, 1);
+
+        assert_eq!(providers[2].provider_id, "codex");
+        assert!((providers[2].total_usd - 1.0).abs() < 1e-9);
+        assert_eq!(providers[2].tokens_in, 1_000);
+        assert_eq!(providers[2].tokens_out, 100);
+        assert_eq!(providers[2].cache_read_tokens, 100);
+        assert_eq!(providers[2].cache_write_tokens, 20);
+        assert_eq!(providers[2].sessions_total, 1);
+
+        let sum_usd: f64 = providers.iter().map(|p| p.total_usd).sum();
+        assert!((sum_usd - spend_total).abs() < 1e-9, "sum_usd={sum_usd}");
     }
 }

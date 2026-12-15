@@ -614,9 +614,11 @@ impl LiveHarnessSession {
             .into_iter()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL"))
             .collect();
-        let code_mode_runtime = Arc::new(crate::code_mode::CodeModeRuntime::with_extra_env(
-            sanitized_env.clone(),
-        ));
+        let code_mode_runtime =
+            Arc::new(crate::code_mode::CodeModeRuntime::with_cwd_and_extra_env(
+                cwd.clone(),
+                sanitized_env.clone(),
+            ));
         Self {
             session_id: session.id.clone(),
             project_id: session.project_id.clone(),
@@ -1884,6 +1886,178 @@ pub struct HarnessManager {
     session_env_provider: Arc<RwLock<Option<SessionEnvProvider>>>,
 }
 
+const COST_BACKFILL_MARKER_KEY: &str = "harness.cost_backfill_v1";
+
+struct BackfillNodeSummary {
+    tokens_in: i64,
+    tokens_out: i64,
+    cache_read: i64,
+    cache_write: i64,
+    repaired_tokens_in_delta: i64,
+    cost_before: f64,
+    cost_after: f64,
+}
+
+fn backfill_session_tree(
+    store: &Store,
+    session: Session,
+    visited: &mut HashSet<String>,
+    updated_count: &mut usize,
+) -> BackfillNodeSummary {
+    if !visited.insert(session.id.clone()) {
+        return BackfillNodeSummary {
+            tokens_in: 0,
+            tokens_out: 0,
+            cache_read: 0,
+            cache_write: 0,
+            repaired_tokens_in_delta: 0,
+            cost_before: 0.0,
+            cost_after: 0.0,
+        };
+    }
+
+    let cost_before = session.cost_usd;
+    let mut child_in: i64 = 0;
+    let mut child_out: i64 = 0;
+    let mut child_cr: i64 = 0;
+    let mut child_cw: i64 = 0;
+    let mut child_repaired_in_delta: i64 = 0;
+    let mut child_cost_before: f64 = 0.0;
+    let mut child_cost_after: f64 = 0.0;
+
+    if let Ok(children) = store.list_child_sessions(&session.id) {
+        for child in children {
+            if child.engine_kind == EngineKind::Pty {
+                continue;
+            }
+            let sub = backfill_session_tree(store, child, visited, updated_count);
+            child_in = child_in.saturating_add(sub.tokens_in);
+            child_out = child_out.saturating_add(sub.tokens_out);
+            child_cr = child_cr.saturating_add(sub.cache_read);
+            child_cw = child_cw.saturating_add(sub.cache_write);
+            child_repaired_in_delta =
+                child_repaired_in_delta.saturating_add(sub.repaired_tokens_in_delta);
+            child_cost_before += sub.cost_before;
+            child_cost_after += sub.cost_after;
+        }
+    }
+
+    let mut s = session;
+    let mut total_repaired_in_delta = child_repaired_in_delta;
+    let mut next_tokens_in = s.tokens_in.saturating_sub(child_repaired_in_delta).max(0);
+
+    let own_cost_recorded = (s.cost_usd - child_cost_before).max(0.0);
+    let mut own_in = next_tokens_in.saturating_sub(child_in).max(0);
+    let own_out = s.tokens_out.saturating_sub(child_out).max(0);
+    let own_cr = s.cache_read_tokens.saturating_sub(child_cr).max(0);
+    let own_cw = s.cache_write_tokens.saturating_sub(child_cw).max(0);
+
+    if s.provider_id.as_deref() == Some("codex")
+        && s.engine_kind == EngineKind::Runtime
+        && own_cost_recorded <= 1e-9
+        && own_cr > 0
+        && own_in >= own_cr
+    {
+        own_in = own_in.saturating_sub(own_cr);
+        next_tokens_in = next_tokens_in.saturating_sub(own_cr).max(0);
+        total_repaired_in_delta = total_repaired_in_delta.saturating_add(own_cr);
+    }
+
+    let own_usage = crate::ir::UsageReport {
+        tokens_in: own_in,
+        tokens_out: own_out,
+        cache_read: own_cr,
+        cache_write: own_cw,
+    };
+    let provider = s.provider_id.as_deref().unwrap_or(&s.agent);
+    let model = s.model_id.as_deref().unwrap_or("");
+    let own_cost = if own_cost_recorded <= 1e-9
+        && (own_usage.tokens_in > 0
+            || own_usage.tokens_out > 0
+            || own_usage.cache_read > 0
+            || own_usage.cache_write > 0)
+    {
+        crate::catalog::estimate_cost_for_model(provider, model, &own_usage)
+    } else {
+        own_cost_recorded
+    };
+
+    let new_cost = child_cost_after + own_cost;
+    let needs_tokens_update = next_tokens_in != s.tokens_in;
+    let needs_cost_update = new_cost > s.cost_usd + 1e-9;
+    if (needs_tokens_update || needs_cost_update)
+        && let Ok(updated) = store.modify_session(&s.id, |row| {
+            if needs_tokens_update {
+                row.tokens_in = next_tokens_in;
+            }
+            if needs_cost_update {
+                row.cost_usd = new_cost;
+            }
+        })
+    {
+        s = updated;
+        *updated_count += 1;
+    }
+
+    BackfillNodeSummary {
+        tokens_in: s.tokens_in,
+        tokens_out: s.tokens_out,
+        cache_read: s.cache_read_tokens,
+        cache_write: s.cache_write_tokens,
+        repaired_tokens_in_delta: total_repaired_in_delta,
+        cost_before,
+        cost_after: s.cost_usd,
+    }
+}
+
+/// One-time idempotent backfill for missing `cost_usd` on historical harness
+/// sessions (Antigravity, Codex, Gemini, etc.) and historical Codex runtime
+/// `tokens_in >= cache_read_tokens` double-counting before pricing.
+/// Gated by `harness.cost_backfill_v1` in the `settings` table so steady-state
+/// startups are O(1) and unpriced Codex sessions are never stripped twice.
+fn backfill_missing_harness_costs(store: &Store) -> usize {
+    if store
+        .get_setting(COST_BACKFILL_MARKER_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return 0;
+    }
+
+    let mut visited = HashSet::new();
+    let mut updated_count = 0usize;
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..1000 {
+        let Ok(page) = store.list_sessions(&SessionFilter {
+            hide_children: true,
+            limit: 500,
+            cursor: cursor.clone(),
+            ..Default::default()
+        }) else {
+            break;
+        };
+        if page.items.is_empty() {
+            break;
+        }
+        for s in page.items {
+            if s.engine_kind == EngineKind::Pty {
+                continue;
+            }
+            let _ = backfill_session_tree(store, s, &mut visited, &mut updated_count);
+        }
+        match page.next_cursor {
+            Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
+            _ => break,
+        }
+    }
+
+    let _ = store.set_setting(COST_BACKFILL_MARKER_KEY, &serde_json::Value::Bool(true));
+    updated_count
+}
+
 impl HarnessManager {
     pub fn new(
         paths: Paths,
@@ -1891,6 +2065,13 @@ impl HarnessManager {
         config: Config,
         server_events: Option<broadcast::Sender<ServerEvent>>,
     ) -> Result<Self, AgentError> {
+        let backfilled = backfill_missing_harness_costs(&store);
+        if backfilled > 0 {
+            tracing::info!(
+                count = backfilled,
+                "backfilled missing harness session costs"
+            );
+        }
         let http = providers::build_http_client()?;
         let quota_cache = paths.home().join("cache").join("quotas.json");
         Ok(Self {
@@ -12054,5 +12235,168 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn backfill_missing_harness_costs_repairs_codex_and_parent_child_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("blirp.db")).unwrap());
+
+        let make_session = |id: &str,
+                            agent: &str,
+                            provider: &str,
+                            model: &str,
+                            parent_id: Option<&str>,
+                            tokens_in: i64,
+                            tokens_out: i64,
+                            cache_read: i64,
+                            cache_write: i64,
+                            cost_usd: f64| Session {
+            id: id.into(),
+            project_id: "proj-backfill".into(),
+            machine_id: "m1".into(),
+            agent: agent.into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: dir.path().display().to_string(),
+            title: None,
+            status: SessionStatus::Completed,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 100,
+            ended_at: Some(200),
+            last_activity_at: 200,
+            exit_code: Some(0),
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in,
+            tokens_out,
+            cost_usd,
+            parent_session_id: parent_id.map(str::to_string),
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Runtime,
+            provider_id: Some(provider.into()),
+            model_id: Some(model.into()),
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 1_000_000,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+
+        // Antigravity parent has own tokens (200k in, 20k out, 100k cr) plus rolled-up
+        // Claude child (50k in, 5k out, 25k cr, 5k cw) and historical pre-repair Codex child
+        // (80k double-counted in = 20k uncached + 60k cached, 4k out, 60k cr), total 330k in.
+        let parent = make_session(
+            "parent-agy",
+            "antigravity",
+            "antigravity",
+            "gemini-4-neon-high",
+            None,
+            330_000,
+            29_000,
+            185_000,
+            5_000,
+            0.0,
+        );
+        // Claude Code child already has authoritative cost_usd = 0.25.
+        let claude_child = make_session(
+            "child-claude",
+            "subagent:research",
+            "claude_code",
+            "claude-sonnet-4-6",
+            Some("parent-agy"),
+            50_000,
+            5_000,
+            25_000,
+            5_000,
+            0.25,
+        );
+        // Historical Codex child had double-counted tokens_in = 80k (20k uncached + 60k cached)
+        // and cost_usd = 0.0.
+        let codex_child = make_session(
+            "child-codex",
+            "subagent:codex",
+            "codex",
+            "gpt-6-luna",
+            Some("parent-agy"),
+            80_000,
+            4_000,
+            60_000,
+            0,
+            0.0,
+        );
+
+        store.insert_session(&parent).unwrap();
+        store.insert_session(&claude_child).unwrap();
+        store.insert_session(&codex_child).unwrap();
+
+        let first_updated = backfill_missing_harness_costs(&store);
+        assert_eq!(
+            first_updated, 2,
+            "expected Codex child + Antigravity parent updated"
+        );
+
+        let codex_after = store.get_session("child-codex").unwrap().unwrap();
+        assert_eq!(
+            codex_after.tokens_in, 20_000,
+            "Codex double-counted cached tokens must be subtracted"
+        );
+        assert_eq!(codex_after.cache_read_tokens, 60_000);
+        let expected_codex_cost = crate::catalog::estimate_cost_for_model(
+            "codex",
+            "gpt-6-luna",
+            &crate::ir::UsageReport {
+                tokens_in: 20_000,
+                tokens_out: 4_000,
+                cache_read: 60_000,
+                cache_write: 0,
+            },
+        );
+        assert!(expected_codex_cost > 0.0);
+        assert!((codex_after.cost_usd - expected_codex_cost).abs() < 1e-9);
+
+        let claude_after = store.get_session("child-claude").unwrap().unwrap();
+        assert!((claude_after.cost_usd - 0.25).abs() < 1e-9);
+
+        let parent_after = store.get_session("parent-agy").unwrap().unwrap();
+        let expected_parent_own_cost = crate::catalog::estimate_cost_for_model(
+            "antigravity",
+            "gemini-4-neon-high",
+            &crate::ir::UsageReport {
+                tokens_in: 200_000,
+                tokens_out: 20_000,
+                cache_read: 100_000,
+                cache_write: 0,
+            },
+        );
+        let expected_parent_total = 0.25 + expected_codex_cost + expected_parent_own_cost;
+        assert!(expected_parent_own_cost > 0.0);
+        assert!((parent_after.cost_usd - expected_parent_total).abs() < 1e-9);
+
+        // Second run must be 100% idempotent (0 updates, identical DB state).
+        let second_updated = backfill_missing_harness_costs(&store);
+        assert_eq!(second_updated, 0);
+        assert_eq!(
+            store.get_session("child-codex").unwrap().unwrap(),
+            codex_after
+        );
+        assert_eq!(
+            store.get_session("child-claude").unwrap().unwrap(),
+            claude_after
+        );
+        assert_eq!(
+            store.get_session("parent-agy").unwrap().unwrap(),
+            parent_after
+        );
     }
 }
