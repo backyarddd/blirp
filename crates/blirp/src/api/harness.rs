@@ -546,8 +546,9 @@ async fn cross_model_review(
 
 const SUGGEST_CACHE_TTL: Duration = Duration::from_secs(600);
 const SUGGEST_CACHE_MAX: usize = 64;
-const SUGGEST_LLM_TIMEOUT: Duration = Duration::from_secs(4);
-const SUGGEST_SYSTEM_PROMPT: &str = "Predict the single most likely short next message the user will type in this coding chat. Output ONLY the raw suggested user reply (3 to 12 words, plain text, no quotes, no markdown, no explanation). If the assistant asked a yes/no or confirmation question, suggest the most natural concise reply. If the task is completely finished with no obvious next step, output NONE.";
+const SUGGEST_NATIVE_TIMEOUT: Duration = Duration::from_secs(8);
+const SUGGEST_RUNTIME_TIMEOUT: Duration = Duration::from_secs(15);
+const SUGGEST_SYSTEM_PROMPT: &str = "You predict the user's next message in a coding assistant chat. Read the assistant's latest message carefully—especially any question, offer, option, fix, or next step it just proposed—and write the single most natural, specific reply the user is likely to type next. Output ONLY the raw reply text (3 to 18 words, plain text, no quotes, no markdown, no bullets, no explanation). Never output generic boilerplate that ignores what the assistant actually said. If the conversation is completely finished with no natural follow-up, output NONE.";
 
 type SuggestCacheMap = HashMap<(String, i64), (Option<String>, Instant)>;
 
@@ -598,16 +599,29 @@ fn sanitize_suggestion(raw: &str) -> Option<String> {
             break;
         }
     }
-    loop {
-        let trimmed = s.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
-        if trimmed.len() == s.len() {
+    fn trim_quotes(mut text: &str) -> &str {
+        loop {
+            let trimmed = text.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+            if trimmed.len() == text.len() {
+                return text;
+            }
+            text = trimmed.trim();
+        }
+    }
+    s = trim_quotes(s);
+    for role_prefix in ["user: ", "reply: "] {
+        if s.len() >= role_prefix.len()
+            && s.is_char_boundary(role_prefix.len())
+            && s[..role_prefix.len()].eq_ignore_ascii_case(role_prefix)
+        {
+            s = s[role_prefix.len()..].trim();
             break;
         }
-        s = trimmed.trim();
     }
+    s = trim_quotes(s);
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let char_count = collapsed.chars().count();
-    if !(2..=120).contains(&char_count) {
+    if !(2..=160).contains(&char_count) {
         return None;
     }
     let lower = collapsed.to_ascii_lowercase();
@@ -615,91 +629,6 @@ fn sanitize_suggestion(raw: &str) -> Option<String> {
         return None;
     }
     Some(collapsed)
-}
-
-fn has_error_signal(tail_lower: &str) -> bool {
-    let cleaned = tail_lower
-        .replace("no errors", "")
-        .replace("0 errors", "")
-        .replace("zero errors", "")
-        .replace("without errors", "")
-        .replace("no error", "")
-        .replace("0 failed", "")
-        .replace("no failed", "")
-        .replace("none failed", "");
-    let cleaned = cleaned
-        .replace("error handling", "")
-        .replace("error path", "");
-    cleaned.contains("failed")
-        || cleaned.contains("failing")
-        || cleaned.contains("error:")
-        || cleaned.contains("errors")
-        || cleaned.contains("panicked")
-}
-
-fn heuristic_suggestion(
-    last_assistant: &str,
-    has_file_edits: bool,
-    had_recent_error: bool,
-) -> Option<String> {
-    let trimmed = last_assistant.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let tail = truncate_tail_chars(trimmed, 500);
-    let lower = tail.to_ascii_lowercase();
-
-    let is_offer_question = lower.contains('?')
-        && [
-            "would you like",
-            "want me to",
-            "should i",
-            "shall i",
-            "ready to",
-            "go ahead",
-            "proceed",
-            "do you want",
-            "like me to",
-        ]
-        .iter()
-        .any(|pat| lower.contains(pat));
-
-    if is_offer_question {
-        if lower.contains("commit") && lower.contains("push") {
-            return Some("Yes, commit and push".into());
-        }
-        if lower.contains("commit") {
-            return Some("Yes, commit these changes".into());
-        }
-        if lower.contains("test") || lower.contains("verify") {
-            return Some("Yes, run the tests".into());
-        }
-        if lower.contains("fix") {
-            return Some("Yes, go ahead and fix it".into());
-        }
-        return Some("Yes, go ahead".into());
-    }
-
-    if had_recent_error || has_error_signal(&lower) {
-        return Some("Fix the errors and re-run verification".into());
-    }
-
-    if lower.contains("request_changes")
-        || lower.contains("review findings")
-        || lower.contains("issues found")
-    {
-        return Some("Fix all the review findings".into());
-    }
-
-    if has_file_edits && !lower.contains("committed") {
-        return Some("Run the tests and commit these changes".into());
-    }
-
-    if lower.contains("plan") || lower.contains("spec") || lower.contains("approve") {
-        return Some("Looks good, go ahead and implement it".into());
-    }
-
-    None
 }
 
 fn is_native_provider_id(provider_id: &str, config: &blirp_core::config::Config) -> bool {
@@ -712,145 +641,149 @@ fn is_native_provider_id(provider_id: &str, config: &blirp_core::config::Config)
         .is_some_and(|p| p.base_url.is_some())
 }
 
-fn fast_model_for_provider(
-    provider_id: &str,
-    explicit_distill_model: Option<&str>,
-    session: &Session,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SuggestBackend {
+    Native {
+        provider_id: String,
+        model_id: String,
+        secret: Option<String>,
+    },
+    Runtime {
+        provider_id: String,
+        model_id: Option<String>,
+    },
+}
+
+fn resolve_suggest_backend(
+    paths: &blirp_core::paths::Paths,
     config: &blirp_core::config::Config,
-    overview: Option<&ProvidersOverview>,
-) -> Option<String> {
-    if let Some(m) = explicit_distill_model
+    session: &Session,
+) -> Option<SuggestBackend> {
+    let provider_id = session
+        .provider_id
+        .as_deref()
         .map(str::trim)
-        .filter(|m| !m.is_empty())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let fallback = config.harness.default_provider.trim();
+            (!fallback.is_empty()).then_some(fallback)
+        })?;
+
+    if config
+        .providers
+        .get(provider_id)
+        .is_some_and(|p| !p.enabled)
     {
-        return Some(m.to_string());
+        return None;
     }
-    match provider_id {
-        "anthropic" => Some("claude-haiku-4-5".into()),
-        "openai" => Some("gpt-4.1-mini".into()),
-        "gemini" => Some("gemini-2.5-flash".into()),
-        "deepseek" => Some("deepseek-chat".into()),
-        _ => {
-            if let Some(m) = config
+
+    let mut model_id = session
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            config
                 .providers
                 .get(provider_id)
                 .and_then(|p| p.default_model.as_deref())
                 .map(str::trim)
-                .filter(|m| !m.is_empty())
-            {
-                return Some(m.to_string());
-            }
-            if let Some(ov) = overview
-                && let Some(p) = ov.providers.iter().find(|p| p.id == provider_id)
-                && let Some(first) = p.models.first()
-            {
-                return Some(first.model_id.clone());
-            }
-            if session.provider_id.as_deref() == Some(provider_id)
-                && let Some(m) = session
-                    .model_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-            {
-                return Some(m.to_string());
-            }
-            let fallback = config.harness.default_model.trim();
-            if !fallback.is_empty() {
-                Some(fallback.to_string())
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            if provider_id == config.harness.default_provider.trim() {
+                let fallback = config.harness.default_model.trim();
+                (!fallback.is_empty()).then(|| fallback.to_string())
             } else {
                 None
             }
-        }
-    }
-}
+        });
 
-struct ResolvedSuggestProvider {
-    provider_id: String,
-    model_id: String,
-    secret: Option<String>,
-}
-
-async fn resolve_suggest_provider(
-    s: &SharedState,
-    config: &blirp_core::config::Config,
-    session: &Session,
-) -> Option<ResolvedSuggestProvider> {
-    let mut candidates: Vec<(String, bool)> = Vec::new();
-    let mut push_candidate = |pid: &str, is_distill: bool| {
-        let trimmed = pid.trim();
-        if trimmed.is_empty() {
-            return;
+    if is_native_provider_id(provider_id, config) {
+        if model_id.is_none() {
+            model_id = blirp_agent::catalog::builtin_models_for_provider(provider_id)
+                .into_iter()
+                .next()
+                .map(|m| m.model_id);
         }
-        if !candidates.iter().any(|(existing, _)| existing == trimmed) {
-            candidates.push((trimmed.to_string(), is_distill));
+        let model_id = model_id?;
+        let (secret, _src, secret_base_url) = resolve_provider_secret(paths, provider_id);
+        let has_secret = secret.as_deref().is_some_and(|v| !v.is_empty());
+        let has_custom_base = secret_base_url.is_some()
+            || config
+                .providers
+                .get(provider_id)
+                .is_some_and(|p| p.base_url.is_some());
+        if has_secret || has_custom_base || provider_id == "ollama" {
+            return Some(SuggestBackend::Native {
+                provider_id: provider_id.to_string(),
+                model_id,
+                secret,
+            });
         }
-    };
-
-    if let Some(ref dp) = config.harness.distill_provider {
-        push_candidate(dp, true);
-    }
-    if let Some(ref sp) = session.provider_id {
-        push_candidate(sp, false);
+        return None;
     }
 
-    let paths = s.paths.clone();
-    let cfg_clone = config.clone();
-    let picked = blocking(move || {
-        for (pid, is_distill) in candidates {
-            if !is_native_provider_id(&pid, &cfg_clone) {
-                continue;
-            }
-            if cfg_clone.providers.get(&pid).is_some_and(|p| !p.enabled) {
-                continue;
-            }
-            let (secret, _src, secret_base_url) = resolve_provider_secret(&paths, &pid);
-            let has_secret = secret.as_deref().is_some_and(|v| !v.is_empty());
-            let has_custom_base = secret_base_url.is_some()
-                || cfg_clone
-                    .providers
-                    .get(&pid)
-                    .is_some_and(|p| p.base_url.is_some());
-            if has_secret || (is_distill && (has_custom_base || pid == "ollama")) {
-                return Ok(Some((pid, is_distill, secret)));
-            }
-        }
-        Ok(None)
-    })
-    .await
-    .ok()
-    .flatten()?;
-
-    let (provider_id, is_distill, secret) = picked;
-    let explicit_distill_model = if is_distill {
-        config.harness.distill_model.as_deref()
-    } else {
-        None
-    };
-
-    let needs_overview = explicit_distill_model.is_none()
-        && !matches!(
-            provider_id.as_str(),
-            "anthropic" | "openai" | "gemini" | "deepseek"
-        );
-    let overview = if needs_overview {
-        Some(s.harness.providers_overview().await)
-    } else {
-        None
-    };
-    let model_id = fast_model_for_provider(
-        &provider_id,
-        explicit_distill_model,
-        session,
-        config,
-        overview.as_ref(),
-    )?;
-
-    Some(ResolvedSuggestProvider {
+    let is_runtime = matches!(
         provider_id,
-        model_id,
-        secret,
-    })
+        "antigravity" | "claude_code" | "codex" | "opencode" | "copilot" | "gemini_cli"
+    ) || config
+        .providers
+        .get(provider_id)
+        .and_then(|p| p.command.as_deref())
+        .is_some_and(|c| !c.trim().is_empty());
+
+    if is_runtime {
+        return Some(SuggestBackend::Runtime {
+            provider_id: provider_id.to_string(),
+            model_id,
+        });
+    }
+
+    None
+}
+
+fn build_suggest_user_prompt(
+    last_user: &str,
+    last_assistant: &str,
+    edited_files: &[String],
+    had_recent_error: bool,
+) -> String {
+    // Redact full text BEFORE truncating so secrets straddling the tail boundary cannot leak.
+    let redacted_user_full = blirp_core::redact::redact(last_user.trim());
+    let redacted_assistant_full = blirp_core::redact::redact(last_assistant.trim());
+    let redacted_user = truncate_tail_chars(&redacted_user_full, 500);
+    let redacted_assistant = truncate_tail_chars(&redacted_assistant_full, 2400);
+
+    let mut prompt = String::new();
+    if !redacted_user.is_empty() {
+        prompt.push_str("Last user message:\n");
+        prompt.push_str(&redacted_user);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("Last assistant message:\n");
+    prompt.push_str(&redacted_assistant);
+
+    let mut context_parts: Vec<String> = Vec::new();
+    let files: Vec<String> = edited_files
+        .iter()
+        .map(|p| blirp_core::redact::redact(p.trim()).into_owned())
+        .filter(|p| !p.is_empty())
+        .take(5)
+        .collect();
+    if !files.is_empty() {
+        context_parts.push(format!("edited_files=[{}]", files.join(", ")));
+    }
+    if had_recent_error {
+        context_parts.push("recent_errors=true".to_string());
+    }
+    if !context_parts.is_empty() {
+        prompt.push_str("\n\nSession context: ");
+        prompt.push_str(&context_parts.join(", "));
+    }
+    prompt
 }
 
 async fn suggest_prompt(
@@ -904,7 +837,7 @@ async fn suggest_prompt(
     let Some(effective_last_seq) = latest_seq else {
         return Ok(Json(SuggestPromptResponse {
             suggestion: None,
-            source: "heuristic".into(),
+            source: "none".into(),
         })
         .into_response());
     };
@@ -926,7 +859,7 @@ async fn suggest_prompt(
     let mut current_assistant = String::new();
     let mut last_assistant = String::new();
     let mut last_assistant_seq: i64 = 0;
-    let mut has_file_edits = false;
+    let mut edited_files: Vec<String> = Vec::new();
     let mut had_recent_error = false;
 
     for ev in &events {
@@ -935,12 +868,12 @@ async fn suggest_prompt(
                 last_user = text.clone();
                 last_user_seq = ev.seq;
                 current_assistant.clear();
-                has_file_edits = false;
+                edited_files.clear();
                 had_recent_error = false;
             }
             HarnessEvent::TurnStarted { .. } => {
                 current_assistant.clear();
-                has_file_edits = false;
+                edited_files.clear();
                 had_recent_error = false;
             }
             HarnessEvent::TextDelta { text, .. } => {
@@ -950,8 +883,14 @@ async fn suggest_prompt(
                     last_assistant_seq = ev.seq;
                 }
             }
-            HarnessEvent::FileDiff { .. } => {
-                has_file_edits = true;
+            HarnessEvent::FileDiff { path, .. } => {
+                let p = path.trim();
+                if !p.is_empty()
+                    && edited_files.len() < 5
+                    && !edited_files.iter().any(|existing| existing == p)
+                {
+                    edited_files.push(p.to_string());
+                }
             }
             HarnessEvent::ToolCallFinished { ok: false, .. } => {
                 had_recent_error = true;
@@ -966,72 +905,198 @@ async fn suggest_prompt(
     if last_assistant.trim().is_empty() || last_user_seq > last_assistant_seq {
         return Ok(Json(SuggestPromptResponse {
             suggestion: None,
-            source: "heuristic".into(),
+            source: "none".into(),
         })
         .into_response());
     }
 
-    // Tier 1: Fast native LLM prediction when credentials are available.
-    if let Some(resolved) = resolve_suggest_provider(&s, &config, &session).await
-        && let Ok(client) = blirp_agent::providers::build_http_client()
-    {
-        // Redact full text BEFORE truncating so secrets straddling the tail boundary cannot leak.
-        let redacted_user_full = blirp_core::redact::redact(last_user.trim());
-        let redacted_assistant_full = blirp_core::redact::redact(last_assistant.trim());
-        let redacted_user = truncate_tail_chars(&redacted_user_full, 400);
-        let redacted_assistant = truncate_tail_chars(&redacted_assistant_full, 1600);
-        let user_prompt = format!(
-            "Last user message:\n{redacted_user}\n\nLast assistant message:\n{redacted_assistant}\n\nSession context: files_edited={has_file_edits}, recent_errors={had_recent_error}"
-        );
+    let paths = s.paths.clone();
+    let cfg_clone = config.clone();
+    let session_clone = session.clone();
+    let backend = blocking(move || Ok(resolve_suggest_backend(&paths, &cfg_clone, &session_clone)))
+        .await
+        .ok()
+        .flatten();
 
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let _cancel_guard = cancel.clone().drop_guard();
-        let fut = blirp_agent::providers::complete_text(
-            &client,
-            &resolved.provider_id,
-            &resolved.model_id,
-            &config,
-            resolved.secret.as_deref(),
-            SUGGEST_SYSTEM_PROMPT,
-            &user_prompt,
-            48,
-            cancel.clone(),
+    let Some(backend) = backend else {
+        tracing::debug!(
+            session_id = %id,
+            provider = ?session.provider_id,
+            model = ?session.model_id,
+            "prompt suggestion skipped: no eligible provider/backend"
         );
-        match tokio::time::timeout(SUGGEST_LLM_TIMEOUT, fut).await {
-            Ok(Ok(raw)) => {
-                let suggestion = sanitize_suggestion(&raw);
-                suggest_cache_put(id, effective_last_seq, suggestion.clone());
-                return Ok(Json(SuggestPromptResponse {
-                    suggestion,
-                    source: "llm".into(),
-                })
-                .into_response());
+        return Ok(Json(SuggestPromptResponse {
+            suggestion: None,
+            source: "none".into(),
+        })
+        .into_response());
+    };
+
+    let user_prompt =
+        build_suggest_user_prompt(&last_user, &last_assistant, &edited_files, had_recent_error);
+
+    let raw_opt = match backend {
+        SuggestBackend::Native {
+            provider_id,
+            model_id,
+            secret,
+        } => match blirp_agent::providers::build_http_client() {
+            Ok(client) => {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let _cancel_guard = cancel.clone().drop_guard();
+                let fut = blirp_agent::providers::complete_text(
+                    &client,
+                    &provider_id,
+                    &model_id,
+                    &config,
+                    secret.as_deref(),
+                    SUGGEST_SYSTEM_PROMPT,
+                    &user_prompt,
+                    64,
+                    cancel.clone(),
+                );
+                match tokio::time::timeout(SUGGEST_NATIVE_TIMEOUT, fut).await {
+                    Ok(Ok(raw)) => Some(raw),
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            provider = %provider_id,
+                            model = %model_id,
+                            error = %e,
+                            "prompt suggestion native LLM call failed"
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        cancel.cancel();
+                        tracing::debug!(
+                            provider = %provider_id,
+                            model = %model_id,
+                            "prompt suggestion native LLM call timed out"
+                        );
+                        None
+                    }
+                }
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 tracing::debug!(
-                    provider = %resolved.provider_id,
-                    model = %resolved.model_id,
+                    provider = %provider_id,
+                    model = %model_id,
                     error = %e,
-                    "prompt suggestion LLM call failed; falling back to heuristic"
+                    "prompt suggestion HTTP client build failed"
                 );
+                None
             }
-            Err(_) => {
-                cancel.cancel();
-                tracing::debug!(
-                    provider = %resolved.provider_id,
-                    model = %resolved.model_id,
-                    "prompt suggestion LLM call timed out; falling back to heuristic"
-                );
+        },
+        SuggestBackend::Runtime {
+            provider_id,
+            model_id,
+        } => {
+            let scratch_candidate = s.paths.cache_dir().join("suggest-scratch");
+            let scratch_dir = blocking(move || {
+                if std::fs::create_dir_all(&scratch_candidate).is_ok() {
+                    Ok(scratch_candidate)
+                } else {
+                    Ok(std::env::temp_dir())
+                }
+            })
+            .await
+            .unwrap_or_else(|_| std::env::temp_dir());
+
+            let req = blirp_agent::runtimes::RuntimeTurnRequest {
+                session_id: format!("suggest-{id}"),
+                turn_id: blirp_core::new_id(),
+                cwd: scratch_dir,
+                prompt: user_prompt,
+                system_prompt: Some(SUGGEST_SYSTEM_PROMPT.into()),
+                code_mode_delta_prompt: None,
+                model_id: model_id.clone(),
+                effort: blirp_core::model::EffortLevel::Low,
+                permission_mode: blirp_core::model::PermissionMode::Plan,
+                external_session_id: None,
+                extra_env: Vec::new(),
+                attachments: Vec::new(),
+                blirp_home: s.paths.home().to_path_buf(),
+                quota: None,
+                steer: None,
+                external_subagent: None,
+                external_shell: None,
+                resume_handoff: None,
+                board_reader: None,
+                extra_mcp_servers: Vec::new(),
+                active_attached_subagents: None,
+            };
+
+            let approve: Arc<blirp_agent::runtimes::ApprovalResponder> =
+                Arc::new(Box::new(|_pending| {
+                    Box::pin(async {
+                        (
+                            ApprovalDecision::Deny,
+                            Some("Read-only prompt suggestion".into()),
+                        )
+                    })
+                }));
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _cancel_guard = cancel.clone().drop_guard();
+
+            let fut = blirp_agent::runtimes::run_runtime_turn(
+                &provider_id,
+                &config,
+                req,
+                tx,
+                approve,
+                cancel.clone(),
+            );
+            match tokio::time::timeout(SUGGEST_RUNTIME_TIMEOUT, fut).await {
+                Ok(Ok(res)) => {
+                    if !res.final_text.trim().is_empty() {
+                        Some(res.final_text)
+                    } else {
+                        let mut streamed = String::new();
+                        while let Ok(ev) = rx.try_recv() {
+                            if let HarnessEvent::TextDelta { text, .. } = ev {
+                                streamed.push_str(&text);
+                            }
+                        }
+                        Some(streamed)
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::debug!(
+                        provider = %provider_id,
+                        model = ?model_id,
+                        error = %e,
+                        "prompt suggestion runtime call failed"
+                    );
+                    None
+                }
+                Err(_) => {
+                    cancel.cancel();
+                    tracing::debug!(
+                        provider = %provider_id,
+                        model = ?model_id,
+                        "prompt suggestion runtime call timed out"
+                    );
+                    None
+                }
             }
         }
+    };
+
+    if let Some(raw) = raw_opt {
+        let suggestion = sanitize_suggestion(&raw);
+        suggest_cache_put(id, effective_last_seq, suggestion.clone());
+        return Ok(Json(SuggestPromptResponse {
+            suggestion,
+            source: "llm".into(),
+        })
+        .into_response());
     }
 
-    // Tier 2: Zero-latency smart heuristic fallback.
-    let suggestion = heuristic_suggestion(&last_assistant, has_file_edits, had_recent_error);
-    suggest_cache_put(id, effective_last_seq, suggestion.clone());
     Ok(Json(SuggestPromptResponse {
-        suggestion,
-        source: "heuristic".into(),
+        suggestion: None,
+        source: "none".into(),
     })
     .into_response())
 }
@@ -3416,89 +3481,98 @@ mod tests {
             sanitize_suggestion("- `Yes,   commit   these changes`"),
             Some("Yes, commit these changes".into())
         );
+        assert_eq!(
+            sanitize_suggestion("User: Switch to option B and add tests"),
+            Some("Switch to option B and add tests".into())
+        );
+        assert_eq!(
+            sanitize_suggestion("reply: \"Use the streaming parser\""),
+            Some("Use the streaming parser".into())
+        );
         assert_eq!(sanitize_suggestion("NONE"), None);
         assert_eq!(sanitize_suggestion("  none. "), None);
         assert_eq!(sanitize_suggestion("n/a"), None);
+        assert_eq!(sanitize_suggestion("null"), None);
         assert_eq!(sanitize_suggestion("   "), None);
         assert_eq!(sanitize_suggestion("a"), None);
-        assert_eq!(sanitize_suggestion(&"x".repeat(121)), None);
-        assert_eq!(sanitize_suggestion(&"x".repeat(120)), Some("x".repeat(120)));
+        assert_eq!(sanitize_suggestion(&"x".repeat(161)), None);
+        assert_eq!(sanitize_suggestion(&"x".repeat(160)), Some("x".repeat(160)));
     }
 
     #[test]
-    fn heuristic_suggestion_covers_offers_errors_reviews_edits_plans_and_done() {
+    fn resolve_suggest_backend_uses_selected_session_model() {
+        let (_dir, state, mut session, _cwd, _extra_root) = test_state_and_session();
+        let mut config = Config::default();
+
+        // CLI runtime session uses selected provider + model.
+        session.engine_kind = EngineKind::Runtime;
+        session.provider_id = Some("antigravity".into());
+        session.model_id = Some("gemini-4-neon".into());
         assert_eq!(
-            heuristic_suggestion(
-                "All tests pass. Would you like me to commit and push?",
-                true,
-                false
-            ),
-            Some("Yes, commit and push".into())
+            resolve_suggest_backend(&state.paths, &config, &session),
+            Some(SuggestBackend::Runtime {
+                provider_id: "antigravity".into(),
+                model_id: Some("gemini-4-neon".into()),
+            })
+        );
+
+        // Native API session uses selected provider + model when credentials exist.
+        store_provider_secret(
+            &state.paths,
+            "deepseek",
+            &ProviderSecretPayload {
+                api_key: Some("sk-test-deepseek".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.engine_kind = EngineKind::Native;
+        session.provider_id = Some("deepseek".into());
+        session.model_id = Some("deepseek-reasoner".into());
+        assert_eq!(
+            resolve_suggest_backend(&state.paths, &config, &session),
+            Some(SuggestBackend::Native {
+                provider_id: "deepseek".into(),
+                model_id: "deepseek-reasoner".into(),
+                secret: Some("sk-test-deepseek".into()),
+            })
+        );
+
+        // Disabled provider returns None.
+        config.providers.insert(
+            "deepseek".into(),
+            blirp_core::config::ProviderConfig {
+                enabled: false,
+                ..Default::default()
+            },
         );
         assert_eq!(
-            heuristic_suggestion(
-                "Changes look ready. Should I commit these changes?",
-                true,
-                false
-            ),
-            Some("Yes, commit these changes".into())
-        );
-        assert_eq!(
-            heuristic_suggestion(
-                "Updated the parser. Want me to run the test suite?",
-                true,
-                false
-            ),
-            Some("Yes, run the tests".into())
-        );
-        assert_eq!(
-            heuristic_suggestion(
-                "Found a null pointer bug. Would you like me to fix it?",
-                false,
-                false
-            ),
-            Some("Yes, go ahead and fix it".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("Everything is staged. Ready to proceed?", false, false),
-            Some("Yes, go ahead".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("Build completed.", false, true),
-            Some("Fix the errors and re-run verification".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("cargo test failed with 2 errors in parser.rs", false, false),
-            Some("Fix the errors and re-run verification".into())
-        );
-        assert_eq!(
-            heuristic_suggestion(
-                "Review verdict: request_changes on two files.",
-                false,
-                false
-            ),
-            Some("Fix all the review findings".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("Updated the button styles and spacing.", true, false),
-            Some("Run the tests and commit these changes".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("Committed all changes cleanly with 0 errors.", true, false),
+            resolve_suggest_backend(&state.paths, &config, &session),
             None
         );
-        assert_eq!(
-            heuristic_suggestion(
-                "Here is the implementation plan for the migration.",
-                false,
-                false
-            ),
-            Some("Looks good, go ahead and implement it".into())
-        );
-        assert_eq!(
-            heuristic_suggestion("The answer is 42.", false, false),
-            None
-        );
-        assert_eq!(heuristic_suggestion("   ", false, false), None);
+    }
+
+    #[test]
+    fn build_suggest_user_prompt_includes_tail_and_files() {
+        let long_user = format!("{}USER_TAIL_MARKER", "u".repeat(600));
+        let long_assistant = format!("{}ASSISTANT_TAIL_MARKER", "a".repeat(2600));
+        let files = vec![
+            "crates/blirp/src/api/harness.rs".into(),
+            "crates/blirp/src/main.rs".into(),
+            "src/a.ts".into(),
+            "src/b.ts".into(),
+            "src/c.ts".into(),
+            "src/d_should_not_appear.ts".into(),
+        ];
+
+        let prompt = build_suggest_user_prompt(&long_user, &long_assistant, &files, true);
+        assert!(prompt.contains("USER_TAIL_MARKER"));
+        assert!(prompt.contains("ASSISTANT_TAIL_MARKER"));
+        assert!(prompt.contains("crates/blirp/src/api/harness.rs"));
+        assert!(prompt.contains("src/c.ts"));
+        assert!(!prompt.contains("src/d_should_not_appear.ts"));
+        assert!(prompt.contains("recent_errors=true"));
+        // Verify truncation happened (not the full 2600 + 600 chars).
+        assert!(prompt.chars().count() < 3200);
     }
 }
