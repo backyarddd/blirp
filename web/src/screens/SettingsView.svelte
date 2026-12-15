@@ -4,19 +4,27 @@
   import GitBranch from '@lucide/svelte/icons/git-branch';
   import Info from '@lucide/svelte/icons/info';
   import Laptop from '@lucide/svelte/icons/laptop';
+  import Palette from '@lucide/svelte/icons/palette';
+  import Plug from '@lucide/svelte/icons/plug';
+  import ShieldCheck from '@lucide/svelte/icons/shield-check';
   import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
   import Terminal from '@lucide/svelte/icons/terminal';
+  import Wrench from '@lucide/svelte/icons/wrench';
   import { api } from '../lib/api/client';
   import type { SettingsView } from '../lib/api/types.gen';
   import { Resource } from '../lib/resource.svelte';
   import { href, type SettingsSection } from '../lib/router';
   import Loadable from '../lib/components/Loadable.svelte';
   import { app } from '../lib/app.svelte';
+  import General from './settings/General.svelte';
   import Providers from './settings/Providers.svelte';
+  import RulesAndHooks from './settings/RulesAndHooks.svelte';
+  import McpSettings from './settings/McpSettings.svelte';
   import Agents from './settings/Agents.svelte';
   import MemorySettings from './settings/MemorySettings.svelte';
   import Sync from './settings/Sync.svelte';
   import Appearance from './settings/Appearance.svelte';
+  import Advanced from './settings/Advanced.svelte';
   import About from './settings/About.svelte';
 
   let { section }: { section: SettingsSection } = $props();
@@ -29,16 +37,25 @@
     {
       title: 'Workspace',
       items: [
+        { id: 'general', label: 'General & Behavior', icon: SlidersHorizontal },
         { id: 'providers', label: 'Providers & Models', icon: Cpu },
+        { id: 'rules', label: 'Rules, Hooks & Presets', icon: ShieldCheck },
+        { id: 'mcp', label: 'MCP Servers', icon: Plug },
         { id: 'agents', label: 'CLI Hooks & Terminal', icon: Terminal },
         { id: 'memory', label: 'Memory', icon: Brain },
+      ],
+    },
+    {
+      title: 'Network & Sync',
+      items: [
         { id: 'sync', label: 'Machines & Sync', icon: Laptop },
       ],
     },
     {
       title: 'Preferences',
       items: [
-        { id: 'appearance', label: 'Appearance', icon: SlidersHorizontal },
+        { id: 'appearance', label: 'Appearance', icon: Palette },
+        { id: 'advanced', label: 'Advanced', icon: Wrench },
         { id: 'about', label: 'About', icon: Info },
       ],
     },
@@ -51,7 +68,15 @@
 
   const activeSection = $derived(section === 'portal' ? 'sync' : section);
   const needsSettings = $derived(
-    section === 'providers' || section === 'agents' || section === 'memory' || section === 'portal' || section === 'sync',
+    section === 'general' ||
+      section === 'providers' ||
+      section === 'rules' ||
+      section === 'mcp' ||
+      section === 'agents' ||
+      section === 'memory' ||
+      section === 'portal' ||
+      section === 'sync' ||
+      section === 'advanced',
   );
 
   function saved(s: SettingsView): void {
@@ -92,12 +117,20 @@
       {#if needsSettings}
         <Loadable loading={settings.loading} error={settings.error} empty={!settings.data} onretry={() => settings.load()}>
           {#if settings.data}
-            {#if section === 'providers'}
+            {#if section === 'general'}
+              <General settings={settings.data} onsaved={saved} />
+            {:else if section === 'providers'}
               <Providers settings={settings.data} onsaved={saved} />
+            {:else if section === 'rules'}
+              <RulesAndHooks settings={settings.data} onsaved={saved} />
+            {:else if section === 'mcp'}
+              <McpSettings settings={settings.data} onsaved={saved} />
             {:else if section === 'agents'}
               <Agents settings={settings.data} onsaved={saved} />
             {:else if section === 'memory'}
               <MemorySettings settings={settings.data} onsaved={saved} />
+            {:else if section === 'advanced'}
+              <Advanced settings={settings.data} onsaved={saved} />
             {:else}
               <!-- The LAN portal lives on the sync page; /settings/portal still lands there. -->
               <Sync settings={settings.data} onsaved={saved} fromPortal={section === 'portal'} />

@@ -584,6 +584,15 @@ export const api = {
     patch: (patch: SettingsPatch) => request<SettingsView>('PATCH', '/api/settings', patch),
     /** What `memory.summarizer = "auto"` resolves to now (runs local login probes, about a second). */
     summarizer: () => request<SummarizerPick>('GET', '/api/settings/summarizer'),
+    /** Admin: read raw `config.toml` text and path. */
+    getRaw: () => request<{ path: string; content: string }>('GET', '/api/settings/raw'),
+    /** Admin: validate and save raw `config.toml` text. */
+    saveRaw: (content: string) =>
+      request<{ path: string; content: string }>('PUT', '/api/settings/raw', { content }),
+  },
+  voice: {
+    cacheInfo: () => request<{ files: number; bytes: number; models: string[] }>('GET', '/api/voice/cache'),
+    clearCache: () => request<{ cleared: boolean }>('DELETE', '/api/voice/cache'),
   },
   sync: {
     status: () => request<SyncStatus>('GET', '/api/sync/status'),

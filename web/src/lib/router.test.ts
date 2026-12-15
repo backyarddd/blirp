@@ -24,8 +24,12 @@ describe('matchRoute', () => {
   });
   it('matches settings sections', () => {
     expect(matchRoute('/settings')).toEqual({ name: 'settings', section: 'providers' });
+    expect(matchRoute('/settings/general')).toEqual({ name: 'settings', section: 'general' });
     expect(matchRoute('/settings/providers')).toEqual({ name: 'settings', section: 'providers' });
+    expect(matchRoute('/settings/rules')).toEqual({ name: 'settings', section: 'rules' });
+    expect(matchRoute('/settings/mcp')).toEqual({ name: 'settings', section: 'mcp' });
     expect(matchRoute('/settings/sync')).toEqual({ name: 'settings', section: 'sync' });
+    expect(matchRoute('/settings/advanced')).toEqual({ name: 'settings', section: 'advanced' });
     expect(matchRoute('/settings/nope').name).toBe('not_found');
   });
   it('round-trips href builders', () => {

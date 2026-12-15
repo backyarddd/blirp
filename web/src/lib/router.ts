@@ -3,8 +3,31 @@
 export type ProjectTab = 'overview' | 'sessions' | 'memory' | 'wiki' | 'resources' | 'files' | 'hub-files' | 'git' | 'automations';
 export const PROJECT_TABS: readonly ProjectTab[] = ['overview', 'sessions', 'memory', 'wiki', 'resources', 'files', 'hub-files', 'git', 'automations'];
 
-export type SettingsSection = 'providers' | 'agents' | 'memory' | 'sync' | 'portal' | 'appearance' | 'about';
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'agents', 'memory', 'sync', 'portal', 'appearance', 'about'];
+export type SettingsSection =
+  | 'general'
+  | 'providers'
+  | 'rules'
+  | 'mcp'
+  | 'agents'
+  | 'memory'
+  | 'sync'
+  | 'portal'
+  | 'appearance'
+  | 'advanced'
+  | 'about';
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  'general',
+  'providers',
+  'rules',
+  'mcp',
+  'agents',
+  'memory',
+  'sync',
+  'portal',
+  'appearance',
+  'advanced',
+  'about',
+];
 
 export type Route =
   | { name: 'sessions'; sessionId: string | null }

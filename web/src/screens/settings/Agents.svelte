@@ -1,8 +1,10 @@
 <script lang="ts">
   import GitBranch from '@lucide/svelte/icons/git-branch';
+  import Plus from '@lucide/svelte/icons/plus';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import { api } from '../../lib/api/client';
-  import type { AgentInfo, AgentToken, Config, InjectMode, IntegrationState, SettingsView } from '../../lib/api/types.gen';
+  import type { AgentInfo, AgentToken, Config, CustomAgent, InjectMode, IntegrationState, SettingsView } from '../../lib/api/types.gen';
   import { app } from '../../lib/app.svelte';
   import { dialogs } from '../../lib/dialogs.svelte';
   import { href } from '../../lib/router';
@@ -124,15 +126,65 @@
 
   let savingDefaults = $state(false);
   // Sent with its base, so only this change is applied (§11).
-  async function saveConfig(change: (c: Config) => Config): Promise<boolean> {
+  async function saveConfig(change: (c: Config) => Config, msg = 'Saved'): Promise<boolean> {
     savingDefaults = true;
-    const s = await app.saveSettings({ config: change(settings.config), base: settings.config }, 'Saved');
+    const s = await app.saveSettings({ config: change(settings.config), base: settings.config }, msg);
     savingDefaults = false;
     if (s) {
       onsaved(s);
       return true;
     }
     return false;
+  }
+
+  // Custom CLI Agents form state
+  let customName = $state('');
+  let customCommand = $state('');
+  let customArgs = $state('');
+
+  async function addCustomAgent(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    if (!app.admin || savingDefaults) return;
+    const name = customName.trim();
+    const command = customCommand.trim();
+    if (!name || !command) return;
+    if (settings.config.agents.custom.some((a) => a.name === name)) {
+      app.toast(`A custom agent named "${name}" already exists.`);
+      return;
+    }
+    const entry: CustomAgent = {
+      name,
+      command,
+      args: customArgs
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean),
+    };
+    const ok = await saveConfig(
+      (c) => ({ ...c, agents: { ...c.agents, custom: [...c.agents.custom, entry] } }),
+      `Added custom agent "${name}"`,
+    );
+    if (ok) {
+      customName = '';
+      customCommand = '';
+      customArgs = '';
+      void app.refreshAgents();
+    }
+  }
+
+  async function removeCustomAgent(name: string): Promise<void> {
+    if (!app.admin || savingDefaults) return;
+    const ok = await saveConfig(
+      (c) => ({
+        ...c,
+        agents: {
+          ...c.agents,
+          custom: c.agents.custom.filter((a) => a.name !== name),
+        },
+      }),
+      `Removed custom agent "${name}"`,
+    );
+    if (ok) void app.refreshAgents();
   }
 </script>
 
@@ -316,6 +368,99 @@
   </div>
 </section>
 
+<section class="card panel-pad" aria-labelledby="custom-agents-h">
+  <div class="card-head">
+    <div>
+      <h2 class="h" id="custom-agents-h">Custom CLI Agents</h2>
+      <p class="hint sub-gap">Register additional terminal commands as launchable agents (<code>custom:&lt;name&gt;</code>).</p>
+    </div>
+    <span class="badge mono num">{settings.config.agents.custom.length}</span>
+  </div>
+
+  {#if settings.config.agents.custom.length === 0}
+    <p class="muted small top-sm m0">No custom CLI agents configured yet.</p>
+  {:else}
+    <ul class="list top-sm">
+      {#each settings.config.agents.custom as ca (ca.name)}
+        <li class="custom-row">
+          <div class="custom-main">
+            <div class="row wrap">
+              <strong>{ca.name}</strong>
+              <span class="badge mono">custom:{ca.name}</span>
+            </div>
+            <code class="cmd-pill mono">{ca.command}{ca.args.length > 0 ? ` ${ca.args.join(' ')}` : ''}</code>
+          </div>
+          {#if app.admin}
+            <button
+              type="button"
+              class="btn sm danger"
+              aria-label="Remove custom agent {ca.name}"
+              disabled={savingDefaults}
+              onclick={() => void removeCustomAgent(ca.name)}
+            >
+              <Trash2 size={12} aria-hidden="true" />Remove
+            </button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  {#if app.admin}
+    <form class="custom-form" onsubmit={addCustomAgent}>
+      <div class="custom-grid">
+        <label class="field m0" for="custom-agent-name">
+          <span>Name</span>
+          <input
+            id="custom-agent-name"
+            class="input"
+            type="text"
+            required
+            placeholder="e.g. aider"
+            disabled={savingDefaults}
+            bind:value={customName}
+            spellcheck="false"
+          />
+        </label>
+        <label class="field m0" for="custom-agent-cmd">
+          <span>Command</span>
+          <input
+            id="custom-agent-cmd"
+            class="input mono"
+            type="text"
+            required
+            placeholder="e.g. aider"
+            disabled={savingDefaults}
+            bind:value={customCommand}
+            spellcheck="false"
+          />
+        </label>
+        <label class="field m0" for="custom-agent-args">
+          <span>Arguments (space-separated)</span>
+          <input
+            id="custom-agent-args"
+            class="input mono"
+            type="text"
+            placeholder="e.g. --model sonnet --watch"
+            disabled={savingDefaults}
+            bind:value={customArgs}
+            spellcheck="false"
+          />
+        </label>
+      </div>
+      <div class="custom-actions">
+        <button
+          type="submit"
+          class="btn sm primary"
+          disabled={savingDefaults || !customName.trim() || !customCommand.trim()}
+        >
+          <Plus size={12} aria-hidden="true" />Add custom agent
+        </button>
+      </div>
+    </form>
+  {/if}
+</section>
+
 <style>
   .card-head {
     display: flex;
@@ -466,8 +611,48 @@
   .err {
     color: var(--danger);
   }
+  .custom-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 0;
+    flex-wrap: wrap;
+  }
+  .custom-main {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .cmd-pill {
+    font-size: 12px;
+    color: var(--text-2);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xs);
+    padding: 3px 7px;
+    overflow-wrap: anywhere;
+  }
+  .custom-form {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: grid;
+    gap: 10px;
+  }
+  .custom-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .custom-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
   @media (max-width: 600px) {
-    .defaults-grid {
+    .defaults-grid,
+    .custom-grid {
       grid-template-columns: minmax(0, 1fr);
     }
     .path-pill {

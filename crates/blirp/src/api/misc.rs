@@ -13,7 +13,7 @@ use blirp_core::model::{
     AgentInfo, DistillStatus, Health, MachineInfo, SearchHitKind, SearchResults, ServerEvent,
     SettingsPatch, SettingsView, SummarizerPick,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -23,6 +23,10 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/machines", get(machines))
         .route("/api/search", get(search))
         .route("/api/settings", get(get_settings).patch(patch_settings))
+        .route(
+            "/api/settings/raw",
+            get(get_raw_settings).put(put_raw_settings),
+        )
         .route("/api/settings/summarizer", get(summarizer))
         .route("/api/agents", get(agents))
         .route("/api/events/ws", get(events_ws))
@@ -194,6 +198,105 @@ async fn patch_settings(
     get_settings(State(s)).await
 }
 
+#[derive(Debug, Serialize)]
+struct RawConfigResponse {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigRequest {
+    content: String,
+}
+
+fn parse_and_validate_raw_config(
+    content: &str,
+    current: &blirp_core::config::Config,
+) -> ApiResult<blirp_core::config::Config> {
+    let mut cfg = toml::from_str::<blirp_core::config::Config>(content)
+        .map_err(|e| ApiError::bad_request(format!("Invalid TOML: {e}")))?;
+    cfg.sync.role = current.sync.role;
+    cfg.sync.hub = current.sync.hub.clone();
+    cfg.validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(cfg)
+}
+
+async fn get_raw_settings(
+    State(s): State<SharedState>,
+    _: Admin,
+) -> ApiResult<Json<RawConfigResponse>> {
+    let config_path = s.paths.config_file();
+    let current = s.config();
+    let resp = blocking(move || {
+        let content = match std::fs::read_to_string(&config_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                toml::to_string_pretty(&current).unwrap_or_default()
+            }
+            Err(e) => return Err(ApiError::internal("reading config.toml", e)),
+        };
+        Ok(RawConfigResponse {
+            path: config_path.to_string_lossy().into_owned(),
+            content,
+        })
+    })
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn put_raw_settings(
+    State(s): State<SharedState>,
+    _: Admin,
+    ApiJson(req): ApiJson<RawConfigRequest>,
+) -> ApiResult<Json<RawConfigResponse>> {
+    let guard = crate::sync::lock_transition(&s).await;
+    let state = s.clone();
+    let before = s.config().sync;
+    let (mcp_changed, resp) = blocking(move || {
+        let current = state.config();
+        let cfg = parse_and_validate_raw_config(&req.content, &current)?;
+        let mcp_changed = current.mcp != cfg.mcp
+            || current.harness.trusted_mcp_projects != cfg.harness.trusted_mcp_projects;
+        let config_path = state.paths.config_file();
+        cfg.save(&config_path)
+            .map_err(|e| ApiError::internal("writing config.toml", e))?;
+        state.set_config(cfg);
+        *state
+            .agents_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| ApiError::internal("reading saved config.toml", e))?;
+        Ok((
+            mcp_changed,
+            RawConfigResponse {
+                path: config_path.to_string_lossy().into_owned(),
+                content,
+            },
+        ))
+    })
+    .await?;
+    if mcp_changed {
+        s.harness.sync_mcp().await;
+    }
+    let after = s.config().sync;
+    if after.allow_hub_control != before.allow_hub_control {
+        crate::sync::proxied_rights_changed(&s);
+    }
+    let discovery = if after.lan_discovery != before.lan_discovery {
+        crate::sync::apply_discovery_config(&s).await
+    } else {
+        Ok(())
+    };
+    crate::sync::apply_portal_config(&s).await?;
+    crate::files::config_changed(&s);
+    drop(guard);
+    discovery?;
+    Ok(Json(resp))
+}
+
 const AGENTS_TTL: Duration = Duration::from_secs(60);
 
 pub(super) async fn agents(State(s): State<SharedState>) -> ApiResult<Json<Vec<AgentInfo>>> {
@@ -268,4 +371,89 @@ async fn push_events(
         }
     };
     super::close_ws(&mut socket, ours).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blirp_core::config::Config;
+    use blirp_core::model::MachineRole;
+
+    #[test]
+    fn raw_config_parses_valid_and_preserves_sync_role() {
+        let mut current = Config::default();
+        current.sync.role = MachineRole::Node;
+        current.sync.hub = Some("hub-node-id".into());
+
+        let toml_text = r#"
+[daemon]
+port = 48880
+
+[memory]
+inject_max_chars = 4000
+distill_max_chars = 20000
+
+[portal]
+lan_port = 48881
+
+[sync]
+role = "standalone"
+"#;
+        let Ok(cfg) = parse_and_validate_raw_config(toml_text, &current) else {
+            panic!("expected valid config TOML");
+        };
+        assert_eq!(cfg.daemon.port, 48880);
+        assert_eq!(cfg.memory.inject_max_chars, 4000);
+        assert_eq!(cfg.portal.lan_port, 48881);
+        assert_eq!(cfg.sync.role, MachineRole::Node);
+        assert_eq!(cfg.sync.hub.as_deref(), Some("hub-node-id"));
+    }
+
+    #[test]
+    fn raw_config_rejects_broken_toml_and_invalid_values() {
+        let current = Config::default();
+
+        // Broken TOML syntax
+        let Err(err) = parse_and_validate_raw_config("[daemon\nport =", &current) else {
+            panic!("expected broken TOML to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.starts_with("Invalid TOML:"));
+
+        // Unknown field (deny_unknown_fields)
+        let Err(err) = parse_and_validate_raw_config("[daemon]\nunknown_key = 1\n", &current)
+        else {
+            panic!("expected unknown field to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Out-of-range port
+        let Err(err) = parse_and_validate_raw_config("[daemon]\nport = 99999\n", &current) else {
+            panic!("expected out-of-range port to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // Invalid portal port (0)
+        let Err(err) = parse_and_validate_raw_config("[portal]\nlan_port = 0\n", &current) else {
+            panic!("expected lan_port = 0 to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("portal.lan_port"));
+
+        // Invalid threshold (inject_max_chars < 500)
+        let Err(err) =
+            parse_and_validate_raw_config("[memory]\ninject_max_chars = 100\n", &current)
+        else {
+            panic!("expected inject_max_chars = 100 to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("memory.inject_max_chars"));
+
+        // Invalid files threshold (max_file_mb = 0)
+        let Err(err) = parse_and_validate_raw_config("[files]\nmax_file_mb = 0\n", &current) else {
+            panic!("expected max_file_mb = 0 to fail");
+        };
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("files.max_file_mb"));
+    }
 }
