@@ -4,6 +4,7 @@
   import { nav, navigate, startRouter } from './lib/router.svelte';
   import { href } from './lib/router';
   import { applyTheme } from './lib/theme.svelte';
+  import { applyAppearance } from './lib/appearance.svelte';
   import { matchShortcut } from './lib/shortcuts';
   import { isMac } from './lib/prefs';
   import { groupSessions } from './lib/status';
@@ -28,6 +29,7 @@ import { closePane } from './lib/panes';
   import SettingsView from './screens/SettingsView.svelte';
 
   applyTheme();
+  applyAppearance();
 
   onMount(() => {
     const stopRouter = startRouter();

@@ -59,6 +59,8 @@
   --radius-xs: 4px;
   --radius-lg: 10px;
   --topbar-h: 48px;
+  --ui-gap-scale: 1;
+  --panel-pad: 14px;
   --font: 'Geist', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   --mono: 'Geist Mono', ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
   color-scheme: light;
@@ -122,6 +124,162 @@
   color-scheme: dark;
 }
 
+/* Surface palettes */
+:root[data-theme='dark'][data-surface='oled'] {
+  --bg: #000000;
+  --panel: #08080a;
+  --panel-2: #101014;
+  --panel-3: #16161c;
+  --border: #1e1e24;
+  --border-strong: #2d2d36;
+  --selected: #131318;
+}
+
+:root[data-theme='dark'][data-surface='midnight'] {
+  --bg: #080c16;
+  --panel: #0e1424;
+  --panel-2: #141c30;
+  --panel-3: #1b253d;
+  --border: #222e48;
+  --border-strong: #324163;
+  --selected: #172138;
+}
+
+:root[data-theme='dark'][data-surface='graphite'] {
+  --bg: #141416;
+  --panel: #1b1b1e;
+  --panel-2: #232327;
+  --panel-3: #2b2b30;
+  --border: #303036;
+  --border-strong: #42424a;
+  --selected: #26262c;
+}
+
+:root[data-theme='light'][data-surface='paper'] {
+  --bg: #f7f5f0;
+  --panel: #fdfcf9;
+  --panel-2: #efeae0;
+  --panel-3: #e6dfd2;
+  --border: #e5dfd3;
+  --border-strong: #cfc6b6;
+  --selected: #ece6da;
+}
+
+/* Accent color presets */
+:root[data-accent='blue'] {
+  --accent: #0070f3;
+  --accent-hover: #0059c2;
+  --accent-soft: rgb(0 112 243 / 0.10);
+  --focus: #0070f3;
+  --link: #0070f3;
+}
+:root[data-theme='dark'][data-accent='blue'] {
+  --accent: #57c1ff;
+  --accent-hover: #7ad0ff;
+  --accent-soft: rgb(87 193 255 / 0.14);
+  --focus: #57c1ff;
+  --link: #57c1ff;
+}
+
+:root[data-accent='violet'] {
+  --accent: #7c3aed;
+  --accent-hover: #6d28d9;
+  --accent-soft: rgb(124 58 237 / 0.10);
+  --focus: #7c3aed;
+  --link: #7c3aed;
+}
+:root[data-theme='dark'][data-accent='violet'] {
+  --accent: #a78bfa;
+  --accent-hover: #c4b5fd;
+  --accent-soft: rgb(167 139 250 / 0.15);
+  --focus: #a78bfa;
+  --link: #a78bfa;
+}
+
+:root[data-accent='emerald'] {
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-soft: rgb(5 150 105 / 0.10);
+  --focus: #059669;
+  --link: #059669;
+}
+:root[data-theme='dark'][data-accent='emerald'] {
+  --accent: #34d399;
+  --accent-hover: #6ee7b7;
+  --accent-soft: rgb(52 211 153 / 0.14);
+  --focus: #34d399;
+  --link: #34d399;
+}
+
+:root[data-accent='amber'] {
+  --accent: #d97706;
+  --accent-hover: #b45309;
+  --accent-soft: rgb(217 119 6 / 0.11);
+  --focus: #d97706;
+  --link: #b45309;
+}
+:root[data-theme='dark'][data-accent='amber'] {
+  --accent: #fbbf24;
+  --accent-hover: #fcd34d;
+  --accent-soft: rgb(251 191 36 / 0.14);
+  --focus: #fbbf24;
+  --link: #fbbf24;
+}
+
+:root[data-accent='rose'] {
+  --accent: #e11d48;
+  --accent-hover: #be123c;
+  --accent-soft: rgb(225 29 72 / 0.10);
+  --focus: #e11d48;
+  --link: #e11d48;
+}
+:root[data-theme='dark'][data-accent='rose'] {
+  --accent: #fb7185;
+  --accent-hover: #fda4af;
+  --accent-soft: rgb(251 113 133 / 0.15);
+  --focus: #fb7185;
+  --link: #fb7185;
+}
+
+:root[data-accent='mono'] {
+  --accent: #171717;
+  --accent-hover: #2e2e2e;
+  --accent-soft: rgb(23 23 23 / 0.08);
+  --accent-contrast: #ffffff;
+  --focus: #171717;
+  --link: #171717;
+}
+:root[data-theme='dark'][data-accent='mono'] {
+  --accent: #f4f4f6;
+  --accent-hover: #d4d4d8;
+  --accent-soft: rgb(244 244 246 / 0.12);
+  --accent-contrast: #07080a;
+  --focus: #e4e4e7;
+  --link: #e4e4e7;
+}
+
+/* Density presets (comfortable is default) */
+:root[data-density='compact'] {
+  --ui-gap-scale: 0.78;
+  --panel-pad: 10px;
+  --topbar-h: 42px;
+}
+
+:root[data-density='spacious'] {
+  --ui-gap-scale: 1.22;
+  --panel-pad: 18px;
+  --topbar-h: 54px;
+}
+
+/* Reduced motion */
+:root[data-motion='reduce'] *,
+:root[data-motion='reduce'] *::before,
+:root[data-motion='reduce'] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
@@ -164,7 +322,7 @@ body {
 body {
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.45 var(--font);
+  font: var(--ui-body-font-size, 14px)/1.45 var(--font);
   font-feature-settings: 'calt', 'kern', 'liga', 'ss03';
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;

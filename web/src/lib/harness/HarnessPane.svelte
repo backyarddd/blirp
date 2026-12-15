@@ -457,7 +457,7 @@
   {/if}
 
   <div class="harness-main" class:resizing-drawer={resizingDrawer} bind:this={mainEl}>
-    <div class="stream-col">
+    <div class="stream-col" class:compact>
       <HarnessStream
         bind:this={streamRef}
         {session}
@@ -617,8 +617,8 @@
     pointer-events: none;
   }
   .stream-col {
-    --harness-content-max-w: 1120px;
-    --harness-content-margin: 0 auto 0 0;
+    --harness-content-max-w: var(--ui-chat-max-w, 1120px);
+    --harness-content-margin: var(--ui-chat-margin, 0 auto 0 0);
     --harness-pad-left: 28px;
     --harness-pad-right: 20px;
     flex: 1;
@@ -626,6 +626,11 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
+  }
+  .stream-col.compact {
+    --harness-content-margin: var(--ui-grid-chat-margin, 0 auto);
+    --harness-pad-left: 16px;
+    --harness-pad-right: 16px;
   }
   .aux-shell {
     flex: none;

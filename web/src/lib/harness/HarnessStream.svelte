@@ -18,6 +18,7 @@
   import { api, errorMessage } from '../api/client';
   import type { ApprovalDecision, JsonValue, PendingApproval, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
+  import { uiPrefs } from '../appearance.svelte';
   import Markdown from '../components/Markdown.svelte';
   import { dialogs } from '../dialogs.svelte';
   import { formatJsonHighlighted, highlightCode, highlightLine, langFromPath } from '../highlight';
@@ -161,7 +162,6 @@
   const fullDiffs = new SvelteSet<string>();
   let copiedScriptId: string | null = $state(null);
 
-  const DIFF_AUTO_COLLAPSE_LINES = 40;
   const DIFF_PREVIEW_MAX_LINES = 120;
 
   interface DiffRenderSlice {
@@ -520,12 +520,13 @@
   }
 
   function isThinkingOpen(id: string, done: boolean): boolean {
-    return done ? expandedThinking.has(id) : !collapsedThinking.has(id);
+    if (!done) return !collapsedThinking.has(id);
+    return uiPrefs.expandThinking ? !collapsedThinking.has(id) : expandedThinking.has(id);
   }
 
   function toggleThinking(id: string, done: boolean): void {
-    if (done) toggleSet(expandedThinking, id);
-    else toggleSet(collapsedThinking, id);
+    if (!done || uiPrefs.expandThinking) toggleSet(collapsedThinking, id);
+    else toggleSet(expandedThinking, id);
   }
 
   async function openInlineImage(path: string, alt: string): Promise<void> {
@@ -984,7 +985,7 @@
                 <span class="subagent-notice-badge mono">Subagent</span>
                 <span class="subagent-notice-header ellipsis" title={notice.header}>{notice.header}</span>
                 <span class="spacer"></span>
-                <span class="ts mono faint">{formatTime(u.ts)}</span>
+                {#if uiPrefs.showTimestamps}<span class="ts mono faint">{formatTime(u.ts)}</span>{/if}
               </summary>
               {#if notice.body}
                 <div class="subagent-notice-body">{notice.body}</div>
@@ -1043,7 +1044,7 @@
                   {/if}
                 </div>
               {/if}
-              <span class="ts mono faint">{formatTime(u.ts)}</span>
+              {#if uiPrefs.showTimestamps}<span class="ts mono faint">{formatTime(u.ts)}</span>{/if}
             </div>
             {#if u.attachments.length > 0}
               <div class="attach-row">
@@ -1173,7 +1174,9 @@
           {@const totalDiffLines = countDiffLines(diff.hunks)}
           {@const serverTruncated =
             diff.linesAdded + diff.linesRemoved > countDiffChangedLines(diff.hunks)}
-          {@const diffDefaultOpen = totalDiffLines > 0 && totalDiffLines <= DIFF_AUTO_COLLAPSE_LINES}
+          {@const diffDefaultOpen =
+            totalDiffLines > 0 &&
+            (uiPrefs.diffCollapseLines === 0 || totalDiffLines <= uiPrefs.diffCollapseLines)}
           {@const diffOpen =
             totalDiffLines > 0 &&
             (diffDefaultOpen ? !collapsedDiffs.has(diff.id) : expandedDiffs.has(diff.id))}
