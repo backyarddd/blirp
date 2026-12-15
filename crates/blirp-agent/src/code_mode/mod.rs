@@ -101,8 +101,9 @@ Available JS globals inside `code_exec` (ALL workspace/shell helpers are ASYNC -
 - `await read(path, { startLine?, endLine? }?)` -> reads file text
 - `await edit(path, oldStr, newStr, { replaceAll? }?)` -> exact search-and-replace edit (creates diff + rewind checkpoint)
 - `await write(path, content)` -> creates/overwrites a file (creates diff + rewind checkpoint)
-- `await $`cmd ${arg}`` or `await $(cmd)` -> shell command; chain `.cwd(dir)`, `.nothrow()`, `.text()`, `.json()`; resolves to `{ stdout, stderr, exitCode }`
+- `await $`cmd ${arg}`` or `await $(cmd)` -> shell command; chain `.cwd(dir)`, `.env(obj)`, `.timeout(ms)`, `.nothrow()`, `.text()`, `.json()`; resolves to `{ stdout, stderr, exitCode }`
 - `preview(str, maxChars=4000)` / `print(...args)` / `console.log(...args)` / `await sleep(ms)`
+- Built-in safe globals: `Buffer`, `btoa`, `atob`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, `structuredClone`, `crypto`, `performance`, `path`, `process.cwd()`, `process.platform`, and `require('path' | 'url' | 'crypto')` (do NOT call `require('fs')` or `import('node:fs')` — use `read`/`write`/`edit`/`glob`/`grep`/`file`/`$`)
 - `await searchTools(query, max)` / `await describeTool(name)` / `await tools.<name>(args)` (calls any built-in or MCP tool, e.g. `tools.spawn_agent`, `tools.update_board`, `tools.mem_search`, `tools.mcp__*`)
 - `Promise.all([...])` -> run independent reads/searches/edits/commands concurrently
 
@@ -130,8 +131,9 @@ ALL workspace/shell helpers are ASYNC (always use `await`!):
 - await read(path, { startLine?, endLine? }?): reads file text
 - await edit(path, oldStr, newStr, { replaceAll? }?): exact search-and-replace edit in a file
 - await write(path, content): creates or overwrites a file
-- await $`cmd ${arg}` or await $(cmdStr): shell command; chain .cwd(dir), .nothrow(), .text(), .json(); resolves to { stdout, stderr, exitCode }
+- await $`cmd ${arg}` or await $(cmdStr): shell command; chain .cwd(dir), .env(obj), .timeout(ms), .nothrow(), .text(), .json(); resolves to { stdout, stderr, exitCode }
 - preview(str, maxChars=4000) / print(...args) / console.log(...args) / await sleep(ms)
+- Built-in safe globals: Buffer, btoa, atob, path, URL, process.cwd(), and require('path'|'url'|'crypto') (no require('fs') or import('node:fs'); use the async helpers above)
 - await searchTools(query, max) / await describeTool(name) / await tools.<name>(args)
 
 Example:
@@ -161,7 +163,7 @@ pub fn code_exec_input_schema() -> JsonValue {
             },
             "timeout_ms": {
                 "type": "integer",
-                "description": "Optional timeout in milliseconds (default 60000, max 150000)."
+                "description": "Optional timeout in milliseconds (default 90000, max 150000)."
             }
         },
         "required": ["code"]
@@ -228,17 +230,41 @@ impl WorkerProcess {
             std_cmd.process_group(0);
         }
         let mut cmd = tokio::process::Command::from(std_cmd);
+        // Isolate the JS worker from host process secrets and disable host-realm
+        // `Function(...)` / `eval(...)` code generation on Node.js so guest code
+        // inside `node:vm` cannot escape via `constructor.constructor('return process')()`.
+        // (`new vm.Script(...)` still works under `--disallow-code-generation-from-strings`.)
+        let _ = extra_env;
+        cmd.env_clear();
+        for keep in [
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+        ] {
+            if let Some(val) = std::env::var_os(keep) {
+                cmd.env(keep, val);
+            }
+        }
+        if bin == "node" {
+            cmd.arg("--disallow-code-generation-from-strings");
+        }
         cmd.arg(&script_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .env_remove("BLIRP_MCP_CONTROL");
-        for (k, v) in extra_env {
-            if !k.eq_ignore_ascii_case("BLIRP_MCP_CONTROL") {
-                cmd.env(k, v);
-            }
-        }
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -343,6 +369,7 @@ impl Drop for WorkerProcess {
 pub struct CodeModeRuntime {
     worker: Mutex<Option<WorkerProcess>>,
     eval_seq: AtomicU64,
+    cwd: Option<PathBuf>,
     extra_env: Vec<(String, String)>,
 }
 
@@ -369,6 +396,16 @@ impl CodeModeRuntime {
         Self {
             worker: Mutex::new(None),
             eval_seq: AtomicU64::new(0),
+            cwd: None,
+            extra_env,
+        }
+    }
+
+    pub fn with_cwd_and_extra_env(cwd: PathBuf, extra_env: Vec<(String, String)>) -> Self {
+        Self {
+            worker: Mutex::new(None),
+            eval_seq: AtomicU64::new(0),
+            cwd: Some(cwd),
             extra_env,
         }
     }
@@ -463,13 +500,22 @@ impl CodeModeRuntime {
                 returned_bytes: 0,
             };
         };
-        let req = json!({
+        let eval_cwd = self.cwd.as_deref().or_else(|| {
+            self.extra_env
+                .iter()
+                .find(|(k, _)| k == "BLIRP_WORKSPACE_PATH")
+                .map(|(_, v)| Path::new(v))
+        });
+        let mut req = json!({
             "type": "eval",
             "id": eval_id,
             "code": code,
             "description": description.unwrap_or(""),
-            "timeout_ms": timeout_ms.unwrap_or(60_000),
+            "timeout_ms": timeout_ms.unwrap_or(90_000),
         });
+        if let Some(p) = eval_cwd {
+            req["cwd"] = JsonValue::String(p.to_string_lossy().into_owned());
+        }
         let write_err = {
             let mut stdin = proc.stdin.lock().await;
             let mut line = serde_json::to_string(&req).unwrap_or_default();
@@ -814,6 +860,14 @@ pub fn run_readonly_helper(
                     started.elapsed().as_millis() as u64,
                 ));
             }
+            if path.is_dir() {
+                return Some(HostToolReply::err(
+                    format!(
+                        "read({raw_path}) failed: '{raw_path}' is a directory; use glob('{raw_path}/**') to list files"
+                    ),
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     let bytes = text.len();
@@ -1019,10 +1073,41 @@ pub struct CodeModeHostConfig {
     pub extra_env: Vec<(String, String)>,
 }
 
+fn merge_shell_env(
+    base: &[(String, String)],
+    override_env: Option<&JsonValue>,
+) -> Vec<(String, String)> {
+    let mut merged = base.to_vec();
+    if let Some(JsonValue::Object(map)) = override_env {
+        for (k, v) in map {
+            let Some(val) = v.as_str() else {
+                continue;
+            };
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\0')
+                || val.contains('\0')
+                || k.as_bytes()
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"BLIRP_"))
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            merged.retain(|(existing_k, _)| !existing_k.eq_ignore_ascii_case(k));
+            #[cfg(not(windows))]
+            merged.retain(|(existing_k, _)| existing_k != k);
+            merged.push((k.clone(), val.to_string()));
+        }
+    }
+    merged
+}
+
 async fn run_code_mode_shell(
     cmd_str: &str,
     run_cwd: &Path,
     extra_env: &[(String, String)],
+    timeout_ms: Option<u64>,
     cancel: &CancellationToken,
     started: Instant,
 ) -> HostToolReply {
@@ -1065,6 +1150,7 @@ async fn run_code_mode_shell(
         })
     });
 
+    let clamped_timeout_ms = timeout_ms.map(|ms| ms.clamp(1_000, 150_000));
     let wait_res = tokio::select! {
         _ = cancel.cancelled() => {
             tree.force_kill();
@@ -1077,6 +1163,27 @@ async fn run_code_mode_shell(
                 t.abort();
             }
             return HostToolReply::err("cancelled", started.elapsed().as_millis() as u64);
+        }
+        _ = async {
+            match clamped_timeout_ms {
+                Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            tree.force_kill();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            let ms = clamped_timeout_ms.unwrap_or(0);
+            return HostToolReply::err(
+                format!("shell command timed out after {ms}ms"),
+                started.elapsed().as_millis() as u64,
+            );
         }
         status = child.wait() => status,
     };
@@ -1375,10 +1482,13 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                     .and_then(JsonValue::as_str)
                     .and_then(|d| resolve_workspace_path(&cfg.cwd, d).ok())
                     .unwrap_or_else(|| cfg.cwd.clone());
+                let merged_env = merge_shell_env(&cfg.extra_env, final_args.get("env"));
+                let cmd_timeout_ms = final_args.get("timeout_ms").and_then(JsonValue::as_u64);
                 return run_code_mode_shell(
                     &cmd_str,
                     &run_cwd,
-                    &cfg.extra_env,
+                    &merged_env,
+                    cmd_timeout_ms,
                     &cfg.cancel,
                     started,
                 )
@@ -1468,13 +1578,19 @@ const savedTag = 'persisted-42';
         assert_eq!(v1["bTrim"], json!("second file"));
         assert_eq!(out1.inner_ops.len(), 3);
 
-        // Eval 2: verify persistent variable across evals AND strict sandbox (no process/require)
+        // Eval 2: verify persistent variable across evals AND hardened sandbox guarantees
         let out2 = runtime
             .eval(
                 r#"
-const hasProcess = typeof process !== 'undefined';
-const hasRequire = typeof require !== 'undefined';
-({ savedTag, hasProcess, hasRequire })
+const hasUnsafeProcess =
+  typeof process.exit !== 'undefined' ||
+  typeof process.kill !== 'undefined' ||
+  Object.keys(process.env).length > 0;
+let fsBlocked = false;
+try { require('fs'); } catch { fsBlocked = true; }
+let cpBlocked = false;
+try { require('child_process'); } catch { cpBlocked = true; }
+({ savedTag, hasUnsafeProcess, fsBlocked, cpBlocked })
 "#,
                 Some("Check persistence and sandbox"),
                 Some(15_000),
@@ -1485,8 +1601,9 @@ const hasRequire = typeof require !== 'undefined';
         assert!(out2.ok, "eval 2 failed: {}", out2.text);
         let v2: JsonValue = serde_json::from_str(&out2.text).expect("json result");
         assert_eq!(v2["savedTag"], json!("persisted-42"));
-        assert_eq!(v2["hasProcess"], json!(false));
-        assert_eq!(v2["hasRequire"], json!(false));
+        assert_eq!(v2["hasUnsafeProcess"], json!(false));
+        assert_eq!(v2["fsBlocked"], json!(true));
+        assert_eq!(v2["cpBlocked"], json!(true));
 
         runtime.reset().await;
     }
@@ -1523,7 +1640,8 @@ const hasRequire = typeof require !== 'undefined';
                         .and_then(JsonValue::as_str)
                         .and_then(|d| resolve_workspace_path(&cwd, d).ok())
                         .unwrap_or_else(|| cwd.clone());
-                    return run_code_mode_shell(&cmd_str, &run_cwd, &[], &cancel, started).await;
+                    return run_code_mode_shell(&cmd_str, &run_cwd, &[], None, &cancel, started)
+                        .await;
                 }
                 HostToolReply::err(format!("unexpected tool: {tool}"), 0)
             })
@@ -1623,6 +1741,306 @@ const metaEcho = (await $`echo ${metaArg}`.text()).trim();
             .await;
         assert!(next.ok, "eval after timeout failed: {}", next.text);
         assert_eq!(next.text.trim(), "5");
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn code_mode_exposes_safe_globals_and_blocks_fs_require() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let runtime = CodeModeRuntime::with_cwd_and_extra_env(cwd.clone(), Vec::new());
+        let host: CodeModeHost =
+            Arc::new(|tool, _| Box::pin(async move { HostToolReply::err(tool, 0) }));
+
+        let out = runtime
+            .eval(
+                r#"
+const b64 = Buffer.from('hi').toString('base64');
+const encoded = btoa('hello');
+const decoded = atob(encoded);
+const td = new TextDecoder().decode(new TextEncoder().encode('utf8-ok'));
+const u = new URL('https://example.com/a?x=1');
+const sp = new URLSearchParams(u.search).get('x');
+const cloned = structuredClone({ nested: [1, 2] });
+const hasWebCrypto = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function';
+const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function';
+const ac = new AbortController();
+const hasAbort = ac.signal instanceof AbortSignal;
+const joined = path.join('foo', 'bar');
+const reqPath = require('path').join('a', 'b');
+const reqUrl = new (require('node:url').URL)('https://blirp.dev/docs').pathname;
+const sha = require('crypto').createHash('sha256').update('abc').digest('hex');
+const hostCwd = process.cwd();
+let fsErr = '';
+try {
+  require('fs');
+} catch (e) {
+  fsErr = String(e && e.message ? e.message : e);
+}
+let escapeBlocked = false;
+try {
+  process.cwd.constructor('return process.env')();
+} catch (_) {
+  escapeBlocked = true;
+}
+({
+  b64,
+  encoded,
+  decoded,
+  td,
+  sp,
+  cloned,
+  hasWebCrypto,
+  hasPerf,
+  hasAbort,
+  joined,
+  reqPath,
+  reqUrl,
+  sha,
+  hostCwd,
+  fsErr,
+  escapeBlocked,
+})
+"#,
+                Some("Test safe globals and require shim"),
+                Some(15_000),
+                host,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.ok, "safe globals eval failed: {}", out.text);
+        let v: JsonValue = serde_json::from_str(&out.text).expect("json result");
+        assert_eq!(v["b64"], json!("aGk="));
+        assert_eq!(v["encoded"], json!("aGVsbG8="));
+        assert_eq!(v["decoded"], json!("hello"));
+        assert_eq!(v["td"], json!("utf8-ok"));
+        assert_eq!(v["sp"], json!("1"));
+        assert_eq!(v["cloned"], json!({ "nested": [1, 2] }));
+        assert_eq!(v["hasWebCrypto"], json!(true));
+        assert_eq!(v["hasPerf"], json!(true));
+        assert_eq!(v["hasAbort"], json!(true));
+        assert_eq!(
+            v["joined"],
+            json!(PathBuf::from("foo").join("bar").to_string_lossy())
+        );
+        assert_eq!(
+            v["reqPath"],
+            json!(PathBuf::from("a").join("b").to_string_lossy())
+        );
+        assert_eq!(v["reqUrl"], json!("/docs"));
+        assert_eq!(
+            v["sha"],
+            json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(v["hostCwd"], json!(cwd.to_string_lossy()));
+        let fs_err = v["fsErr"].as_str().unwrap_or("");
+        assert!(
+            fs_err.contains("blocked in Code Mode sandbox") && fs_err.contains("await read(path)"),
+            "expected actionable fs require hint, got: {fs_err}"
+        );
+        if find_js_runtime() == Some("node") {
+            assert_eq!(
+                v["escapeBlocked"],
+                json!(true),
+                "host Function constructor escape must be blocked under node"
+            );
+        }
+
+        // Also verify merge_shell_env never panics on multi-byte UTF-8 keys crossing byte 6.
+        let utf8_merged = merge_shell_env(
+            &[],
+            Some(&json!({ "aééé": "ok", "foo🦀bar": "ok2", "BLIRP_SECRET": "nope" })),
+        );
+        assert!(utf8_merged.iter().any(|(k, v)| k == "aééé" && v == "ok"));
+        assert!(
+            utf8_merged
+                .iter()
+                .any(|(k, v)| k == "foo🦀bar" && v == "ok2")
+        );
+        assert!(!utf8_merged.iter().any(|(k, _)| k == "BLIRP_SECRET"));
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn code_mode_regex_with_quotes_and_braces_splits_cleanly() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let runtime = CodeModeRuntime::new();
+        let host: CodeModeHost =
+            Arc::new(|tool, _| Box::pin(async move { HostToolReply::err(tool, 0) }));
+
+        let out = runtime
+            .eval(
+                r#"
+const s = "it's {a} and 'b'";
+const clean = s.replace(/'/g, "''").replace(/[{}]/g, "");
+let a = 10;
+const x = Math.floor(a++ / 2);
+const y = 12 / 3;
+({ clean, x, y })
+"#,
+                Some("Test regex literal statement splitting"),
+                Some(15_000),
+                host,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.ok, "regex split eval failed: {}", out.text);
+        let v: JsonValue = serde_json::from_str(&out.text).expect("json result");
+        assert_eq!(v["clean"], json!("it''s a and ''b''"));
+        assert_eq!(v["x"], json!(5));
+        assert_eq!(v["y"], json!(4));
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn code_mode_read_directory_returns_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let home = dir.path().join(".blirp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join("subdir")).unwrap();
+
+        let reply = run_readonly_helper(&cwd, &home, "read_file_raw", &json!({ "path": "subdir" }))
+            .expect("read_file_raw reply");
+        assert!(!reply.ok);
+        let err = reply.error.unwrap_or_default();
+        assert!(
+            err.contains("is a directory") && err.contains("glob('subdir/**')"),
+            "expected clear directory error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_file_json_error_includes_path() {
+        if find_js_runtime().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let home = dir.path().join(".blirp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(cwd.join("broken.json"), "{ invalid json").unwrap();
+
+        let runtime = CodeModeRuntime::with_cwd_and_extra_env(cwd.clone(), Vec::new());
+        let cwd_c = cwd.clone();
+        let home_c = home.clone();
+        let host: CodeModeHost = Arc::new(move |tool, args| {
+            let cwd = cwd_c.clone();
+            let home = home_c.clone();
+            Box::pin(async move {
+                if let Some(reply) = run_readonly_helper(&cwd, &home, &tool, &args) {
+                    return reply;
+                }
+                HostToolReply::err(format!("unexpected tool: {tool}"), 0)
+            })
+        });
+
+        let out = runtime
+            .eval(
+                "await file('broken.json').json()",
+                Some("Parse invalid json"),
+                Some(15_000),
+                host,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.ok);
+        assert!(
+            out.text.contains("file('broken.json').json() failed:"),
+            "expected file path in JSON.parse error, got: {}",
+            out.text
+        );
+
+        runtime.reset().await;
+    }
+
+    #[tokio::test]
+    async fn code_mode_shell_supports_env_and_timeout() {
+        let Some(js_bin) = find_js_runtime() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let runtime = CodeModeRuntime::with_cwd_and_extra_env(cwd.clone(), Vec::new());
+        let cwd_c = cwd.clone();
+        let cancel = CancellationToken::new();
+        let cancel_c = cancel.clone();
+        let base_env = vec![("BLIRP_SECRET".to_string(), "original".to_string())];
+        let host: CodeModeHost = Arc::new(move |tool, args| {
+            let cwd = cwd_c.clone();
+            let cancel = cancel_c.clone();
+            let base_env = base_env.clone();
+            Box::pin(async move {
+                let started = Instant::now();
+                if tool == "run_shell" {
+                    let cmd_str = args
+                        .get("command")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let run_cwd = args
+                        .get("cwd")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|d| resolve_workspace_path(&cwd, d).ok())
+                        .unwrap_or_else(|| cwd.clone());
+                    let merged_env = merge_shell_env(&base_env, args.get("env"));
+                    let cmd_timeout_ms = args.get("timeout_ms").and_then(JsonValue::as_u64);
+                    return run_code_mode_shell(
+                        &cmd_str,
+                        &run_cwd,
+                        &merged_env,
+                        cmd_timeout_ms,
+                        &cancel,
+                        started,
+                    )
+                    .await;
+                }
+                HostToolReply::err(format!("unexpected tool: {tool}"), 0)
+            })
+        });
+
+        let script = format!(
+            r#"
+const envRes = await $`{js_bin} -e "console.log(JSON.stringify({{ foo: process.env.TEST_FOO || null, secret: process.env.BLIRP_SECRET || null }}))"`
+  .env({{ TEST_FOO: 'bar', BLIRP_SECRET: 'spoofed' }})
+  .timeout(10000)
+  .json();
+let timedOutErr = '';
+try {{
+  await $`{js_bin} -e "setTimeout(() => {{}}, 10000)"`.timeout(1000);
+}} catch (e) {{
+  timedOutErr = String(e && e.message ? e.message : e);
+}}
+({{ envRes, timedOutErr }})
+"#
+        );
+
+        let out = runtime
+            .eval(
+                &script,
+                Some("Test shell env and timeout"),
+                Some(20_000),
+                host,
+                cancel,
+            )
+            .await;
+        assert!(out.ok, "shell env/timeout eval failed: {}", out.text);
+        let v: JsonValue = serde_json::from_str(&out.text).expect("json result");
+        assert_eq!(v["envRes"]["foo"], json!("bar"));
+        assert_eq!(v["envRes"]["secret"], json!("original"));
+        let timed_err = v["timedOutErr"].as_str().unwrap_or("");
+        assert!(
+            timed_err.contains("timed out after 1000ms"),
+            "expected per-command timeout error, got: {timed_err}"
+        );
 
         runtime.reset().await;
     }

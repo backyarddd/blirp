@@ -1,23 +1,27 @@
 import vm from 'node:vm';
 import readline from 'node:readline';
+import path from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 // Persistent sandboxed JS REPL worker for blirp Code Mode.
 // Guest code executes inside a strict node:vm context with ZERO direct access
-// to fs, child_process, process, require, or network APIs. Every workspace or
-// tool operation is sent over NDJSON RPC to the Rust host (blirp-agent), which
-// enforces PolicyEngine, ApprovalGate, hooks, and emits real HarnessEvents.
+// to fs, child_process, raw process, unrestricted require, or network APIs.
+// Every workspace or tool operation is sent over NDJSON RPC to the Rust host
+// (blirp-agent), which enforces PolicyEngine, ApprovalGate, hooks, and emits
+// real HarnessEvents.
 
 let rpcSeq = 0;
+let hostCwd = process.cwd();
 const pendingCalls = new Map();
 
 function sendLine(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
-function callHost(tool, args) {
+function callHost(tool, args, label = '') {
   const id = ++rpcSeq;
   return new Promise((resolve, reject) => {
-    pendingCalls.set(id, { resolve, reject });
+    pendingCalls.set(id, { resolve, reject, tool, label: String(label ?? '') });
     sendLine({ type: 'tool_call', id, tool, args });
   });
 }
@@ -38,6 +42,23 @@ function escapeShellArg(val) {
 // - Persists top-level `const`/`let`/`var`/`function` bindings on `globalThis`
 // - Implicitly returns the final expression statement (e.g. `({ a, b })`)
 // ---------------------------------------------------------------------------
+
+function canStartRegex(src, idx) {
+  let j = idx - 1;
+  while (j >= 0 && /\s/.test(src[j])) j--;
+  if (j < 0) return true;
+  const prev = src[j];
+  // Postfix `++` / `--` ends an expression; `/` after it is division, never a regex literal.
+  if ((prev === '+' || prev === '-') && j > 0 && src[j - 1] === prev) return false;
+  if ('=([,:;!&|?{}~+-*%^<>'.includes(prev)) return true;
+  if (/[A-Za-z0-9_$]/.test(prev)) {
+    let k = j;
+    while (k >= 0 && /[A-Za-z0-9_$]/.test(src[k])) k--;
+    const word = src.slice(k + 1, j + 1);
+    return /^(?:return|throw|case|in|of|typeof|void|delete|await|yield|new|else)$/.test(word);
+  }
+  return false;
+}
 
 function splitTopLevelStatements(src) {
   const stmts = [];
@@ -73,6 +94,30 @@ function splitTopLevelStatements(src) {
       while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
       i += 2;
       continue;
+    }
+    // Regex literal when `/` appears in expression-start position
+    if (ch === '/' && next !== '/' && next !== '*' && canStartRegex(src, i)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n) {
+        const c = src[j];
+        if (c === '\n' || c === '\r') break;
+        if (c === '\\') { j += 2; continue; }
+        if (c === '[') { inClass = true; j++; continue; }
+        if (c === ']' && inClass) { inClass = false; j++; continue; }
+        if (c === '/' && !inClass) {
+          j++;
+          while (j < n && /[a-z]/.test(src[j])) j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        i = j;
+        continue;
+      }
     }
     // Single or double quoted string
     if (ch === "'" || ch === '"') {
@@ -274,7 +319,7 @@ function formatLogArg(a) {
 async function trackedCall(tool, args, targetLabel) {
   const t0 = Date.now();
   try {
-    const res = await callHost(tool, args);
+    const res = await callHost(tool, args, String(targetLabel ?? ''));
     const dur = Date.now() - t0;
     if (activeEvalOps) {
       activeEvalOps.push({
@@ -297,13 +342,17 @@ async function trackedCall(tool, args, targetLabel) {
 function makeShellTask(cmdString, cwdOverride = null, noThrow = false) {
   let _cwd = cwdOverride;
   let _noThrow = noThrow;
+  let _env = null;
+  let _timeoutMs = null;
   let _promise = null;
 
   function run() {
     if (_promise) return _promise;
     const args = { command: cmdString };
     if (_cwd) args.cwd = _cwd;
-    _promise = callHost('run_shell', args).then((res) => {
+    if (_env) args.env = _env;
+    if (_timeoutMs !== null) args.timeout_ms = _timeoutMs;
+    _promise = callHost('run_shell', args, cmdString).then((res) => {
       if (activeEvalOps) {
         activeEvalOps.push({
           tool: 'run_shell',
@@ -330,6 +379,21 @@ function makeShellTask(cmdString, cwdOverride = null, noThrow = false) {
 
   const task = {
     cwd(dir) { _cwd = dir; return task; },
+    env(obj) {
+      if (obj && typeof obj === 'object') {
+        if (!_env) _env = Object.create(null);
+        for (const [k, v] of Object.entries(obj)) {
+          if (typeof k === 'string' && typeof v === 'string') {
+            _env[k] = v;
+          }
+        }
+      }
+      return task;
+    },
+    timeout(ms) {
+      _timeoutMs = Math.min(Math.max(1000, Number(ms) || 0), 150_000);
+      return task;
+    },
     nothrow() { _noThrow = true; return task; },
     text() { return run().then((r) => (r.stdout || '') + (r.stderr && !r.stdout ? r.stderr : '')); },
     json() { return run().then((r) => JSON.parse(r.stdout)); },
@@ -362,7 +426,14 @@ function fileHelper(p) {
       const e = endLine ? Math.min(ls.length, Number(endLine)) : ls.length;
       return ls.slice(s, e).join('\n');
     },
-    async json() { return JSON.parse(await this.text()); },
+    async json() {
+      const raw = await this.text();
+      try {
+        return JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`file('${p}').json() failed: ${err && err.message ? err.message : String(err)}`);
+      }
+    },
     exists() { return trackedCall('file_exists', { path: p }, p); },
   };
 }
@@ -425,6 +496,73 @@ const toolsProxy = new Proxy(
   }
 );
 
+const safePath = Object.freeze(
+  Object.assign(Object.create(null), {
+    sep: path.sep,
+    delimiter: path.delimiter,
+    join: (...a) => path.join(...a),
+    resolve: (...a) => path.resolve(...a),
+    dirname: (p) => path.dirname(p),
+    basename: (p, ext) => path.basename(p, ext),
+    extname: (p) => path.extname(p),
+    relative: (from, to) => path.relative(from, to),
+    normalize: (p) => path.normalize(p),
+    isAbsolute: (p) => path.isAbsolute(p),
+    parse: (p) => path.parse(p),
+    format: (obj) => path.format(obj),
+    posix: Object.freeze(
+      Object.assign(Object.create(null), {
+        sep: path.posix.sep,
+        delimiter: path.posix.delimiter,
+        join: (...a) => path.posix.join(...a),
+        resolve: (...a) => path.posix.resolve(...a),
+        dirname: (p) => path.posix.dirname(p),
+        basename: (p, ext) => path.posix.basename(p, ext),
+        extname: (p) => path.posix.extname(p),
+        relative: (from, to) => path.posix.relative(from, to),
+        normalize: (p) => path.posix.normalize(p),
+        isAbsolute: (p) => path.posix.isAbsolute(p),
+      })
+    ),
+    win32: Object.freeze(
+      Object.assign(Object.create(null), {
+        sep: path.win32.sep,
+        delimiter: path.win32.delimiter,
+        join: (...a) => path.win32.join(...a),
+        resolve: (...a) => path.win32.resolve(...a),
+        dirname: (p) => path.win32.dirname(p),
+        basename: (p, ext) => path.win32.basename(p, ext),
+        extname: (p) => path.win32.extname(p),
+        relative: (from, to) => path.win32.relative(from, to),
+        normalize: (p) => path.win32.normalize(p),
+        isAbsolute: (p) => path.win32.isAbsolute(p),
+      })
+    ),
+  })
+);
+const safeCrypto = Object.freeze(
+  Object.assign(Object.create(null), { createHash, randomBytes, randomUUID })
+);
+const safeUrl = Object.freeze(Object.assign(Object.create(null), { URL, URLSearchParams }));
+const safeProcess = Object.freeze(
+  Object.assign(Object.create(null), {
+    platform: process.platform,
+    arch: process.arch,
+    cwd: () => hostCwd,
+    env: Object.freeze(Object.create(null)),
+  })
+);
+
+function safeRequire(mod) {
+  const m = String(mod ?? '').replace(/^node:/, '');
+  if (m === 'path') return safePath;
+  if (m === 'url') return safeUrl;
+  if (m === 'crypto') return safeCrypto;
+  throw new Error(
+    `Direct require(${JSON.stringify(mod)}) is blocked in Code Mode sandbox; use built-in async helpers instead: await read(path), await write(path, content), await edit(path, old, new), await glob(pattern), await grep(pattern), await file(path).exists(), await $\`cmd\`.`
+  );
+}
+
 const sandbox = Object.assign(Object.create(null), {
   $: shellTag,
   file: fileHelper,
@@ -438,6 +576,21 @@ const sandbox = Object.assign(Object.create(null), {
   searchTools: searchToolsHelper,
   describeTool: describeToolHelper,
   tools: toolsProxy,
+  Buffer,
+  btoa,
+  atob,
+  TextEncoder,
+  TextDecoder,
+  URL,
+  URLSearchParams,
+  structuredClone,
+  crypto: globalThis.crypto,
+  performance,
+  AbortController,
+  AbortSignal,
+  path: safePath,
+  process: safeProcess,
+  require: safeRequire,
   print: (...args) => {
     if (activeEvalLogs) activeEvalLogs.push(args.map(formatLogArg).join(' '));
   },
@@ -452,6 +605,9 @@ const vmContext = vm.createContext(sandbox);
 const MAX_RETURN_CHARS = 24_000;
 
 async function handleEval(req) {
+  if (typeof req.cwd === 'string' && req.cwd.length > 0) {
+    hostCwd = req.cwd;
+  }
   const started = Date.now();
   const ops = [];
   const logs = [];
@@ -470,13 +626,17 @@ async function handleEval(req) {
     const promise = script.runInContext(vmContext, { timeout: 10_000 });
     // Cap below external MCP client deadlines (e.g. Antigravity's 180s limit) so
     // code_exec returns a clean timeout error before the client severs the HTTP stream.
-    const timeoutCap = Math.min(Math.max(5_000, Number(req.timeout_ms) || 60_000), 150_000);
+    const timeoutCap = Math.min(Math.max(5_000, Number(req.timeout_ms) || 90_000), 150_000);
     const result = await Promise.race([
       promise,
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
-          reject(new Error(`code_exec timed out after ${timeoutCap}ms`));
+          const inFlight = [...pendingCalls.values()].map((p) =>
+            p.label ? `${p.tool}(${JSON.stringify(p.label.slice(0, 80))})` : p.tool
+          );
+          const waitingSuffix = inFlight.length > 0 ? ` while waiting on: ${inFlight.join(', ')}` : '';
+          reject(new Error(`code_exec timed out after ${timeoutCap}ms${waitingSuffix}`));
         }, timeoutCap);
       }),
     ]);
