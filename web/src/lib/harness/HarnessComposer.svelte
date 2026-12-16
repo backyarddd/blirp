@@ -2177,7 +2177,7 @@
                 onclick={toggleCodeMode}
               >
                 <Code2 size={12} aria-hidden="true" />
-                <span>Code{stream.codeMode ? ' on' : ''}</span>
+                <span>Code</span>
               </button>
             {/if}
           </div>
