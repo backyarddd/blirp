@@ -10,6 +10,13 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-16
+
+### Fixed
+
+- **Duplicate Codex sessions in Chats & harness dedup**: stopped external Codex transcript ingest from re-ingesting blirp's own `codex app-server` rollouts (`session_meta.payload.originator == "blirp"` across main turns, subagents, prompt suggestions, and compactions), persisted `cwd`/`branch`/`git_remote` across incremental Codex ingest cursors so header-only or `BLIRP_HOME`-excluded first passes never fall back to `$HOME` (`Chats`), broadened `session_by_agent_id` and `unlinked_blirp_sessions` to match `provider_id` alongside `agent` (covering subagents and switched-provider sessions), and added a one-shot cleanup (`ingest.cleanup.blirp_codex_v1`) to remove existing duplicate external Codex rows and their distiller-only records.
+- **Codex Code Mode reliability across all permission modes**: configured loopback `blirp` / `blirp_harness*` MCP tools (`code_exec`, `spawn_agent`, `ask_user`) with `approval_mode = "approve"` in Codex so `Plan` mode (`approvalPolicy = "never"`) no longer rejects `mcp__blirp__code_exec` calls (while blirp enforces its own inner `PolicyEngine` + `ApprovalGate`), added explicit Codex `tools.mcp__<server>__code_exec` invocation guidance gated on `code_mode_active` so Codex stops colliding with its built-in `functions.exec` isolate, and wired `code_mode_delta_prompt` into resumed Codex threads.
+
 ## [0.7.1] - 2026-12-15
 
 ### Added
