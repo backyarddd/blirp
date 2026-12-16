@@ -10,6 +10,18 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-16
+
+### Changed
+
+- **Composer Code Mode pill**: shortened the Code Mode toggle label from `Code on` to `Code`, relying on its red active highlight to indicate on/off state.
+
+### Fixed
+
+- **Fresh media previews on overwritten files**: switched `GET /api/sessions/{id}/media` from `Cache-Control: private, max-age=300` to `Cache-Control: no-cache` with SHA-256 `ETag` / `If-None-Match` (`304 Not Modified`) revalidation (including header pass-through on remote session proxies), and replaced the web client's eternal `blobCache` with an ETag-revalidating cache that queues mid-flight overwrites, safely retires replaced blob URLs, revalidates on file/tool/turn activity, and revalidates before opening the media lightbox.
+- **Auto-refreshing file and code viewers**: added silent background refresh to both the session Files drawer (`FileEditorTab`) and the Project Files viewer (`Files.svelte`) on stream activity ticks, tab activation, window focus/visibility, and periodic visible polls without loading flicker or clobbering unsaved edits (showing a non-destructive `File changed on disk` reload banner when dirty, guarding against save races, and surfacing deleted files).
+- **Empty-session model switches**: added `SwitchMode::Initial` so switching providers/models before any conversation turn (ignoring worktree setup `System` events) updates the session in place without generating a handoff summary or inserting a `handoff bridge` divider over the welcome screen, while preserving pre-existing fork handoffs and keeping mid-conversation cross-runtime handoffs intact.
+
 ## [0.7.2] - 2026-12-16
 
 ### Fixed
