@@ -98,6 +98,24 @@ fn toml_basic_string(s: &str) -> String {
     out
 }
 
+fn is_blirp_loopback_mcp(name: &str, url: &str) -> bool {
+    let name_matches = name == "blirp"
+        || name == "blirp_harness"
+        || name
+            .strip_prefix("blirp_harness_")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()));
+    if !name_matches {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "::1" | "[::1]"))
+}
+
 /// Build a valid TOML inline table string for Codex `-c mcp_servers=...`.
 pub fn build_codex_mcp_override(servers: &[McpServerConfig]) -> String {
     let mut entries = Vec::new();
@@ -136,9 +154,12 @@ pub fn build_codex_mcp_override(servers: &[McpServerConfig]) -> String {
                 };
                 // Codex defaults MCP tool calls to 60s, which prematurely kills
                 // foreground `spawn_agent` runs and long `code_exec` scripts.
-                if srv.name == "blirp" {
+                // Also mark blirp's own loopback tools as `approval_mode = "approve"`
+                // so Codex CLI does not reject them under `approvalPolicy = "never"`
+                // in Plan mode; blirp enforces its own PolicyEngine + ApprovalGate.
+                if is_blirp_loopback_mcp(&srv.name, url) {
                     entries.push(format!(
-                        "{key} = {{ url = {}, tool_timeout_sec = 3600 }}",
+                        "{key} = {{ url = {}, tool_timeout_sec = 3600, tools = {{ code_exec = {{ approval_mode = \"approve\" }}, spawn_agent = {{ approval_mode = \"approve\" }}, ask_user = {{ approval_mode = \"approve\" }} }} }}",
                         toml_basic_string(url)
                     ));
                 } else {
@@ -151,6 +172,52 @@ pub fn build_codex_mcp_override(servers: &[McpServerConfig]) -> String {
         "{}".to_string()
     } else {
         format!("{{ {} }}", entries.join(", "))
+    }
+}
+
+fn augment_codex_code_mode_prompt(text: &str, server_name: &str) -> String {
+    let qualified = format!("mcp__{server_name}__code_exec");
+    let tools_call = format!("tools.{qualified}");
+    if text.contains(&tools_call) {
+        return text.to_string();
+    }
+    format!(
+        "{text}\n\nCodex invocation note:\n\
+- Inside Codex's built-in `exec` isolate, call blirp Code Mode as `await {tools_call}({{ code, description }})` (or call `{qualified}` directly if exposed top-level).\n\
+- Workspace helpers (`file`, `read`, `edit`, `write`, `glob`, `grep`, `$`, `preview`) only exist inside `{qualified}`'s `code` string, NOT directly inside Codex's outer `exec` isolate.\n\
+- Prefer `{tools_call}(...)` over `tools.exec_command` / PowerShell / shell commands for reading, searching, editing files, and batching workspace work so edits create diffs/rewind checkpoints and outputs stay compact."
+    )
+}
+
+fn select_codex_initial_prompt(
+    resumed_existing: bool,
+    code_mode_active: bool,
+    blirp_server_name: &str,
+    resume_handoff: Option<&str>,
+    code_mode_delta_prompt: Option<&str>,
+    prompt: &str,
+) -> String {
+    if resumed_existing {
+        if let Some(d) = code_mode_delta_prompt
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            if code_mode_active {
+                let delta = augment_codex_code_mode_prompt(d, blirp_server_name);
+                format!("{delta}\n\n{prompt}")
+            } else {
+                format!("{d}\n\n{prompt}")
+            }
+        } else {
+            prompt.to_string()
+        }
+    } else if let Some(handoff) = resume_handoff.map(str::trim).filter(|h| !h.is_empty())
+        && !prompt.contains("[blirp harness session continuation")
+        && !prompt.contains("[Cross-engine model handoff")
+    {
+        format!("{handoff}\n\n{prompt}")
+    } else {
+        prompt.to_string()
     }
 }
 
@@ -1778,6 +1845,18 @@ pub async fn run_turn(
         crate::tools::mcp::collect_effective_mcp_servers(&req.cwd, config),
         &req.extra_mcp_servers,
     );
+    let blirp_mcp_server_name = mcp_servers
+        .iter()
+        .find(|srv| {
+            srv.transport == McpTransport::StreamableHttp
+                && srv
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|u| is_blirp_loopback_mcp(&srv.name, u))
+        })
+        .map(|srv| srv.name.as_str())
+        .unwrap_or("blirp");
     let mcp_toml = build_codex_mcp_override(&mcp_servers);
     let mut args = vec![
         "app-server".to_string(),
@@ -1870,7 +1949,12 @@ pub async fn run_turn(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        thread_params.insert("developerInstructions".to_string(), json!(sys));
+        let instructions = if req.code_mode_active {
+            augment_codex_code_mode_prompt(sys, blirp_mcp_server_name)
+        } else {
+            sys.to_string()
+        };
+        thread_params.insert("developerInstructions".to_string(), json!(instructions));
     }
     let wants_resume = req
         .external_session_id
@@ -2003,19 +2087,14 @@ pub async fn run_turn(
     state.main_thread_id = Some(thread_id.clone());
 
     let mut accumulated_prompt = req.prompt.clone();
-    let initial_prompt = if !resumed_existing
-        && let Some(handoff) = req
-            .resume_handoff
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        && !req.prompt.contains("[blirp harness session continuation")
-        && !req.prompt.contains("[Cross-engine model handoff")
-    {
-        format!("{handoff}\n\n{}", req.prompt)
-    } else {
-        req.prompt.clone()
-    };
+    let initial_prompt = select_codex_initial_prompt(
+        resumed_existing,
+        req.code_mode_active,
+        blirp_mcp_server_name,
+        req.resume_handoff.as_deref(),
+        req.code_mode_delta_prompt.as_deref(),
+        &req.prompt,
+    );
 
     // 4. turn/start
     let turn_start_rpc_id = next_rpc_id;
@@ -3126,10 +3205,186 @@ mod tests {
             "https://mcp.example.com/http"
         );
         assert!(docs.get("tool_timeout_sec").is_none());
+        assert!(docs.get("tools").is_none());
 
         let blirp = tbl["blirp"].as_table().unwrap();
         assert_eq!(blirp["url"].as_str().unwrap(), "http://127.0.0.1:47799/mcp");
         assert_eq!(blirp["tool_timeout_sec"].as_integer().unwrap(), 3600);
+        let blirp_tools = blirp["tools"].as_table().unwrap();
+        assert_eq!(
+            blirp_tools["code_exec"]["approval_mode"].as_str().unwrap(),
+            "approve"
+        );
+        assert_eq!(
+            blirp_tools["spawn_agent"]["approval_mode"]
+                .as_str()
+                .unwrap(),
+            "approve"
+        );
+        assert_eq!(
+            blirp_tools["ask_user"]["approval_mode"].as_str().unwrap(),
+            "approve"
+        );
+    }
+
+    #[test]
+    fn build_codex_mcp_override_approves_only_loopback_blirp_and_harness_aliases() {
+        let loopback_servers = vec![
+            McpServerConfig {
+                name: "blirp".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("http://127.0.0.1:47799/mcp".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+            McpServerConfig {
+                name: "blirp_harness".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("http://[::1]:47800/mcp".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+            McpServerConfig {
+                name: "blirp_harness_2".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some("http://127.0.0.1:47801/mcp".into()),
+                env: std::collections::BTreeMap::new(),
+            },
+        ];
+
+        let encoded = build_codex_mcp_override(&loopback_servers);
+        let parsed: toml::Value = toml::from_str(&format!("mcp_servers = {encoded}")).unwrap();
+        let tbl = parsed["mcp_servers"].as_table().unwrap();
+
+        for name in ["blirp", "blirp_harness", "blirp_harness_2"] {
+            let entry = tbl[name].as_table().unwrap();
+            assert_eq!(
+                entry["tool_timeout_sec"].as_integer().unwrap(),
+                3600,
+                "expected 3600s timeout for {name}"
+            );
+            let tools = entry["tools"].as_table().unwrap();
+            for tool in ["code_exec", "spawn_agent", "ask_user"] {
+                assert_eq!(
+                    tools[tool]["approval_mode"].as_str().unwrap(),
+                    "approve",
+                    "expected approve mode for {name}.{tool}"
+                );
+            }
+        }
+
+        for remote_url in [
+            "https://evil.example/mcp",
+            "http://127.0.0.1:80@evil.example/mcp",
+        ] {
+            let remote = vec![McpServerConfig {
+                name: "blirp".into(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp,
+                command: None,
+                args: Vec::new(),
+                url: Some(remote_url.into()),
+                env: std::collections::BTreeMap::new(),
+            }];
+            let encoded = build_codex_mcp_override(&remote);
+            let parsed: toml::Value = toml::from_str(&format!("mcp_servers = {encoded}")).unwrap();
+            let entry = parsed["mcp_servers"]["blirp"].as_table().unwrap();
+            assert_eq!(entry["url"].as_str().unwrap(), remote_url);
+            assert!(
+                entry.get("tool_timeout_sec").is_none(),
+                "remote blirp URL {remote_url} must not get tool_timeout_sec"
+            );
+            assert!(
+                entry.get("tools").is_none(),
+                "remote blirp URL {remote_url} must not get approval_mode overrides"
+            );
+        }
+    }
+
+    #[test]
+    fn augment_codex_code_mode_prompt_qualifies_server_name_and_is_idempotent() {
+        let base = "## Code Mode (blirp MCP `code_exec`)\nUse `code_exec` for workspace ops.";
+
+        let default_aug = augment_codex_code_mode_prompt(base, "blirp");
+        assert!(default_aug.starts_with(base));
+        assert!(default_aug.contains("tools.mcp__blirp__code_exec"));
+        assert_eq!(
+            augment_codex_code_mode_prompt(&default_aug, "blirp"),
+            default_aug
+        );
+
+        let harness_aug = augment_codex_code_mode_prompt(base, "blirp_harness");
+        assert!(harness_aug.starts_with(base));
+        assert!(harness_aug.contains("tools.mcp__blirp_harness__code_exec"));
+        assert!(!harness_aug.contains("tools.mcp__blirp__code_exec"));
+        assert_eq!(
+            augment_codex_code_mode_prompt(&harness_aug, "blirp_harness"),
+            harness_aug
+        );
+    }
+
+    #[test]
+    fn select_codex_initial_prompt_wires_code_mode_delta_on_resumed_threads() {
+        let enabled_delta =
+            "  ## Code Mode Enabled (blirp MCP `code_exec`)\nUse code_exec for file ops.  ";
+        let resumed_enabled = select_codex_initial_prompt(
+            true,
+            true,
+            "blirp",
+            Some("[handoff summary]"),
+            Some(enabled_delta),
+            "Inspect Cargo.toml",
+        );
+        assert!(resumed_enabled.starts_with("## Code Mode Enabled (blirp MCP `code_exec`)"));
+        assert!(resumed_enabled.contains("tools.mcp__blirp__code_exec"));
+        assert!(resumed_enabled.ends_with("\n\nInspect Cargo.toml"));
+        assert!(!resumed_enabled.contains("[handoff summary]"));
+
+        let resumed_harness = select_codex_initial_prompt(
+            true,
+            true,
+            "blirp_harness",
+            Some("[handoff summary]"),
+            Some(enabled_delta),
+            "Inspect Cargo.toml",
+        );
+        assert!(resumed_harness.contains("tools.mcp__blirp_harness__code_exec"));
+        assert!(!resumed_harness.contains("tools.mcp__blirp__code_exec"));
+
+        let disabled_delta = "## Code Mode Disabled\nDo not call blirp MCP `code_exec` anymore.";
+        let resumed_disabled = select_codex_initial_prompt(
+            true,
+            false,
+            "blirp",
+            Some("[handoff summary]"),
+            Some(disabled_delta),
+            "Inspect Cargo.toml",
+        );
+        assert_eq!(
+            resumed_disabled,
+            "## Code Mode Disabled\nDo not call blirp MCP `code_exec` anymore.\n\nInspect Cargo.toml"
+        );
+        assert!(!resumed_disabled.contains("tools.mcp__blirp__code_exec"));
+
+        let fresh_with_handoff = select_codex_initial_prompt(
+            false,
+            true,
+            "blirp",
+            Some("  [handoff summary]  "),
+            Some(enabled_delta),
+            "Inspect Cargo.toml",
+        );
+        assert_eq!(
+            fresh_with_handoff,
+            "[handoff summary]\n\nInspect Cargo.toml"
+        );
     }
 
     #[test]

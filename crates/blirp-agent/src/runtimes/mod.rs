@@ -170,6 +170,7 @@ pub struct RuntimeTurnRequest {
     /// Short incremental directive injected on the first prompt of a resumed ACP
     /// turn when Code Mode was toggled on or off mid-session.
     pub code_mode_delta_prompt: Option<String>,
+    pub code_mode_active: bool,
     pub model_id: Option<String>,
     pub effort: EffortLevel,
     pub permission_mode: PermissionMode,
@@ -205,6 +206,7 @@ impl std::fmt::Debug for RuntimeTurnRequest {
                 "code_mode_delta_prompt",
                 &self.code_mode_delta_prompt.is_some(),
             )
+            .field("code_mode_active", &self.code_mode_active)
             .field("model_id", &self.model_id)
             .field("effort", &self.effort)
             .field("permission_mode", &self.permission_mode)

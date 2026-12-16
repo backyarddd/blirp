@@ -1009,6 +1009,7 @@ async fn suggest_prompt(
                 prompt: user_prompt,
                 system_prompt: Some(SUGGEST_SYSTEM_PROMPT.into()),
                 code_mode_delta_prompt: None,
+                code_mode_active: false,
                 model_id: model_id.clone(),
                 effort: blirp_core::model::EffortLevel::Low,
                 permission_mode: blirp_core::model::PermissionMode::Plan,

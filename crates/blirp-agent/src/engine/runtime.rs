@@ -340,6 +340,7 @@ impl RuntimeEngine {
             prompt: effective_prompt,
             system_prompt: params.system_prompt,
             code_mode_delta_prompt: params.code_mode_delta_prompt,
+            code_mode_active: params.code_mode_active,
             model_id: (!params.model_id.is_empty()).then_some(params.model_id.clone()),
             effort: params.effort,
             permission_mode: params.permission_mode,
