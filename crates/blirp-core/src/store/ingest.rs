@@ -76,7 +76,7 @@ pub(crate) fn by_agent_id(
         one(
             c,
             "SELECT * FROM sessions
-              WHERE agent_session_id = ?2 AND agent IN (?1, ?3)
+              WHERE agent_session_id = ?2 AND (agent IN (?1, ?3) OR provider_id IN (?1, ?3))
               ORDER BY CASE WHEN origin = 'blirp' AND engine_kind != 'pty' THEN 0
                             WHEN origin = 'blirp' THEN 1
                             ELSE 2 END,
@@ -88,7 +88,13 @@ pub(crate) fn by_agent_id(
     } else {
         one(
             c,
-            "SELECT * FROM sessions WHERE agent = ?1 AND agent_session_id = ?2",
+            "SELECT * FROM sessions
+              WHERE agent_session_id = ?2 AND (agent = ?1 OR provider_id = ?1)
+              ORDER BY CASE WHEN origin = 'blirp' AND engine_kind != 'pty' THEN 0
+                            WHEN origin = 'blirp' THEN 1
+                            ELSE 2 END,
+                       CASE WHEN agent = ?1 THEN 0 ELSE 1 END
+              LIMIT 1",
             params![agent, agent_session_id],
             session_row,
         )
@@ -105,7 +111,7 @@ fn unlinked(
     if let Some(alias) = agent_alias(agent) {
         all(
             c,
-            "SELECT * FROM sessions WHERE machine_id = ?1 AND agent IN (?2, ?5) AND origin = 'blirp'
+            "SELECT * FROM sessions WHERE machine_id = ?1 AND (agent IN (?2, ?5) OR provider_id IN (?2, ?5)) AND origin = 'blirp'
                AND agent_session_id IS NULL
                AND (started_at BETWEEN ?3 AND ?4
                     OR (engine_kind != 'pty' AND (last_activity_at BETWEEN ?3 AND ?4 OR status IN ('starting', 'working', 'waiting'))))
@@ -116,7 +122,7 @@ fn unlinked(
     } else {
         all(
             c,
-            "SELECT * FROM sessions WHERE machine_id = ?1 AND agent = ?2 AND origin = 'blirp'
+            "SELECT * FROM sessions WHERE machine_id = ?1 AND (agent = ?2 OR provider_id = ?2) AND origin = 'blirp'
                AND agent_session_id IS NULL
                AND (started_at BETWEEN ?3 AND ?4
                     OR (engine_kind != 'pty' AND (last_activity_at BETWEEN ?3 AND ?4 OR status IN ('starting', 'working', 'waiting'))))
@@ -226,6 +232,21 @@ impl Store {
                 "SELECT * FROM sessions WHERE machine_id = ?1 AND origin = 'external'
                    AND agent IN ('claude','codex') AND transcript_path IS NOT NULL
                    AND parent_session_id IS NULL",
+                params![machine_id],
+                session_row,
+            )
+        })
+    }
+
+    /// External Codex sessions on `machine_id` with a transcript path (including
+    /// any with a `parent_session_id`), used by the one-shot cleanup of
+    /// blirp-originated duplicate rollouts.
+    pub fn external_codex_candidates(&self, machine_id: &str) -> Result<Vec<Session>> {
+        self.read(|c| {
+            all(
+                c,
+                "SELECT * FROM sessions WHERE machine_id = ?1 AND origin = 'external'
+                   AND agent = 'codex' AND transcript_path IS NOT NULL",
                 params![machine_id],
                 session_row,
             )
@@ -483,5 +504,129 @@ mod tests {
             .expect("claude alias should find claude_code harness session");
         assert_eq!(matched.id, "cc-1");
         assert_eq!(matched.engine_kind, crate::model::EngineKind::Runtime);
+    }
+
+    #[test]
+    fn by_agent_id_matches_provider_id_for_subagent_and_switched_provider() {
+        let (_d, store) = temp_store();
+
+        let mut subagent = session("sub-1", SessionOrigin::Blirp, Some("codex-sub-asid"), 1000);
+        subagent.agent = "subagent:coder".into();
+        subagent.provider_id = Some("codex".into());
+        subagent.engine_kind = crate::model::EngineKind::Runtime;
+        store.insert_session(&subagent).unwrap();
+
+        let mut switched = session(
+            "sw-1",
+            SessionOrigin::Blirp,
+            Some("codex-switched-asid"),
+            1000,
+        );
+        switched.agent = "antigravity".into();
+        switched.provider_id = Some("codex".into());
+        switched.engine_kind = crate::model::EngineKind::Runtime;
+        store.insert_session(&switched).unwrap();
+
+        let found_sub = store
+            .session_by_agent_id("codex", "codex-sub-asid")
+            .unwrap()
+            .expect("should match subagent via provider_id");
+        assert_eq!(found_sub.id, "sub-1");
+
+        let found_sw = store
+            .session_by_agent_id("codex", "codex-switched-asid")
+            .unwrap()
+            .expect("should match switched-provider session via provider_id");
+        assert_eq!(found_sw.id, "sw-1");
+    }
+
+    #[test]
+    fn by_agent_id_prefers_blirp_runtime_over_external_duplicate() {
+        let (_d, store) = temp_store();
+        let shared_asid = "shared-codex-asid";
+
+        let mut ext = session("ext-dup", SessionOrigin::External, Some(shared_asid), 1000);
+        ext.agent = "codex".into();
+        ext.engine_kind = crate::model::EngineKind::Pty;
+        store.insert_session(&ext).unwrap();
+
+        let mut blirp_rt = session("blirp-rt", SessionOrigin::Blirp, Some(shared_asid), 1001);
+        blirp_rt.agent = "subagent:coder".into();
+        blirp_rt.provider_id = Some("codex".into());
+        blirp_rt.engine_kind = crate::model::EngineKind::Runtime;
+        store.insert_session(&blirp_rt).unwrap();
+
+        let found = store
+            .session_by_agent_id("codex", shared_asid)
+            .unwrap()
+            .expect("should find matching session");
+        assert_eq!(found.id, "blirp-rt");
+        assert_eq!(found.origin, SessionOrigin::Blirp);
+        assert_eq!(found.engine_kind, crate::model::EngineKind::Runtime);
+    }
+
+    #[test]
+    fn unlinked_blirp_sessions_matches_provider_id() {
+        let (_d, store) = temp_store();
+
+        let mut subagent = session("sub-unlinked", SessionOrigin::Blirp, None, 1000);
+        subagent.agent = "subagent:coder".into();
+        subagent.provider_id = Some("codex".into());
+        subagent.engine_kind = crate::model::EngineKind::Runtime;
+        store.insert_session(&subagent).unwrap();
+
+        let found = store
+            .unlinked_blirp_sessions("m", "codex", 900, 1100)
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["sub-unlinked"]
+        );
+    }
+
+    #[test]
+    fn external_codex_candidates_filters_correctly() {
+        let (_d, store) = temp_store();
+
+        let mut ext_root = session("ext-root", SessionOrigin::External, Some("a1"), 1000);
+        ext_root.agent = "codex".into();
+        ext_root.transcript_path = Some("/tmp/root.jsonl".into());
+        store.insert_session(&ext_root).unwrap();
+
+        let mut ext_child = session("ext-child", SessionOrigin::External, Some("a2"), 1001);
+        ext_child.agent = "codex".into();
+        ext_child.parent_session_id = Some("ext-root".into());
+        ext_child.transcript_path = Some("/tmp/child.jsonl".into());
+        store.insert_session(&ext_child).unwrap();
+
+        let mut blirp_codex = session("blirp-codex", SessionOrigin::Blirp, Some("a3"), 1002);
+        blirp_codex.agent = "codex".into();
+        blirp_codex.transcript_path = Some("/tmp/blirp.jsonl".into());
+        store.insert_session(&blirp_codex).unwrap();
+
+        let mut ext_claude = session("ext-claude", SessionOrigin::External, Some("a4"), 1003);
+        ext_claude.agent = "claude".into();
+        ext_claude.transcript_path = Some("/tmp/claude.jsonl".into());
+        store.insert_session(&ext_claude).unwrap();
+
+        let mut ext_no_path = session("ext-no-path", SessionOrigin::External, Some("a5"), 1004);
+        ext_no_path.agent = "codex".into();
+        ext_no_path.transcript_path = None;
+        store.insert_session(&ext_no_path).unwrap();
+
+        let mut other_machine = session("other-m", SessionOrigin::External, Some("a6"), 1005);
+        other_machine.machine_id = "m2".into();
+        other_machine.agent = "codex".into();
+        other_machine.transcript_path = Some("/tmp/other.jsonl".into());
+        store.insert_session(&other_machine).unwrap();
+
+        let mut ids: Vec<String> = store
+            .external_codex_candidates("m")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["ext-child", "ext-root"]);
     }
 }

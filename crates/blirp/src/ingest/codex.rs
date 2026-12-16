@@ -72,6 +72,21 @@ struct State {
     /// context window: the next crossing is a new signal.
     #[serde(default)]
     near_full: bool,
+    /// Session-level metadata from `session_meta` / `turn_context`, kept
+    /// across incremental cursor passes so a header-only Pass 1 (or an
+    /// excluded `BLIRP_HOME` Pass 1) never drops `cwd` on Pass 2+.
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    git_remote: Option<String>,
+    /// True when line 0 `session_meta.payload.originator == "blirp"` (a
+    /// rollout written by blirp's own `codex app-server` runtime: harness
+    /// turns, subagents, suggestions, or compactions). Never ingested as an
+    /// external session.
+    #[serde(default)]
+    blirp_owned: bool,
 }
 
 /// Share of the context window (`token_count.info.model_context_window`)
@@ -234,6 +249,42 @@ struct Subagent {
     copied: Option<u64>,
     /// A fork whose copy could not be confirmed (left alone).
     unconfirmed: bool,
+}
+
+/// Ends a single-line rollout probe early (see [`is_blirp_originated`]).
+#[derive(Debug)]
+struct Done;
+
+impl std::fmt::Display for Done {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("probe done")
+    }
+}
+
+impl std::error::Error for Done {}
+
+/// Whether the rollout at `path` (plain JSONL or `.jsonl.zst`) was
+/// originated by blirp's own `codex app-server` runtime
+/// (`session_meta.payload.originator == "blirp"` on line 0).
+pub(crate) fn is_blirp_originated(path: &Path) -> Result<bool> {
+    let compressed = path.extension().is_some_and(|e| e == "zst");
+    let mut lines = Lines::open(path, &FilePos::default(), compressed)?;
+    let mut found = false;
+    let res = lines.for_each(|ix, raw| {
+        if ix == 0 {
+            let v: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+            if v.get("type").and_then(Value::as_str) == Some("session_meta")
+                && v.pointer("/payload/originator").and_then(Value::as_str) == Some("blirp")
+            {
+                found = true;
+            }
+        }
+        Err(Done.into())
+    });
+    match res {
+        Err(e) if !e.is::<Done>() => Err(e),
+        _ => Ok(found),
+    }
 }
 
 /// Read the head of a rollout: `None` unless it is a subagent's.
@@ -477,6 +528,9 @@ impl Adapter for Codex {
         if lines.reset {
             st = State::default();
         }
+        if st.blirp_owned {
+            return Cursor::from_state(&st);
+        }
         let mut launch = Launches::resume(st.launch.take(), st.pos.line);
         // A subagent of a scripted run goes with it. Judged when its own
         // `session_meta` is read, then again only while the parent is still
@@ -494,12 +548,22 @@ impl Adapter for Codex {
         );
         let mut meta = SessionMeta {
             transcript_path: Some(src.path.display().to_string()),
+            cwd: st.cwd.clone(),
+            branch: st.branch.clone(),
+            git_remote: st.git_remote.clone(),
             ..SessionMeta::default()
         };
         meta.parent.clone_from(&st.parent);
         meta.title.clone_from(&st.title);
         let mut reported = false;
+        if meta.cwd.is_some() {
+            let initial_asid = st.asid.clone().unwrap_or_else(|| fallback.clone());
+            super::report_cwd(sink, &initial_asid, &meta, &mut reported);
+        }
         lines.for_each(|ix, raw| {
+            if st.blirp_owned {
+                return Ok(());
+            }
             let v: Value = match serde_json::from_slice(raw) {
                 Ok(v) => v,
                 Err(e) => {
@@ -516,6 +580,10 @@ impl Adapter for Codex {
                 .and_then(Value::as_str);
             let before = launch.is_headless();
             if ty == "session_meta" && st.asid.is_none() {
+                if p.get("originator").and_then(Value::as_str) == Some("blirp") {
+                    st.blirp_owned = true;
+                    return Ok(());
+                }
                 // The session's own (first) `session_meta`.
                 st.asid = id.map(str::to_string);
                 st.own_meta(p, ts);
@@ -561,16 +629,19 @@ impl Adapter for Codex {
                     }
                     if let Some(c) = p.get("cwd").and_then(Value::as_str) {
                         meta.cwd = Some(c.to_string());
+                        st.cwd = Some(c.to_string());
                     }
                     let git = p.get("git");
                     if let Some(b) = git.and_then(|g| g.get("branch")).and_then(Value::as_str) {
                         meta.branch = Some(b.to_string());
+                        st.branch = Some(b.to_string());
                     }
                     if let Some(u) = git
                         .and_then(|g| g.get("repository_url"))
                         .and_then(Value::as_str)
                     {
                         meta.git_remote = Some(u.to_string());
+                        st.git_remote = Some(u.to_string());
                     }
                     let asid = st.asid.clone().unwrap_or_else(|| fallback.clone());
                     super::report_cwd(sink, &asid, &meta, &mut reported);
@@ -583,6 +654,7 @@ impl Adapter for Codex {
                         && let Some(c) = p.get("cwd").and_then(Value::as_str)
                     {
                         meta.cwd = Some(c.to_string());
+                        st.cwd = Some(c.to_string());
                         let asid = st.asid.clone().unwrap_or_else(|| fallback.clone());
                         super::report_cwd(sink, &asid, &meta, &mut reported);
                     }
@@ -634,6 +706,9 @@ impl Adapter for Codex {
             response_item(p, ts, &mut e, &mut st, &mut meta)
         })?;
         st.pos = lines.pos().clone();
+        if st.blirp_owned {
+            return Cursor::from_state(&st);
+        }
         let asid = st.asid.clone().unwrap_or(fallback);
         if let Some(t) = st.usage {
             meta.tokens_in = Some(t.input);
@@ -782,5 +857,31 @@ mod tests {
             .as_deref(),
             Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
         );
+    }
+
+    #[test]
+    fn is_blirp_originated_detects_plain_zst_and_non_blirp_rollouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let blirp_line =
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s1\",\"originator\":\"blirp\"}}\n";
+        let plain = dir.path().join("rollout-blirp.jsonl");
+        std::fs::write(&plain, blirp_line).expect("write plain");
+        assert!(is_blirp_originated(&plain).expect("plain probe"));
+
+        let zst_path = dir.path().join("rollout-blirp.jsonl.zst");
+        let compressed = zstd::stream::encode_all(blirp_line.as_bytes(), 1).expect("zstd encode");
+        std::fs::write(&zst_path, compressed).expect("write zst");
+        assert!(is_blirp_originated(&zst_path).expect("zst probe"));
+
+        let cli_line = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s2\",\"originator\":\"codex_cli_rs\"}}\n";
+        let cli_path = dir.path().join("rollout-cli.jsonl");
+        std::fs::write(&cli_path, cli_line).expect("write cli");
+        assert!(!is_blirp_originated(&cli_path).expect("cli probe"));
+
+        let missing_line = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s3\"}}\n";
+        let missing_path = dir.path().join("rollout-missing.jsonl");
+        std::fs::write(&missing_path, missing_line).expect("write missing");
+        assert!(!is_blirp_originated(&missing_path).expect("missing probe"));
     }
 }

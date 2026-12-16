@@ -68,6 +68,8 @@ pub struct Engine {
     retired: AtomicBool,
     /// `remove_headless` ran (or had run before).
     headless_removed: AtomicBool,
+    /// `remove_blirp_codex_duplicates` ran (or had run before).
+    blirp_codex_removed: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -99,6 +101,7 @@ impl Engine {
             known: Mutex::new(HashMap::new()),
             retired: AtomicBool::new(false),
             headless_removed: AtomicBool::new(false),
+            blirp_codex_removed: AtomicBool::new(false),
         }
     }
 
@@ -141,6 +144,7 @@ impl Engine {
     /// Run `work`; adapters run in parallel, sources within one sequentially.
     pub fn run(&self, work: &Work) -> HashMap<&'static str, PassStats> {
         self.remove_headless();
+        self.remove_blirp_codex_duplicates();
         self.repair_codex_subagents();
         self.retire_non_projects();
         let mut ids: Vec<usize> = work.full.iter().chain(work.paths.keys()).copied().collect();
@@ -464,6 +468,86 @@ impl Engine {
                 }
             }
             Err(e) => tracing::warn!(error = %e, "removing ingested scripted runs failed"),
+        }
+    }
+
+    /// One-time cleanup of external Codex sessions whose rollout was
+    /// originated by blirp's own `codex app-server` runtime
+    /// (`session_meta.payload.originator == "blirp"`). Runs at the start of an
+    /// ingest pass, and on a node only once a pull reached the hub's head, as
+    /// [`Engine::remove_headless`].
+    pub fn remove_blirp_codex_duplicates(&self) {
+        const KEY: &str = "ingest.cleanup.blirp_codex_v1";
+        if self.blirp_codex_removed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(role) = self.role() else { return };
+        if role == MachineRole::Node && !self.store.pulled_to_head() {
+            return;
+        }
+        match self.store.get_setting(KEY) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                self.blirp_codex_removed.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading blirp codex cleanup state failed");
+                return;
+            }
+        }
+        let candidates = match self.store.external_codex_candidates(&self.machine.id) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing sessions for the blirp codex cleanup failed");
+                return;
+            }
+        };
+        let mut ids = Vec::new();
+        for s in candidates {
+            if self.stopping() {
+                return;
+            }
+            let Some(path) = &s.transcript_path else {
+                continue;
+            };
+            match super::codex::is_blirp_originated(Path::new(path)) {
+                Ok(true) => ids.push(s.id),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(session = %s.id, error = %e, "transcript not readable; kept")
+                }
+            }
+        }
+        let res = self
+            .store
+            .remove_headless_sessions(&self.machine.id, &ids)
+            .and_then(|out| {
+                self.store.set_setting(KEY, &json!(blirp_core::now_ms()))?;
+                Ok(out)
+            });
+        match res {
+            Ok(out) => {
+                self.blirp_codex_removed.store(true, Ordering::Relaxed);
+                if !out.sessions.is_empty() {
+                    tracing::info!(
+                        sessions = out.sessions.len(),
+                        records = out.records,
+                        records_kept = out.records_kept,
+                        projects = out.projects.len(),
+                        "removed duplicate external codex sessions originated by blirp"
+                    );
+                }
+                for id in out.sessions {
+                    self.notifier.deleted(id);
+                }
+                for p in &out.projects {
+                    self.notifier.project(p);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "removing blirp-originated codex duplicates failed")
+            }
         }
     }
 

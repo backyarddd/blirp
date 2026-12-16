@@ -1260,6 +1260,653 @@ fn codex_rollouts_in_scratch_folders_create_no_project() {
 }
 
 #[test]
+fn codex_blirp_originated_rollout_is_skipped_across_incremental_passes() {
+    use blirp_core::store::SessionFilter;
+
+    let h = H::new();
+    let sid1 = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b01";
+    let text1 = h
+        .fill(&fixture("codex/rollout.jsonl"))
+        .replace(CODEX_SID, sid1)
+        .replace(r#""originator":"codex_cli_rs""#, r#""originator":"blirp""#);
+    assert!(text1.contains(r#""originator":"blirp""#));
+    let path1 = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-00-00-{sid1}.jsonl"),
+        text1.as_bytes(),
+    );
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", sid1)
+            .unwrap()
+            .is_none(),
+        "blirp-originated rollout must be skipped on Pass 1"
+    );
+
+    // Append another user + assistant turn; Pass 2+ must stay skipped.
+    let turn2 = concat!(
+        r#"{"timestamp":"2026-01-02T09:05:00.000Z","ordinal":13,"type":"turn_context","payload":{"turn_id":"t2","model":"gpt-5-codex"}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-02T09:05:01.000Z","ordinal":14,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Follow-up prompt"}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-02T09:05:02.000Z","ordinal":15,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Follow-up answer"}]}}"#,
+        "\n"
+    );
+    append(&path1, turn2.as_bytes());
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", sid1)
+            .unwrap()
+            .is_none(),
+        "blirp-originated rollout must stay skipped on Pass 2"
+    );
+
+    // 2-pass rollout where Pass 1 only has line 0 session_meta + turn_context
+    // in BLIRP_HOME/cache/suggest-scratch, and Pass 2 appends an assistant reply.
+    let sid2 = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b02";
+    let scratch = h.root.join("blirp").join("cache").join("suggest-scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let header_only = head_lines(
+        &fixture_in("codex/rollout.jsonl", &scratch)
+            .replace(CODEX_SID, sid2)
+            .replace(r#""originator":"codex_cli_rs""#, r#""originator":"blirp""#),
+        2,
+    );
+    let path2 = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-10-00-{sid2}.jsonl"),
+        header_only.as_bytes(),
+    );
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", sid2)
+            .unwrap()
+            .is_none()
+    );
+
+    let reply = r#"{"timestamp":"2026-01-02T09:10:02.000Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Suggested prompt"}]}}"#;
+    append(&path2, format!("{reply}\n").as_bytes());
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", sid2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.store
+            .list_sessions(&SessionFilter {
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .is_empty(),
+        "no session should be created in Chats or anywhere else"
+    );
+}
+
+#[test]
+fn codex_incremental_pass_preserves_cwd_and_blirp_home_exclusion() {
+    use blirp_core::model::ProjectPath;
+    use blirp_core::store::Change;
+
+    let h = H::new();
+    let machine = h.store.machine_id().unwrap().unwrap();
+
+    // Case A: project rollout starts header-only (session_meta + turn_context,
+    // zero user/assistant events), then appends messages on Pass 2.
+    let proj_sid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4c01";
+    let full_proj = h
+        .fill(&fixture("codex/rollout.jsonl"))
+        .replace(CODEX_SID, proj_sid)
+        .replace(
+            r#""source":"cli""#,
+            r#""source":"cli","git":{"branch":"feat/codex-cwd","repository_url":"https://example.com/org/proj.git"}"#,
+        );
+    assert!(full_proj.contains(r#""repository_url":"https://example.com/org/proj.git""#));
+    let header = head_lines(&full_proj, 2);
+    let path_proj = dunce::canonicalize(h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-00-00-{proj_sid}.jsonl"),
+        header.as_bytes(),
+    ))
+    .unwrap();
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", proj_sid)
+            .unwrap()
+            .is_none(),
+        "header-only Pass 1 creates no session yet"
+    );
+    let cursor_p1 = h
+        .store
+        .get_cursor("codex", &path_proj.display().to_string())
+        .unwrap()
+        .expect("Pass 1 should store cursor with header metadata");
+    assert_eq!(cursor_p1["state"]["branch"], "feat/codex-cwd");
+    assert_eq!(
+        cursor_p1["state"]["git_remote"],
+        "https://example.com/org/proj.git"
+    );
+
+    let messages = concat!(
+        r#"{"timestamp":"2026-01-02T09:00:01.000Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the build"}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-01-02T09:00:02.000Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Build is green."}]}}"#,
+        "\n"
+    );
+    append(&path_proj, messages.as_bytes());
+    h.pass();
+    let s = h.session("codex", proj_sid);
+    assert_eq!(Path::new(&s.cwd), h.cwd);
+    assert_eq!(s.branch.as_deref(), Some("feat/codex-cwd"));
+    assert_eq!(
+        h.store
+            .find_project_for_path(&machine, &h.cwd, None)
+            .unwrap()
+            .map(|p| p.id),
+        Some(s.project_id.clone())
+    );
+    let cursor_p2 = h
+        .store
+        .get_cursor("codex", &path_proj.display().to_string())
+        .unwrap()
+        .expect("Pass 2 should keep cursor metadata");
+    assert_eq!(cursor_p2["state"]["branch"], "feat/codex-cwd");
+    assert_eq!(
+        cursor_p2["state"]["git_remote"],
+        "https://example.com/org/proj.git"
+    );
+    let proj = h.store.get_project(&s.project_id).unwrap().unwrap();
+    assert!(!proj.chats, "must be filed under project, not Chats");
+    assert_eq!(proj.name, "proj");
+    assert_ne!(
+        Some(s.project_id.as_str()),
+        h.store.home_project_id().unwrap().as_deref()
+    );
+
+    // Also verify git_remote carried across Pass 1 -> Pass 2 resolves a gone
+    // worktree rollout back to the project by remote instead of Chats.
+    h.store
+        .apply(Change::ProjectPath(ProjectPath {
+            project_id: s.project_id.clone(),
+            machine_id: machine.clone(),
+            path: h.cwd.display().to_string(),
+            git_remote: Some("example.com/org/proj".into()),
+        }))
+        .unwrap();
+    let wt_sid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4c03";
+    let gone_wt = h.home.join(".codex").join("worktrees").join("gone-wt");
+    assert!(!gone_wt.exists());
+    let wt_header = head_lines(
+        &fixture_in("codex/rollout.jsonl", &gone_wt)
+            .replace(CODEX_SID, wt_sid)
+            .replace(
+                r#""source":"cli""#,
+                r#""source":"cli","git":{"branch":"feat/gone-wt","repository_url":"https://example.com/org/proj.git"}"#,
+            ),
+        2,
+    );
+    let path_wt = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-00-30-{wt_sid}.jsonl"),
+        wt_header.as_bytes(),
+    );
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", wt_sid)
+            .unwrap()
+            .is_none()
+    );
+    append(&path_wt, messages.as_bytes());
+    h.pass();
+    let s_wt = h.session("codex", wt_sid);
+    assert_eq!(
+        s_wt.project_id, s.project_id,
+        "git_remote preserved across Pass 1 -> Pass 2 must resolve gone worktree to project"
+    );
+    assert_eq!(s_wt.branch.as_deref(), Some("feat/gone-wt"));
+
+    // Case B: BLIRP_HOME excluded rollout (non-blirp originator) gets a user
+    // turn on Pass 1 (excluded), then appends an assistant reply on Pass 2
+    // without another session_meta. Must stay excluded and never leak to Chats.
+    let excl_sid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4c02";
+    let scratch = h.root.join("blirp").join("cache").join("suggest-scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let excl_pass1 = format!(
+        "{}{}\n",
+        head_lines(
+            &fixture_in("codex/rollout.jsonl", &scratch).replace(CODEX_SID, excl_sid),
+            2
+        ),
+        r#"{"timestamp":"2026-01-02T09:01:01.000Z","ordinal":12,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Suggest next step"}]}}"#
+    );
+    let path_excl = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-01-00-{excl_sid}.jsonl"),
+        excl_pass1.as_bytes(),
+    );
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", excl_sid)
+            .unwrap()
+            .is_none(),
+        "BLIRP_HOME rollout must be excluded on Pass 1"
+    );
+
+    let excl_pass2 = r#"{"timestamp":"2026-01-02T09:01:02.000Z","ordinal":13,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Here is a suggestion."}]}}"#;
+    append(&path_excl, format!("{excl_pass2}\n").as_bytes());
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", excl_sid)
+            .unwrap()
+            .is_none(),
+        "BLIRP_HOME rollout must remain excluded on Pass 2 (not leaked to Chats)"
+    );
+}
+
+#[test]
+fn codex_harness_subagent_and_switched_provider_dedupe() {
+    use blirp_core::model::EngineKind;
+    use blirp_core::store::SessionFilter;
+
+    let h = H::new();
+    let machine = h.store.machine_id().unwrap().unwrap();
+    let project = h
+        .store
+        .resolve_project(&machine, "test-box", &h.cwd)
+        .unwrap()
+        .project;
+    let sub_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4d01";
+    let switched_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4d02";
+
+    let mk_runtime = |id: &str, agent: &str, asid: &str| Session {
+        id: id.into(),
+        project_id: project.id.clone(),
+        machine_id: machine.clone(),
+        agent: agent.into(),
+        agent_session_id: Some(asid.into()),
+        origin: SessionOrigin::Blirp,
+        cwd: h.cwd.display().to_string(),
+        title: None,
+        status: SessionStatus::Working,
+        branch: None,
+        worktree: None,
+        transcript_path: None,
+        started_at: 1_767_344_390_000,
+        ended_at: None,
+        last_activity_at: 1_767_344_390_000,
+        exit_code: None,
+        summary: None,
+        distilled_through_seq: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0.0,
+        parent_session_id: None,
+        stopped_by_user: false,
+        title_updated_at: 0,
+        project_updated_at: 0,
+        compacted_at: None,
+        context_near_full_at: None,
+        engine_kind: EngineKind::Runtime,
+        provider_id: Some("codex".into()),
+        model_id: None,
+        effort: None,
+        permission_mode: None,
+        context_used: 0,
+        context_limit: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        spawned_by_tool_call_id: None,
+        agent_type: None,
+        code_mode: false,
+    };
+
+    h.store
+        .insert_session(&mk_runtime("sub-rt", "subagent:coder", sub_asid))
+        .unwrap();
+    h.store
+        .insert_session(&mk_runtime("switched-rt", "antigravity", switched_asid))
+        .unwrap();
+
+    for (i, asid) in [sub_asid, switched_asid].iter().enumerate() {
+        let text = h
+            .fill(&fixture("codex/rollout.jsonl"))
+            .replace(CODEX_SID, asid);
+        h.put(
+            &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-00-0{i}-{asid}.jsonl"),
+            text.as_bytes(),
+        );
+    }
+
+    h.pass();
+
+    let all = h
+        .store
+        .list_sessions(&SessionFilter {
+            limit: 100,
+            ..Default::default()
+        })
+        .unwrap()
+        .items;
+    assert_eq!(
+        all.len(),
+        2,
+        "must not create duplicate external codex rows"
+    );
+    let mut ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["sub-rt", "switched-rt"]);
+}
+
+#[test]
+fn codex_blirp_duplicate_cleanup_removes_only_blirp_originated_external_rows() {
+    use blirp_core::model::{Record, RecordKind, RecordStatus};
+    use blirp_core::store::Change;
+
+    let h = H::new();
+    let machine = h.store.machine_id().unwrap().unwrap();
+    let chats = h
+        .store
+        .resolve_project_with(
+            &machine,
+            "test-box",
+            &h.home,
+            &NonProjectDirs::auto(Some(h.home.clone()), Vec::new()),
+        )
+        .unwrap()
+        .project;
+    let proj = h
+        .store
+        .resolve_project_with(&machine, "test-box", &h.cwd, &NonProjectDirs::default())
+        .unwrap()
+        .project;
+    let dup_proj_dir = h.root.join("work").join("dup-only");
+    std::fs::create_dir_all(&dup_proj_dir).unwrap();
+    std::fs::write(dup_proj_dir.join("package.json"), "{}").unwrap();
+    let dup_proj_dir = dunce::canonicalize(dup_proj_dir).unwrap();
+    let dup_proj = h
+        .store
+        .resolve_project_with(
+            &machine,
+            "test-box",
+            &dup_proj_dir,
+            &NonProjectDirs::default(),
+        )
+        .unwrap()
+        .project;
+
+    let scratch = h.root.join("blirp").join("cache").join("suggest-scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let blirp_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e01";
+    let ext_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e02";
+    let blirp_proj_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e03";
+
+    let blirp_rollout = dunce::canonicalize(
+        h.put(
+            &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-00-00-{blirp_asid}.jsonl"),
+            fixture_in("codex/rollout.jsonl", &scratch)
+                .replace(CODEX_SID, blirp_asid)
+                .replace(r#""originator":"codex_cli_rs""#, r#""originator":"blirp""#)
+                .as_bytes(),
+        ),
+    )
+    .unwrap();
+    let ext_rollout = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-01-00-{ext_asid}.jsonl"),
+        h.fill(&fixture("codex/rollout.jsonl"))
+            .replace(CODEX_SID, ext_asid)
+            .as_bytes(),
+    );
+    let blirp_proj_rollout = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-02-00-{blirp_proj_asid}.jsonl"),
+        fixture_in("codex/rollout.jsonl", &dup_proj_dir)
+            .replace(CODEX_SID, blirp_proj_asid)
+            .replace(r#""originator":"codex_cli_rs""#, r#""originator":"blirp""#)
+            .as_bytes(),
+    );
+
+    let insert_ext = |id: &str, pid: &str, asid: &str, cwd: &Path, path: &Path| {
+        h.store
+            .insert_session(&Session {
+                id: id.into(),
+                project_id: pid.into(),
+                machine_id: machine.clone(),
+                agent: "codex".into(),
+                agent_session_id: Some(asid.into()),
+                origin: SessionOrigin::External,
+                cwd: cwd.display().to_string(),
+                title: None,
+                status: SessionStatus::Completed,
+                branch: None,
+                worktree: None,
+                transcript_path: Some(path.display().to_string()),
+                started_at: 1_000,
+                ended_at: Some(2_000),
+                last_activity_at: 2_000,
+                exit_code: None,
+                summary: None,
+                distilled_through_seq: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                cost_usd: 0.0,
+                parent_session_id: None,
+                stopped_by_user: false,
+                title_updated_at: 0,
+                project_updated_at: 0,
+                compacted_at: None,
+                context_near_full_at: None,
+                engine_kind: blirp_core::model::EngineKind::Pty,
+                provider_id: None,
+                model_id: None,
+                effort: None,
+                permission_mode: None,
+                context_used: 0,
+                context_limit: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                spawned_by_tool_call_id: None,
+                agent_type: None,
+                code_mode: false,
+            })
+            .unwrap();
+    };
+
+    insert_ext("blirp-dup", &chats.id, blirp_asid, &h.home, &blirp_rollout);
+    insert_ext("ext-codex", &proj.id, ext_asid, &h.cwd, &ext_rollout);
+    insert_ext(
+        "blirp-dup-proj",
+        &dup_proj.id,
+        blirp_proj_asid,
+        &dup_proj_dir,
+        &blirp_proj_rollout,
+    );
+    let blirp_key = blirp_rollout.display().to_string();
+    h.store
+        .ingest_tx(|tx| tx.set_cursor("codex", &blirp_key, &json!({"fp": "stale", "state": {}})))
+        .unwrap();
+    h.store
+        .apply(Change::Record(Record {
+            id: "r-blirp-dup".into(),
+            project_id: chats.id.clone(),
+            kind: RecordKind::Decision,
+            title: "distilled from duplicate".into(),
+            body: String::new(),
+            status: RecordStatus::Active,
+            pinned: false,
+            source_session_id: Some("blirp-dup".into()),
+            created_at: 1,
+            updated_at: 1,
+            updated_by: "distiller".into(),
+        }))
+        .unwrap();
+
+    h.engine.remove_blirp_codex_duplicates();
+
+    assert!(h.store.get_session("blirp-dup").unwrap().is_none());
+    assert!(h.store.get_session("blirp-dup-proj").unwrap().is_none());
+    assert!(
+        h.store.get_cursor("codex", &blirp_key).unwrap().is_none(),
+        "stale ingest cursor for removed blirp duplicate should be deleted"
+    );
+    assert!(
+        h.store.get_project(&dup_proj.id).unwrap().unwrap().deleted,
+        "untouched project containing only a blirp duplicate should be deleted"
+    );
+    assert!(
+        !h.store.get_project(&proj.id).unwrap().unwrap().deleted,
+        "project with real external codex session must remain live"
+    );
+    assert!(
+        h.store
+            .list_records(&chats.id, &Default::default())
+            .unwrap()
+            .is_empty(),
+        "distiller-only record from deleted duplicate should be removed"
+    );
+    assert!(h.store.get_session("ext-codex").unwrap().is_some());
+    assert!(
+        h.store
+            .get_setting("ingest.cleanup.blirp_codex_v1")
+            .unwrap()
+            .is_some()
+    );
+
+    // Subsequent ingest pass must not re-create the deleted blirp duplicates,
+    // and records a fresh cursor marked blirp_owned = true.
+    h.pass();
+    assert!(
+        h.store
+            .session_by_agent_id("codex", blirp_asid)
+            .unwrap()
+            .is_none(),
+        "deleted blirp-originated duplicate must not be re-ingested"
+    );
+    assert!(
+        h.store
+            .session_by_agent_id("codex", blirp_proj_asid)
+            .unwrap()
+            .is_none(),
+        "deleted blirp-originated project duplicate must not be re-ingested"
+    );
+    let fresh_cursor = h
+        .store
+        .get_cursor("codex", &blirp_key)
+        .unwrap()
+        .expect("ingest pass should write a fresh cursor for the skipped blirp rollout");
+    assert_eq!(fresh_cursor["state"]["blirp_owned"], json!(true));
+    assert!(h.store.get_session("ext-codex").unwrap().is_some());
+}
+
+#[test]
+fn codex_blirp_duplicate_cleanup_waits_for_node_pull_to_head() {
+    let h = H::new();
+    let machine_id = h.store.machine_id().unwrap().unwrap();
+    let mut m = h.store.get_machine(&machine_id).unwrap().unwrap();
+    m.role = MachineRole::Node;
+    h.store.upsert_machine(&m).unwrap();
+
+    let proj = h
+        .store
+        .resolve_project_with(&machine_id, "test-box", &h.cwd, &NonProjectDirs::default())
+        .unwrap()
+        .project;
+    let blirp_asid = "0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e09";
+    let blirp_rollout = h.put(
+        &format!(".codex/sessions/2026/01/02/rollout-2026-01-02T09-05-00-{blirp_asid}.jsonl"),
+        h.fill(&fixture("codex/rollout.jsonl"))
+            .replace(CODEX_SID, blirp_asid)
+            .replace(r#""originator":"codex_cli_rs""#, r#""originator":"blirp""#)
+            .as_bytes(),
+    );
+    h.store
+        .insert_session(&Session {
+            id: "blirp-node-dup".into(),
+            project_id: proj.id,
+            machine_id,
+            agent: "codex".into(),
+            agent_session_id: Some(blirp_asid.into()),
+            origin: SessionOrigin::External,
+            cwd: h.cwd.display().to_string(),
+            title: None,
+            status: SessionStatus::Completed,
+            branch: None,
+            worktree: None,
+            transcript_path: Some(blirp_rollout.display().to_string()),
+            started_at: 1_000,
+            ended_at: Some(2_000),
+            last_activity_at: 2_000,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: blirp_core::model::EngineKind::Pty,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        })
+        .unwrap();
+
+    assert!(!h.store.pulled_to_head());
+    h.engine.remove_blirp_codex_duplicates();
+    assert!(
+        h.store.get_session("blirp-node-dup").unwrap().is_some(),
+        "node must not run blirp codex cleanup before pulling to head"
+    );
+    assert!(
+        h.store
+            .get_setting("ingest.cleanup.blirp_codex_v1")
+            .unwrap()
+            .is_none(),
+        "cleanup setting must stay unset before node pulls to head"
+    );
+
+    h.store
+        .node_apply_pull(
+            "hub",
+            &HubPage {
+                own_seen: 0,
+                entries: Vec::new(),
+                up_to: 1,
+                more: false,
+            },
+        )
+        .unwrap();
+    assert!(h.store.pulled_to_head());
+
+    h.engine.remove_blirp_codex_duplicates();
+    assert!(
+        h.store.get_session("blirp-node-dup").unwrap().is_none(),
+        "node must remove blirp codex duplicate once pulled to head"
+    );
+    assert!(
+        h.store
+            .get_setting("ingest.cleanup.blirp_codex_v1")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn scratch_projects_from_before_are_retired_once_a_node_is_in_sync() {
     let h = H::new();
     let chat = h
