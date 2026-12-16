@@ -1350,7 +1350,7 @@ export type RiskLevel = "low" | "medium" | "high";
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "allow_project" | "deny";
 
-export type SwitchMode = "native_ir" | "same_runtime" | "handoff_bridge";
+export type SwitchMode = "initial" | "native_ir" | "same_runtime" | "handoff_bridge";
 
 export type StopReason = "end_turn" | "max_tokens" | "cancelled" | "error";
 

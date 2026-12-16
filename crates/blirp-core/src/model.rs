@@ -296,6 +296,7 @@ str_enum!(ApprovalDecision {
 });
 
 str_enum!(SwitchMode {
+    Initial = "initial",
     NativeIr = "native_ir",
     SameRuntime = "same_runtime",
     HandoffBridge = "handoff_bridge",

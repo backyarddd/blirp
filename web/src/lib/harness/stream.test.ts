@@ -3060,4 +3060,206 @@ describe('usage quota helpers', () => {
 
     store.dispose();
   });
+
+  it('increments fileActivityTick on live file_diff, tool_call_finished, turn_finished, and turn_rewound only (not snapshot replay)', async () => {
+    const sess = makeSession({ id: 'sess-file-activity' });
+    const { store, ws } = await openStore(sess);
+    expect(store.fileActivityTick).toBe(0);
+
+    // Snapshot replay containing all 4 event types must NOT bump fileActivityTick.
+    ws.receive({
+      type: 'snapshot',
+      session: sess,
+      last_seq: 4,
+      board: [],
+      pending_approvals: [],
+      queued_prompts: [],
+      subagent_ids: [],
+      loops: [],
+      background_shells: [],
+      capabilities: DEFAULT_CAPS,
+      events: [
+        seqEvent(1, 1000, {
+          type: 'file_diff',
+          turn_id: 't1',
+          call_id: 'c1',
+          path: 'img.png',
+          hunks: [],
+          checkpoint_id: 'cp-1',
+          lines_added: 1,
+          lines_removed: 0,
+        }),
+        seqEvent(2, 1001, {
+          type: 'tool_call_finished',
+          turn_id: 't1',
+          call_id: 'c1',
+          ok: true,
+          duration_ms: 10,
+          summary: 'wrote img.png',
+        }),
+        seqEvent(3, 1002, {
+          type: 'turn_finished',
+          turn_id: 't1',
+          stop_reason: 'end_turn',
+          duration_ms: 20,
+        }),
+        seqEvent(4, 1003, {
+          type: 'turn_rewound',
+          target_turn_seq: 1,
+          restored_files: ['img.png'],
+          removed_turns: 0,
+        }),
+      ],
+    });
+    expect(store.fileActivityTick).toBe(0);
+
+    // Non-file-activity live event must not increment fileActivityTick.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(5, 2000, {
+        type: 'text_delta',
+        turn_id: 't2',
+        text: 'working on image',
+      }),
+    });
+    expect(store.fileActivityTick).toBe(0);
+
+    // Live file_diff -> 1
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(6, 2001, {
+        type: 'file_diff',
+        turn_id: 't2',
+        call_id: 'c2',
+        path: 'img.png',
+        hunks: [],
+        checkpoint_id: 'cp-2',
+        lines_added: 2,
+        lines_removed: 1,
+      }),
+    });
+    expect(store.fileActivityTick).toBe(1);
+
+    // Live tool_call_finished -> 2
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(7, 2002, {
+        type: 'tool_call_finished',
+        turn_id: 't2',
+        call_id: 'c2',
+        ok: true,
+        duration_ms: 12,
+        summary: 'updated img.png',
+      }),
+    });
+    expect(store.fileActivityTick).toBe(2);
+
+    // Live turn_finished -> 3
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(8, 2003, {
+        type: 'turn_finished',
+        turn_id: 't2',
+        stop_reason: 'end_turn',
+        duration_ms: 30,
+      }),
+    });
+    expect(store.fileActivityTick).toBe(3);
+
+    // Live turn_rewound -> 4
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(9, 2004, {
+        type: 'turn_rewound',
+        target_turn_seq: 1,
+        restored_files: ['img.png'],
+        removed_turns: 1,
+      }),
+    });
+    expect(store.fileActivityTick).toBe(4);
+
+    store.dispose();
+  });
+
+  it('hides model_switch divider for initial or empty-session switches while showing it after conversation', async () => {
+    const { store, ws } = await openStore(makeSession({ id: 'sess-model-switch' }));
+
+    // 1. Initial selection on empty session updates metadata and audit log, but adds no model_switch item.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(1, 1000, {
+        type: 'model_switched',
+        from_provider: 'codex',
+        from_model: 'gpt-5',
+        to_provider: 'anthropic',
+        to_model: 'claude-sonnet-4',
+        mode: 'initial',
+        to_context_limit: 200_000,
+      }),
+    });
+    expect(store.providerId).toBe('anthropic');
+    expect(store.modelId).toBe('claude-sonnet-4');
+    expect(store.contextLimit).toBe(200_000);
+    expect(store.items.filter((it) => it.kind === 'model_switch')).toHaveLength(0);
+    expect(store.auditLog[0]).toMatchObject({
+      kind: 'model',
+      detail: 'codex/gpt-5 -> anthropic/claude-sonnet-4 (initial selection)',
+    });
+
+    // 2. Non-initial switch before any conversation entries also skips adding a divider item.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(2, 1100, {
+        type: 'model_switched',
+        from_provider: 'anthropic',
+        from_model: 'claude-sonnet-4',
+        to_provider: 'openai',
+        to_model: 'gpt-5.4',
+        mode: 'handoff_bridge',
+        to_context_limit: 400_000,
+      }),
+    });
+    expect(store.providerId).toBe('openai');
+    expect(store.modelId).toBe('gpt-5.4');
+    expect(store.contextLimit).toBe(400_000);
+    expect(store.items.filter((it) => it.kind === 'model_switch')).toHaveLength(0);
+
+    // 3. After a user_message, a handoff_bridge switch DOES add a model_switch item.
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(3, 1200, {
+        type: 'user_message',
+        turn_id: 't1',
+        turn_seq: 1,
+        text: 'hello',
+        attachments: [],
+        source: 'user',
+      }),
+    });
+    ws.receive({
+      type: 'event',
+      entry: seqEvent(4, 1300, {
+        type: 'model_switched',
+        from_provider: 'openai',
+        from_model: 'gpt-5.4',
+        to_provider: 'anthropic',
+        to_model: 'claude-opus-4',
+        mode: 'handoff_bridge',
+        to_context_limit: 1_000_000,
+      }),
+    });
+    expect(store.providerId).toBe('anthropic');
+    expect(store.modelId).toBe('claude-opus-4');
+    expect(store.contextLimit).toBe(1_000_000);
+    const switches = store.items.filter((it) => it.kind === 'model_switch');
+    expect(switches).toHaveLength(1);
+    expect(switches[0]).toMatchObject({
+      kind: 'model_switch',
+      fromModel: 'gpt-5.4',
+      toModel: 'claude-opus-4',
+      mode: 'handoff_bridge',
+    });
+
+    store.dispose();
+  });
 });

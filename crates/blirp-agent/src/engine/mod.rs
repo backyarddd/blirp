@@ -2841,6 +2841,9 @@ impl HarnessManager {
 
     /// Switch provider/model mid-session (`SwitchCoordinator`).
     ///
+    /// - Fresh sessions with no conversation history use `SwitchMode::Initial`
+    ///   without generating a handoff summary (preserving any explicit
+    ///   pre-existing `pending_handoff`, such as from a forked session).
     /// - Native -> Native uses seamless `SwitchMode::NativeIr` (replaying the
     ///   canonical IR with provider-aware projection).
     /// - Crossing Native <-> Runtime or Runtime <-> Runtime uses
@@ -2870,7 +2873,35 @@ impl HarnessManager {
             (st.provider_id.clone(), st.model_id.clone(), st.engine_kind)
         };
 
-        let mode = if from_engine == EngineKind::Native && target_engine == EngineKind::Native {
+        let has_history = {
+            let st = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.running_turn
+                || st.external_session_id.is_some()
+                || st.snapshot_events.iter().any(|e| {
+                    matches!(
+                        e.event,
+                        HarnessEvent::UserMessage { .. }
+                            | HarnessEvent::TurnStarted { .. }
+                            | HarnessEvent::TextDelta { .. }
+                            | HarnessEvent::ToolCallStarted { .. }
+                            | HarnessEvent::TurnFinished { .. }
+                            | HarnessEvent::Compacted { .. }
+                    )
+                })
+        } || self
+            .store
+            .user_prompt_events(session_id, 1)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+            || self
+                .store
+                .recent_events(session_id, 20)
+                .map(|v| v.iter().any(|e| e.kind != EventKind::System))
+                .unwrap_or(false);
+
+        let mode = if !has_history {
+            SwitchMode::Initial
+        } else if from_engine == EngineKind::Native && target_engine == EngineKind::Native {
             SwitchMode::NativeIr
         } else if from_engine == EngineKind::Runtime
             && target_engine == EngineKind::Runtime
@@ -2894,11 +2925,19 @@ impl HarnessManager {
             st.engine_kind = target_engine;
             st.provider_id = to_provider.to_string();
             st.model_id = to_model.to_string();
-            if mode == SwitchMode::HandoffBridge {
-                st.external_session_id = None;
-                st.acp_code_mode_announced = None;
-                st.last_context_used = 0;
-                st.pending_handoff = handoff;
+            match mode {
+                SwitchMode::HandoffBridge => {
+                    st.external_session_id = None;
+                    st.acp_code_mode_announced = None;
+                    st.last_context_used = 0;
+                    st.pending_handoff = handoff;
+                }
+                SwitchMode::Initial => {
+                    st.external_session_id = None;
+                    st.acp_code_mode_announced = None;
+                    st.last_context_used = 0;
+                }
+                SwitchMode::NativeIr | SwitchMode::SameRuntime => {}
             }
         }
 
@@ -2910,7 +2949,7 @@ impl HarnessManager {
             s.engine_kind = target_engine;
             s.provider_id = Some(to_provider.to_string());
             s.model_id = Some(to_model.to_string());
-            if mode == SwitchMode::HandoffBridge {
+            if matches!(mode, SwitchMode::HandoffBridge | SwitchMode::Initial) {
                 s.agent_session_id = None;
             }
             if new_limit > 0 {
@@ -8167,7 +8206,7 @@ mod tests {
         let mode = mgr
             .switch_model(&session.id, "antigravity", "gemini-4-neon-high")
             .unwrap();
-        assert_eq!(mode, SwitchMode::HandoffBridge);
+        assert_eq!(mode, SwitchMode::Initial);
 
         let updated = store.get_session(&session.id).unwrap().unwrap();
         assert_eq!(updated.context_limit, 1_000_000);
@@ -8178,10 +8217,113 @@ mod tests {
             HarnessEvent::ModelSwitched {
                 ref to_provider,
                 ref to_model,
+                mode: SwitchMode::Initial,
                 to_context_limit: 1_000_000,
                 ..
             } if to_provider == "antigravity" && to_model == "gemini-4-neon-high"
         ));
+    }
+
+    #[tokio::test]
+    async fn switch_model_on_empty_session_skips_handoff_and_preserves_fork_handoff() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+
+        // 1. Fresh blank session -> SwitchMode::Initial and pending_handoff remains None.
+        let mut blank = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        blank.agent_session_id = Some("stale-agent-id".into());
+        store.insert_session(&blank).unwrap();
+        let live_blank = mgr.ensure_live_session(&blank.id).unwrap();
+        {
+            let mut st = live_blank.state.lock().unwrap();
+            st.external_session_id = None;
+            st.acp_code_mode_announced = Some(true);
+            st.last_context_used = 42;
+        }
+        let mode = mgr
+            .switch_model(&blank.id, "antigravity", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(mode, SwitchMode::Initial);
+        {
+            let st = live_blank.state.lock().unwrap();
+            assert_eq!(st.pending_handoff, None);
+            assert_eq!(st.external_session_id, None);
+            assert_eq!(st.acp_code_mode_announced, None);
+            assert_eq!(st.last_context_used, 0);
+            assert_eq!(st.provider_id, "antigravity");
+            assert_eq!(st.model_id, "gemini-4-neon-high");
+        }
+        let persisted_blank = store.get_session(&blank.id).unwrap().unwrap();
+        assert_eq!(persisted_blank.agent_session_id, None);
+
+        // 2. Fresh session with pre-existing pending_handoff (e.g. from fork) preserves it.
+        let fork = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&fork).unwrap();
+        let live_fork = mgr.ensure_live_session(&fork.id).unwrap();
+        {
+            let mut st = live_fork.state.lock().unwrap();
+            st.pending_handoff = Some("fork context".into());
+        }
+        let fork_mode = mgr
+            .switch_model(&fork.id, "antigravity", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(fork_mode, SwitchMode::Initial);
+        {
+            let st = live_fork.state.lock().unwrap();
+            assert_eq!(st.pending_handoff.as_deref(), Some("fork context"));
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_model_after_turn_uses_handoff_bridge() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        live.emit(HarnessEvent::UserMessage {
+            turn_id: "turn-1".into(),
+            turn_seq: Some(1),
+            text: "hello world".into(),
+            attachments: Vec::new(),
+            source: PromptSource::User,
+        });
+
+        let mode = mgr
+            .switch_model(&session.id, "antigravity", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(mode, SwitchMode::HandoffBridge);
+        let st = live.state.lock().unwrap();
+        assert!(st.pending_handoff.is_some());
+    }
+
+    #[tokio::test]
+    async fn switch_model_on_empty_worktree_session_with_system_event_uses_initial() {
+        let (_dir, _paths, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+
+        let seq = store.next_event_seq(&session.id).unwrap();
+        store
+            .insert_event(Event {
+                session_id: session.id.clone(),
+                seq,
+                ts: blirp_core::now_ms(),
+                kind: EventKind::System,
+                text: "Worktree setup script completed".into(),
+                meta: None,
+            })
+            .unwrap();
+
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        let mode = mgr
+            .switch_model(&session.id, "antigravity", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(mode, SwitchMode::Initial);
+        let st = live.state.lock().unwrap();
+        assert_eq!(st.pending_handoff, None);
     }
 
     #[tokio::test]

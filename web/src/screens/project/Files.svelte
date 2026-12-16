@@ -6,8 +6,9 @@
   import FileIcon from '@lucide/svelte/icons/file';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Copy from '@lucide/svelte/icons/copy';
-  import { api, errorMessage } from '../../lib/api/client';
+  import { ApiError, api, errorMessage } from '../../lib/api/client';
   import type { FileEntry, ProjectSummary } from '../../lib/api/types.gen';
+  import { app } from '../../lib/app.svelte';
   import { highlightCode, langFromPath } from '../../lib/highlight';
   import { copyText } from '../../lib/manage';
   import { Resource } from '../../lib/resource.svelte';
@@ -64,6 +65,151 @@
   );
   $effect(() => {
     void content.load();
+  });
+
+  let silentBusy = false;
+
+  function sameEntries(a: readonly FileEntry[] | null | undefined, b: readonly FileEntry[]): boolean {
+    if (!a || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const ae = a[i];
+      const be = b[i];
+      if (!ae || !be || ae.path !== be.path || ae.name !== be.name || ae.kind !== be.kind || ae.size !== be.size) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function visibleExpandedDirs(): string[] {
+    const result: string[] = [''];
+    const queue: string[] = [''];
+    const seen = new Set<string>(['']);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const entries = dirs.get(current)?.entries;
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.kind === 'dir' && expanded.get(entry.path) === true && !seen.has(entry.path)) {
+          seen.add(entry.path);
+          result.push(entry.path);
+          queue.push(entry.path);
+        }
+      }
+    }
+    return result;
+  }
+
+  function pruneDirSubtree(missingPath: string): void {
+    const prefix = `${missingPath}/`;
+    for (const key of [...expanded.keys()]) {
+      if (key === missingPath || key.startsWith(prefix)) {
+        expanded.delete(key);
+      }
+    }
+    for (const key of [...dirs.keys()]) {
+      if (key === missingPath || key.startsWith(prefix)) {
+        dirs.delete(key);
+      }
+    }
+  }
+
+  async function silentRefresh(): Promise<void> {
+    if (silentBusy) return;
+    silentBusy = true;
+    const currentPid = pid;
+    const currentRoot = root;
+    const currentSelected = selected;
+    try {
+      if (currentSelected) {
+        try {
+          const fresh = await api.projects.fileContent(currentPid, currentSelected, { root: currentRoot });
+          if (pid === currentPid && root === currentRoot && selected === currentSelected) {
+            if (!content.data || content.data.content !== fresh.content || content.data.size !== fresh.size) {
+              content.data = fresh;
+              content.error = null;
+            }
+          }
+        } catch (e) {
+          if (
+            pid === currentPid &&
+            root === currentRoot &&
+            selected === currentSelected &&
+            e instanceof ApiError &&
+            (e.status === 404 || e.status === 413 || e.status === 415)
+          ) {
+            content.data = null;
+            content.error = errorMessage(e);
+          }
+        }
+      }
+
+      const openDirs = visibleExpandedDirs();
+      await Promise.allSettled(
+        openDirs.map(async (dirPath) => {
+          const listing = await api.projects.files(currentPid, dirPath, { root: currentRoot });
+          if (pid === currentPid && root === currentRoot) {
+            if (dirPath !== '' && expanded.get(dirPath) !== true) return;
+            const cur = dirs.get(dirPath);
+            if (!cur || !sameEntries(cur.entries, listing.entries) || cur.error !== null) {
+              dirs.set(dirPath, { entries: listing.entries, error: null });
+            }
+            const nextDirPaths = new Set(
+              listing.entries.filter((e) => e.kind === 'dir').map((e) => e.path),
+            );
+            const childPrefix = dirPath === '' ? '' : `${dirPath}/`;
+            for (const key of [...expanded.keys()]) {
+              if (!key || !key.startsWith(childPrefix)) continue;
+              const rest = key.slice(childPrefix.length);
+              if (rest && !rest.includes('/') && !nextDirPaths.has(key)) {
+                pruneDirSubtree(key);
+              }
+            }
+          }
+        }),
+      );
+    } catch {
+      // Ignore transient poll errors.
+    } finally {
+      silentBusy = false;
+    }
+  }
+
+  let lastFilesTick = untrack(() => app.filesTick);
+  $effect(() => {
+    const tick = app.filesTick;
+    if (tick === lastFilesTick) return;
+    lastFilesTick = tick;
+    untrack(() => {
+      void silentRefresh();
+    });
+  });
+
+  $effect(() => {
+    void pid;
+    void root;
+    const onFocus = (): void => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    }, 2500);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(interval);
+    };
   });
 
   const lines = $derived(content.data ? content.data.content.split('\n') : []);

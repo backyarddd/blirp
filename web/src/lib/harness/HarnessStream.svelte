@@ -1053,6 +1053,7 @@
                     sessionId={session.id}
                     path={att}
                     alt={attachmentAlt(u.attachments, attIdx)}
+                    refreshTick={stream.fileActivityTick}
                     onopen={(it) => onopenmedia?.(it)}
                   />
                 {/each}
@@ -1162,6 +1163,7 @@
                     path={mr.path}
                     alt={mr.alt}
                     hideIfMissing
+                    refreshTick={stream.fileActivityTick}
                     onopen={(it) => onopenmedia?.(it)}
                   />
                 {/each}
@@ -1454,7 +1456,7 @@
           <div class="divider mono small">
             <span class="line"></span>
             <span class="div-label">
-              Switched: {entry.item.fromModel} → {entry.item.toModel} ({entry.item.mode === 'handoff_bridge' ? 'handoff bridge' : entry.item.mode === 'same_runtime' ? 'in-place' : 'native IR'})
+              Switched: {entry.item.fromModel} → {entry.item.toModel} ({entry.item.mode === 'handoff_bridge' ? 'handoff bridge' : entry.item.mode === 'same_runtime' ? 'in-place' : entry.item.mode === 'initial' ? 'initial' : 'native IR'})
             </span>
             <span class="line"></span>
           </div>

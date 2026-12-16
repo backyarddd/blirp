@@ -97,45 +97,145 @@ export function extractMediaPaths(markdown: string): ExtractedMedia[] {
   return out;
 }
 
-const blobCache = new Map<string, Promise<string | null>>();
+interface MediaCacheEntry {
+  url: string;
+  etag: string | null;
+}
+
+const MAX_MEDIA_CACHE_ENTRIES = 80;
+const MAX_RETIRED_BLOB_URLS = 60;
+
+const mediaCache = new Map<string, MediaCacheEntry>();
+const inFlight = new Map<string, Promise<string | null>>();
+const queuedRevalidate = new Map<string, Promise<string | null>>();
+const retiredBlobUrls: string[] = [];
+
+function isActiveBlobUrl(url: string): boolean {
+  for (const entry of mediaCache.values()) {
+    if (entry.url === url) return true;
+  }
+  return false;
+}
+
+function retireBlobUrl(url: string): void {
+  if (isActiveBlobUrl(url)) return;
+  retiredBlobUrls.push(url);
+  while (retiredBlobUrls.length > MAX_RETIRED_BLOB_URLS) {
+    const old = retiredBlobUrls.shift();
+    if (old && !isActiveBlobUrl(old)) URL.revokeObjectURL(old);
+  }
+}
 
 /**
- * Fetch a session media file with bearer auth and cache its `blob:` URL.
- * Returns `null` if the file does not exist or cannot be previewed.
+ * Clear all cached media entries and revoke active and retired `blob:` URLs (for tests).
  */
-export function fetchSessionMedia(sessionId: string, filePath: string): Promise<string | null> {
-  const key = `${sessionId}::${filePath}`;
-  const existing = blobCache.get(key);
-  if (existing) return existing;
+export function clearMediaCache(): void {
+  const urlsToRevoke = new Set<string>();
+  for (const entry of mediaCache.values()) {
+    urlsToRevoke.add(entry.url);
+  }
+  while (retiredBlobUrls.length > 0) {
+    const old = retiredBlobUrls.shift();
+    if (old) urlsToRevoke.add(old);
+  }
+  mediaCache.clear();
+  inFlight.clear();
+  queuedRevalidate.clear();
+  for (const url of urlsToRevoke) {
+    URL.revokeObjectURL(url);
+  }
+}
 
+function runFetch(key: string, sessionId: string, filePath: string): Promise<string | null> {
   const task = (async (): Promise<string | null> => {
+    const cached = mediaCache.get(key);
     try {
       const token = authToken();
+      const headers: Record<string, string> = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (cached?.etag) headers['If-None-Match'] = cached.etag;
+
       const url = `/api/sessions/${encodeURIComponent(sessionId)}/media?path=${encodeURIComponent(filePath)}`;
-      const res = await fetch(url, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) return null;
+      const res = await fetch(url, { cache: 'no-cache', headers });
+
+      if (res.status === 304 && cached) {
+        mediaCache.delete(key);
+        mediaCache.set(key, cached);
+        return cached.url;
+      }
+      if (!res.ok) {
+        if (
+          res.status === 404 ||
+          res.status === 403 ||
+          res.status === 410 ||
+          res.status === 413
+        ) {
+          const prev = mediaCache.get(key);
+          mediaCache.delete(key);
+          if (prev) retireBlobUrl(prev.url);
+          return null;
+        }
+        if (res.status >= 500) {
+          return cached?.url ?? null;
+        }
+        return null;
+      }
+
       const blob = await res.blob();
-      return URL.createObjectURL(blob);
+      const nextUrl = URL.createObjectURL(blob);
+      const prev = mediaCache.get(key);
+      mediaCache.delete(key);
+      mediaCache.set(key, { url: nextUrl, etag: res.headers.get('etag') });
+      if (prev && prev.url !== nextUrl) {
+        retireBlobUrl(prev.url);
+      }
+      if (mediaCache.size > MAX_MEDIA_CACHE_ENTRIES) {
+        const first = mediaCache.keys().next().value;
+        if (first) {
+          const evicted = mediaCache.get(first);
+          mediaCache.delete(first);
+          if (evicted) retireBlobUrl(evicted.url);
+        }
+      }
+      return nextUrl;
     } catch {
-      return null;
+      return cached?.url ?? null;
     }
   })();
 
-  blobCache.set(key, task);
-  // Keep cache bounded (evict oldest after 80 entries).
-  if (blobCache.size > 80) {
-    const first = blobCache.keys().next().value;
-    if (first) {
-      const old = blobCache.get(first);
-      blobCache.delete(first);
-      void old?.then((u) => {
-        if (u) URL.revokeObjectURL(u);
-      });
+  const tracked = task.finally(() => {
+    if (inFlight.get(key) === tracked) {
+      inFlight.delete(key);
     }
+  });
+
+  inFlight.set(key, tracked);
+  return tracked;
+}
+
+/**
+ * Fetch a session media file with bearer auth and ETag revalidation (`If-None-Match`).
+ * Reuses the existing `blob:` URL on 304 and replaces it on 200.
+ * Returns `null` if the file does not exist or cannot be previewed (never cached).
+ */
+export function fetchSessionMedia(sessionId: string, filePath: string): Promise<string | null> {
+  const key = `${sessionId}::${filePath}`;
+  const pending = inFlight.get(key);
+  if (pending) {
+    const queued = queuedRevalidate.get(key);
+    if (queued) return queued;
+    const followUp = pending
+      .then(() => runFetch(key, sessionId, filePath))
+      .finally(() => {
+        if (queuedRevalidate.get(key) === followUp) {
+          queuedRevalidate.delete(key);
+        }
+      });
+    queuedRevalidate.set(key, followUp);
+    return followUp;
   }
-  return task;
+
+  return runFetch(key, sessionId, filePath);
 }
 
 export type UserTextSegment =

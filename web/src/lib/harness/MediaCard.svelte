@@ -12,10 +12,12 @@
     alt?: string;
     /** Hide completely if the referenced file does not exist on disk (used for agent text guesses). */
     hideIfMissing?: boolean;
+    /** Bumped by parent when files may have changed on disk to trigger silent ETag revalidation. */
+    refreshTick?: number;
     onopen?: (item: LightboxItem) => void;
   }
 
-  let { sessionId, path, alt = '', hideIfMissing = false, onopen }: Props = $props();
+  let { sessionId, path, alt = '', hideIfMissing = false, refreshTick = 0, onopen }: Props = $props();
 
   const kind: MediaKind = $derived(mediaKindFromPath(path));
   const label = $derived(alt.trim() || baseName(path));
@@ -23,26 +25,47 @@
 
   let url: string | null = $state(null);
   let settled = $state(false);
+  let lastKey = '';
 
   $effect(() => {
     const sid = sessionId;
     const p = path;
+    const tick = refreshTick;
+    void tick;
     if (!isMedia) {
       url = null;
       settled = true;
+      lastKey = '';
       return;
     }
+    const key = `${sid}::${p}`;
     let cancelled = false;
-    settled = false;
+    if (key !== lastKey) {
+      url = null;
+      settled = false;
+      lastKey = key;
+    }
     fetchSessionMedia(sid, p).then((resolved) => {
       if (cancelled) return;
-      url = resolved;
+      if (resolved !== url) url = resolved;
       settled = true;
     });
     return () => {
       cancelled = true;
     };
   });
+
+  async function openPreview(): Promise<void> {
+    const sid = sessionId;
+    const p = path;
+    const fallback = url;
+    const fresh = await fetchSessionMedia(sid, p);
+    if (sid === sessionId && p === path) {
+      if (fresh !== null && fresh !== url) url = fresh;
+      const resolvedUrl = fresh ?? fallback;
+      if (resolvedUrl) onopen?.({ url: resolvedUrl, path: p, alt: label, kind });
+    }
+  }
 </script>
 
 {#if isMedia && url}
@@ -51,7 +74,7 @@
       type="button"
       class="img-card"
       title="Click to zoom: {path}"
-      onclick={() => onopen?.({ url: url!, path, alt: label, kind })}
+      onclick={() => void openPreview()}
     >
       <img src={url} alt={label} loading="lazy" />
       <span class="img-cap mono ellipsis">{label}</span>
@@ -70,7 +93,7 @@
             class="icon-btn sm"
             aria-label="Expand video {label}"
             title="Expand video"
-            onclick={() => onopen({ url: url!, path, alt: label, kind })}
+            onclick={() => void openPreview()}
           >
             <Maximize2 size={12} />
           </button>

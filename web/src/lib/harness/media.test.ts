@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   baseName,
+  clearMediaCache,
   deleteInlineImageTokenAtCaret,
   extractMediaPaths,
+  fetchSessionMedia,
   formatFileSize,
   hasInlineImageToken,
   insertInlineToken,
@@ -227,5 +229,306 @@ describe('harness media helpers', () => {
       text: '[Image #1] and [Image #9]',
       caret: 10,
     });
+  });
+});
+
+describe('fetchSessionMedia ETag revalidation', () => {
+  afterEach(() => {
+    clearMediaCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('revalidates via ETag, reuses blob URL on 304, replaces on 200, and never caches 404', async () => {
+    let urlCounter = 0;
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      urlCounter += 1;
+      return `blob:url-${urlCounter}`;
+    });
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. First fetch: cache: 'no-cache', no If-None-Match -> 200 with "etag-1" -> blob:url-1
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { etag: '"etag-1"', 'content-type': 'image/png' },
+      }),
+    );
+
+    const first = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(first).toBe('blob:url-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: {},
+      },
+    );
+
+    // 2. Second fetch: sends If-None-Match: "etag-1" -> 304 -> reuses blob:url-1 without creating new blob
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+
+    const second = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(second).toBe('blob:url-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-1"' },
+      },
+    );
+
+    // 3. Third fetch: sends If-None-Match: "etag-1" -> 200 with new bytes & "etag-2" -> blob:url-2
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([4, 5, 6, 7]), {
+        status: 200,
+        headers: { etag: '"etag-2"', 'content-type': 'image/png' },
+      }),
+    );
+
+    const third = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(third).toBe('blob:url-2');
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-1"' },
+      },
+    );
+
+    // Confirm updated ETag ("etag-2") is sent on subsequent request
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const fourth = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(fourth).toBe('blob:url-2');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-2"' },
+      },
+    );
+
+    // 4. 404 response returns null and is NOT cached; subsequent 200 returns valid blob URL
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const missing = await fetchSessionMedia('sess-1', 'out/later.png');
+    expect(missing).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([9, 9]), {
+        status: 200,
+        headers: { etag: '"etag-later"', 'content-type': 'image/png' },
+      }),
+    );
+    const appeared = await fetchSessionMedia('sess-1', 'out/later.png');
+    expect(appeared).toBe('blob:url-3');
+    expect(createObjectURL).toHaveBeenCalledTimes(3);
+
+    // Deleting a previously cached file (404) evicts it from cache
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const deleted = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(deleted).toBeNull();
+
+    clearMediaCache();
+    expect(revokeObjectURL).toHaveBeenCalledTimes(3);
+  });
+
+  it('never revokes an active cached image URL when another image is replaced >120 times or cache churns', async () => {
+    let urlCounter = 0;
+    const revoked = new Set<string>();
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      urlCounter += 1;
+      return `blob:url-${urlCounter}`;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation((u) => {
+      revoked.add(u);
+    });
+
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Cache pinned image
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { etag: '"etag-pinned"', 'content-type': 'image/png' },
+      }),
+    );
+    const pinnedUrl = await fetchSessionMedia('sess-1', 'out/pinned.png');
+    expect(pinnedUrl).toBe('blob:url-1');
+
+    // 2. Replace another image >120 times to force retired blob URL eviction
+    for (let i = 0; i < 130; i += 1) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([i & 0xff]), {
+          status: 200,
+          headers: { etag: `"etag-churn-${i}"`, 'content-type': 'image/png' },
+        }),
+      );
+      await fetchSessionMedia('sess-1', 'out/churn.png');
+    }
+
+    expect(revoked.size).toBeGreaterThan(0);
+    expect(revoked.has(pinnedUrl!)).toBe(false);
+
+    // 3. Fill mediaCache across 100 distinct keys while refreshing pinned via 304 midway (LRU)
+    for (let i = 0; i < 50; i += 1) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([2]), {
+          status: 200,
+          headers: { etag: `"etag-a-${i}"`, 'content-type': 'image/png' },
+        }),
+      );
+      await fetchSessionMedia('sess-1', `out/a-${i}.png`);
+    }
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const midCheck = await fetchSessionMedia('sess-1', 'out/pinned.png');
+    expect(midCheck).toBe(pinnedUrl);
+    expect(revoked.has(pinnedUrl!)).toBe(false);
+
+    for (let i = 0; i < 50; i += 1) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([3]), {
+          status: 200,
+          headers: { etag: `"etag-b-${i}"`, 'content-type': 'image/png' },
+        }),
+      );
+      await fetchSessionMedia('sess-1', `out/b-${i}.png`);
+    }
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    const finalCheck = await fetchSessionMedia('sess-1', 'out/pinned.png');
+    expect(finalCheck).toBe(pinnedUrl);
+    expect(revoked.has(pinnedUrl!)).toBe(false);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/sessions/sess-1/media?path=out%2Fpinned.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-pinned"' },
+      },
+    );
+  });
+
+  it('preserves and returns cached URL on transient 503 or network errors, while 404 clears it', async () => {
+    let urlCounter = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      urlCounter += 1;
+      return `blob:url-${urlCounter}`;
+    });
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Uncached 503 and network failure return null
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await fetchSessionMedia('sess-1', 'out/empty.png')).toBeNull();
+    fetchMock.mockRejectedValueOnce(new Error('offline'));
+    expect(await fetchSessionMedia('sess-1', 'out/empty.png')).toBeNull();
+
+    // Populate cache
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([1, 2]), {
+        status: 200,
+        headers: { etag: '"etag-1"', 'content-type': 'image/png' },
+      }),
+    );
+    const cachedUrl = await fetchSessionMedia('sess-1', 'out/chart.png');
+    expect(cachedUrl).toBe('blob:url-1');
+
+    // Transient 503 keeps cached URL intact
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await fetchSessionMedia('sess-1', 'out/chart.png')).toBe('blob:url-1');
+
+    // Transient network rejection keeps cached URL intact
+    fetchMock.mockRejectedValueOnce(new Error('network blip'));
+    expect(await fetchSessionMedia('sess-1', 'out/chart.png')).toBe('blob:url-1');
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    // Next request still sends the preserved ETag, and 404 clears the cache and returns null
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    expect(await fetchSessionMedia('sess-1', 'out/chart.png')).toBeNull();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-1"' },
+      },
+    );
+
+    // Subsequent fetch after 404 does NOT send stale If-None-Match
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await fetchSessionMedia('sess-1', 'out/chart.png')).toBeNull();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/sessions/sess-1/media?path=out%2Fchart.png',
+      {
+        cache: 'no-cache',
+        headers: {},
+      },
+    );
+  });
+
+  it('queues one follow-up revalidation when called mid-flight and resolves second caller with v2 URL', async () => {
+    let urlCounter = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => {
+      urlCounter += 1;
+      return `blob:url-${urlCounter}`;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    let resolveFirst!: (res: Response) => void;
+    const firstResponse = new Promise<Response>((resolve) => {
+      resolveFirst = resolve;
+    });
+
+    const fetchMock = vi.fn<typeof fetch>();
+    fetchMock.mockReturnValueOnce(firstResponse);
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([2, 2]), {
+        status: 200,
+        headers: { etag: '"etag-v2"', 'content-type': 'image/png' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Start first request
+    const p1 = fetchSessionMedia('sess-1', 'out/live.png');
+    // Two concurrent callers arrive while first request is still in flight
+    const p2 = fetchSessionMedia('sess-1', 'out/live.png');
+    const p3 = fetchSessionMedia('sess-1', 'out/live.png');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Settle first request with v1
+    resolveFirst(
+      new Response(new Uint8Array([1, 1]), {
+        status: 200,
+        headers: { etag: '"etag-v1"', 'content-type': 'image/png' },
+      }),
+    );
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r1).toBe('blob:url-1');
+    expect(r2).toBe('blob:url-2');
+    expect(r3).toBe('blob:url-2');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/sessions/sess-1/media?path=out%2Flive.png',
+      {
+        cache: 'no-cache',
+        headers: { 'If-None-Match': '"etag-v1"' },
+      },
+    );
   });
 });

@@ -5,7 +5,8 @@
 mod proxy;
 
 pub use proxy::{
-    connect_harness, connect_terminal, forward, forward_body, launch_remote, relay_terminal,
+    connect_harness, connect_terminal, forward, forward_body, forward_body_with_headers,
+    launch_remote, relay_terminal,
 };
 
 use crate::api::{Admin, ApiError, ApiJson, ApiPath, ApiResult, Principal, blocking};

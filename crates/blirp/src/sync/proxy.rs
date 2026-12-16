@@ -6,7 +6,7 @@ use crate::api::{ApiError, ApiResult, Principal};
 use crate::state::SharedState;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
-use axum::http::{Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use axum::response::Response;
 use blirp_core::model::{ErrorBody, LaunchSession, MachineRole, ServerEvent, Session};
 use blirp_sync::SyncError;
@@ -100,6 +100,20 @@ pub async fn forward_body(
     path: &str,
     body: Option<(&'static str, bytes::Bytes)>,
 ) -> ApiResult<Response> {
+    forward_body_with_headers(state, machine, principal, method, path, &[], body).await
+}
+
+/// `forward_body` with additional request headers forwarded to `machine` and
+/// selected response headers preserved on the returned response.
+pub async fn forward_body_with_headers(
+    state: &SharedState,
+    machine: &str,
+    principal: &Principal,
+    method: Method,
+    path: &str,
+    extra_headers: &[(header::HeaderName, HeaderValue)],
+    body: Option<(&'static str, bytes::Bytes)>,
+) -> ApiResult<Response> {
     let stream = open(state, machine, principal).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -113,6 +127,9 @@ pub async fn forward_body(
         .method(method)
         .uri(path)
         .header(header::HOST, "blirp.remote");
+    for (name, value) in extra_headers {
+        req = req.header(name, value);
+    }
     let body = match body {
         Some((content_type, b)) => {
             req = req.header(header::CONTENT_TYPE, content_type);
@@ -133,8 +150,17 @@ pub async fn forward_body(
         .map_err(|e| proxy_error(SyncError::Connection(e.to_string())))?;
     let mut out = Response::new(Body::from(bytes));
     *out.status_mut() = parts.status;
-    if let Some(ct) = parts.headers.get(header::CONTENT_TYPE) {
-        out.headers_mut().insert(header::CONTENT_TYPE, ct.clone());
+    for name in [
+        header::CONTENT_TYPE,
+        header::ETAG,
+        header::CACHE_CONTROL,
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::CONTENT_DISPOSITION,
+        header::CONTENT_SECURITY_POLICY,
+    ] {
+        if let Some(val) = parts.headers.get(&name) {
+            out.headers_mut().insert(name, val.clone());
+        }
     }
     Ok(out)
 }

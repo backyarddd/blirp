@@ -696,6 +696,7 @@ export class HarnessStreamStore {
   subagents: SubagentEntry[] = $state.raw([]);
   auditLog: AuditEntry[] = $state.raw([]);
   liveDiffs: SessionDiffFile[] = $state.raw([]);
+  fileActivityTick: number = $state(0);
 
   status: SessionStatus = $state('idle');
   providerId: string = $state('');
@@ -1405,6 +1406,7 @@ export class HarnessStreamStore {
     let auditChanged = false;
     let diffsChanged = false;
     let subagentsChanged = false;
+    let fileActivity = false;
 
     for (const entry of entries) {
       const res = this.#reduceEvent(entry, items, audit, false);
@@ -1412,6 +1414,7 @@ export class HarnessStreamStore {
       if (res.auditChanged) auditChanged = true;
       if (res.diffChanged) diffsChanged = true;
       if (res.subagentChanged) subagentsChanged = true;
+      if (res.fileActivity) fileActivity = true;
     }
 
     if (itemsChanged) {
@@ -1425,6 +1428,7 @@ export class HarnessStreamStore {
     }
     if (diffsChanged) this.liveDiffs = [...this.#diffByPath.values()];
     if (subagentsChanged) this.subagents = [...this.#subagentById.values()];
+    if (fileActivity) this.fileActivityTick += 1;
   }
 
   #reduceEvent(
@@ -1432,7 +1436,13 @@ export class HarnessStreamStore {
     items: StreamItem[],
     audit: AuditEntry[],
     replayingSnapshot: boolean,
-  ): { itemsChanged: boolean; auditChanged: boolean; diffChanged: boolean; subagentChanged: boolean } {
+  ): {
+    itemsChanged: boolean;
+    auditChanged: boolean;
+    diffChanged: boolean;
+    subagentChanged: boolean;
+    fileActivity: boolean;
+  } {
     const ev: HarnessEvent = entry.event;
     const seq = entry.seq;
     const ts = entry.ts;
@@ -1440,6 +1450,7 @@ export class HarnessStreamStore {
     let auditChanged = false;
     let diffChanged = false;
     let subagentChanged = false;
+    let fileActivity = false;
 
     switch (ev.type) {
       case 'user_message': {
@@ -1684,6 +1695,7 @@ export class HarnessStreamStore {
         });
         itemsChanged = true;
         diffChanged = true;
+        if (!replayingSnapshot) fileActivity = true;
         break;
       }
       case 'tool_call_finished': {
@@ -1743,6 +1755,7 @@ export class HarnessStreamStore {
             subagentChanged = true;
           }
         }
+        if (!replayingSnapshot) fileActivity = true;
         break;
       }
       case 'approval_requested': {
@@ -1992,26 +2005,31 @@ export class HarnessStreamStore {
         this.providerId = ev.to_provider;
         this.modelId = ev.to_model;
         this.contextLimit = ev.to_context_limit > 0 ? ev.to_context_limit : 0;
-        items.push({
-          kind: 'model_switch',
-          id: `ms-${seq}`,
-          ts,
-          fromProvider: ev.from_provider,
-          fromModel: ev.from_model,
-          toProvider: ev.to_provider,
-          toModel: ev.to_model,
-          mode: ev.mode,
-        });
+        const hasConversation = items.some(
+          (it) => it.kind !== 'model_switch' && it.kind !== 'error',
+        );
+        if (ev.mode !== 'initial' && hasConversation) {
+          items.push({
+            kind: 'model_switch',
+            id: `ms-${seq}`,
+            ts,
+            fromProvider: ev.from_provider,
+            fromModel: ev.from_model,
+            toProvider: ev.to_provider,
+            toModel: ev.to_model,
+            mode: ev.mode,
+          });
+          itemsChanged = true;
+        }
         audit.push({
           id: `aud-${seq}`,
           ts,
           kind: 'model',
           title: `Switched model -> ${ev.to_model}`,
-          detail: `${ev.from_provider}/${ev.from_model} -> ${ev.to_provider}/${ev.to_model} (${ev.mode})`,
+          detail: `${ev.from_provider}/${ev.from_model} -> ${ev.to_provider}/${ev.to_model} (${ev.mode === 'initial' ? 'initial selection' : ev.mode})`,
           ok: true,
           durationMs: null,
         });
-        itemsChanged = true;
         auditChanged = true;
         break;
       }
@@ -2121,6 +2139,7 @@ export class HarnessStreamStore {
         if (!replayingSnapshot) {
           this.activeTurnId = null;
           this.turnStartedAt = null;
+          fileActivity = true;
           app.toast(`Rewound to turn #${ev.target_turn_seq} (${detail})`, 'info');
         }
         break;
@@ -2129,6 +2148,7 @@ export class HarnessStreamStore {
         if (this.#finalizeOpenThinking(items, ts)) itemsChanged = true;
         this.activeTurnId = null;
         this.turnStartedAt = null;
+        if (!replayingSnapshot) fileActivity = true;
         if (!replayingSnapshot && isSubagent(this.session)) {
           if (isLive(this.status)) {
             if (ev.stop_reason === 'error') {
@@ -2174,7 +2194,7 @@ export class HarnessStreamStore {
       }
     }
 
-    return { itemsChanged, auditChanged, diffChanged, subagentChanged };
+    return { itemsChanged, auditChanged, diffChanged, subagentChanged, fileActivity };
   }
 
   #send(msg: HarnessClientMessage): boolean {

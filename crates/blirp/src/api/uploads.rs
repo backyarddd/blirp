@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use blirp_core::model::UploadedFile;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub fn routes() -> Router<SharedState> {
@@ -54,6 +55,27 @@ fn media_content_type(path: &Path) -> Option<(&'static str, bool)> {
     }
 }
 
+fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    for raw in req_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+    {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            return true;
+        }
+        if trimmed.split(',').any(|candidate| {
+            let c = candidate.trim();
+            let c = c.strip_prefix("W/").unwrap_or(c);
+            c == etag
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `GET /api/sessions/:id/media?path=...`: serve an image, video, audio, or PDF
 /// belonging to the session's upload directory or working directory.
 async fn media(
@@ -61,6 +83,7 @@ async fn media(
     principal: Principal,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<MediaQuery>,
+    req_headers: HeaderMap,
 ) -> ApiResult<Response> {
     let raw = q.path.trim();
     if raw.is_empty() || raw.contains('\0') {
@@ -74,14 +97,28 @@ async fn media(
             .extend(["api", "sessions", id.as_str(), "media"]);
         url.query_pairs_mut().append_pair("path", raw);
         let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
-        return crate::sync::forward(&s, &m, &principal, Method::GET, &path, None).await;
+        let extra_headers: Vec<(header::HeaderName, HeaderValue)> = req_headers
+            .get_all(header::IF_NONE_MATCH)
+            .iter()
+            .map(|v| (header::IF_NONE_MATCH, v.clone()))
+            .collect();
+        return crate::sync::forward_body_with_headers(
+            &s,
+            &m,
+            &principal,
+            Method::GET,
+            &path,
+            &extra_headers,
+            None,
+        )
+        .await;
     }
 
     let store = s.store.clone();
     let paths = s.paths.clone();
     let sid = id.clone();
     let raw_owned = raw.to_string();
-    let (bytes, content_type, is_svg) = blocking(move || {
+    let (bytes, content_type, is_svg, etag) = blocking(move || {
         let sess = store
             .get_session(&sid)?
             .ok_or_else(|| ApiError::not_found("session"))?;
@@ -144,9 +181,32 @@ async fn media(
         }
         let bytes =
             std::fs::read(&resolved).map_err(|e| ApiError::internal("reading media file", e))?;
-        Ok((bytes, ctype, is_svg))
+        let hex_digest = hex::encode(Sha256::digest(&bytes));
+        let etag = format!("\"{}\"", &hex_digest[..32]);
+        Ok((bytes, ctype, is_svg, etag))
     })
     .await?;
+
+    let etag_val =
+        HeaderValue::from_str(&etag).map_err(|e| ApiError::internal("building ETag header", e))?;
+    if etag_matches(&req_headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let hdrs = resp.headers_mut();
+        hdrs.insert(header::ETAG, etag_val);
+        hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        hdrs.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if is_svg {
+            hdrs.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox"),
+            );
+        }
+        return Ok(resp);
+    }
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
@@ -160,10 +220,8 @@ async fn media(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("inline"),
     );
-    hdrs.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    hdrs.insert(header::ETAG, etag_val);
     if is_svg {
         hdrs.insert(
             header::CONTENT_SECURITY_POLICY,
@@ -328,4 +386,312 @@ async fn upload(
     })
     .await?;
     Ok((StatusCode::CREATED, Json(saved)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use blirp_core::config::Config;
+    use blirp_core::model::{
+        EngineKind, Machine, MachineRole, Session, SessionOrigin, SessionStatus,
+    };
+    use blirp_core::paths::Paths;
+    use blirp_core::store::Store;
+    use std::sync::Arc;
+
+    fn test_state_and_session() -> (tempfile::TempDir, SharedState, Session, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join(".blirp");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let paths = Paths::at(&data_dir);
+        let store = Arc::new(Store::open(&paths.db_file()).unwrap());
+        let machine = Machine {
+            id: "m1".into(),
+            name: "test-machine".into(),
+            os: "test".into(),
+            role: MachineRole::Standalone,
+            last_seen: 0,
+            revoked: false,
+        };
+        store.upsert_machine(&machine).unwrap();
+        let project = store.register_project("m1", &cwd, Some("proj")).unwrap();
+        let session = Session {
+            id: "sess1".into(),
+            project_id: project.id,
+            machine_id: "m1".into(),
+            agent: "claude".into(),
+            agent_session_id: None,
+            origin: SessionOrigin::Blirp,
+            cwd: cwd.display().to_string(),
+            title: None,
+            status: SessionStatus::Idle,
+            branch: None,
+            worktree: None,
+            transcript_path: None,
+            started_at: 0,
+            ended_at: None,
+            last_activity_at: 0,
+            exit_code: None,
+            summary: None,
+            distilled_through_seq: blirp_core::model::NOT_DISTILLED,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost_usd: 0.0,
+            parent_session_id: None,
+            stopped_by_user: false,
+            title_updated_at: 0,
+            project_updated_at: 0,
+            compacted_at: None,
+            context_near_full_at: None,
+            engine_kind: EngineKind::Native,
+            provider_id: None,
+            model_id: None,
+            effort: None,
+            permission_mode: None,
+            context_used: 0,
+            context_limit: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            spawned_by_tool_call_id: None,
+            agent_type: None,
+            code_mode: false,
+        };
+        store.insert_session(&session).unwrap();
+
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(AppState::new(
+            paths,
+            store,
+            Config::default(),
+            machine,
+            "tok".into(),
+            47770,
+            rx,
+        ));
+        (dir, state, session, cwd)
+    }
+
+    #[tokio::test]
+    async fn media_etag_revalidation_and_overwrite_returns_fresh_bytes() {
+        let (_dir, state, session, cwd) = test_state_and_session();
+        let img_path = cwd.join("preview.png");
+        let bytes_v1 = b"\x89PNG\r\n\x1a\nAAAA1111";
+        std::fs::write(&img_path, bytes_v1).unwrap();
+
+        // 1. Initial GET returns 200 OK with Cache-Control: no-cache and strong ETag.
+        let resp1 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "preview.png".into(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(
+            resp1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            resp1.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        let etag1 = resp1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag1.starts_with('"') && etag1.ends_with('"') && etag1.len() == 34);
+        let body1 = axum::body::to_bytes(resp1.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body1[..], bytes_v1);
+
+        // 2. Revalidation with matching If-None-Match returns 304 Not Modified with empty body.
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag1).unwrap(),
+        );
+        let resp2 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "preview.png".into(),
+            }),
+            req_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp2.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert_eq!(
+            resp2.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            resp2.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        let body2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body2.is_empty());
+
+        // 3. Weak ETag prefix and comma-separated list also match and return 304.
+        let mut weak_headers = HeaderMap::new();
+        weak_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("\"other\", W/{etag1}")).unwrap(),
+        );
+        let resp3 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "preview.png".into(),
+            }),
+            weak_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp3.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp3.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert_eq!(
+            resp3.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+
+        // 4. Overwrite with same-length different bytes -> If-None-Match: <old-etag> returns 200 with new bytes and new ETag.
+        let bytes_v2 = b"\x89PNG\r\n\x1a\nBBBB2222";
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+        std::fs::write(&img_path, bytes_v2).unwrap();
+
+        let mut stale_headers = HeaderMap::new();
+        stale_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag1).unwrap(),
+        );
+        let resp4 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "preview.png".into(),
+            }),
+            stale_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp4.status(), StatusCode::OK);
+        assert_eq!(
+            resp4.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        let etag2 = resp4
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2);
+        let body4 = axum::body::to_bytes(resp4.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body4[..], bytes_v2);
+
+        // 5. Multiple If-None-Match header lines are all checked.
+        let mut multi_headers = HeaderMap::new();
+        multi_headers.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"does-not-match\""),
+        );
+        multi_headers.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag2).unwrap(),
+        );
+        let resp5 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "preview.png".into(),
+            }),
+            multi_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp5.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp5.headers().get(header::ETAG).unwrap(), etag2.as_str());
+
+        // 6. SVG 304 Not Modified also sets Content-Security-Policy: sandbox.
+        let svg_path = cwd.join("icon.svg");
+        std::fs::write(
+            &svg_path,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        let svg_resp1 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "icon.svg".into(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(svg_resp1.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp1
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "sandbox"
+        );
+        let svg_etag = svg_resp1
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut svg_headers = HeaderMap::new();
+        svg_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&svg_etag).unwrap(),
+        );
+        let svg_resp2 = media(
+            State(state.clone()),
+            Principal::local(),
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "icon.svg".into(),
+            }),
+            svg_headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(svg_resp2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            svg_resp2
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap(),
+            "sandbox"
+        );
+    }
 }

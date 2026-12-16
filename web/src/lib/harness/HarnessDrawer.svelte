@@ -392,6 +392,7 @@
     void sessionId;
     void diffTick;
     void stream.liveDiffs;
+    void stream.fileActivityTick;
     if (tab === 'review') {
       void loadDiff();
     }
@@ -1088,6 +1089,8 @@
           {session}
           target={fileTarget ?? null}
           readonly={stream.readonly}
+          active={tab === 'file'}
+          refreshTick={diffTick + stream.fileActivityTick}
           onnavigate={onnavigatefile}
         />
       </div>

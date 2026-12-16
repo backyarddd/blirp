@@ -21,7 +21,7 @@
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Save from '@lucide/svelte/icons/save';
   import TextWrap from '@lucide/svelte/icons/text-wrap';
-  import { api, errorMessage } from '../api/client';
+  import { ApiError, api, errorMessage } from '../api/client';
   import type { FileEntry, OpenTarget, Session, SessionFileResponse } from '../api/types.gen';
   import { app } from '../app.svelte';
   import { dialogs } from '../dialogs.svelte';
@@ -33,6 +33,8 @@
     session: Session;
     target: OpenFileTarget | null;
     readonly?: boolean;
+    active?: boolean;
+    refreshTick?: number;
     onnavigate?: (next: OpenFileTarget) => void;
   }
 
@@ -48,7 +50,7 @@
     endLine: number | null;
   }
 
-  let { session, target, readonly = false, onnavigate }: Props = $props();
+  let { session, target, readonly = false, active = true, refreshTick = 0, onnavigate }: Props = $props();
 
   let loaded = $state.raw<SessionFileResponse | null>(null);
   let loading = $state(false);
@@ -58,6 +60,7 @@
   let savedContent = $state('');
   let hadCrlf = $state(false);
   let saving = $state(false);
+  let diskChanged = $state(false);
   let wordWrap = $state(false);
   let cursorLine = $state(1);
   let cursorCol = $state(1);
@@ -72,6 +75,9 @@
   let loadGen = 0;
   let lastSessionId = '';
   let skipNextPropSync: TargetSnapshot | null = null;
+  let refreshing = false;
+  let lastDiskMarker: string | null = null;
+  let dismissedDiskMarker: string | null = null;
 
   const canWrite = $derived(!readonly && app.control);
   const canOpenLocal = $derived(app.admin && app.selfId !== null && session.machine_id === app.selfId);
@@ -159,6 +165,18 @@
     return a !== null && a.sid === b.sid && a.path === b.path && a.line === b.line && a.endLine === b.endLine;
   }
 
+  function sameDirEntries(a: readonly FileEntry[], b: readonly FileEntry[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const ae = a[i];
+      const be = b[i];
+      if (!ae || !be || ae.path !== be.path || ae.name !== be.name || ae.kind !== be.kind || ae.size !== be.size) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function resetScroll(): void {
     if (scrollContainerEl) {
       scrollContainerEl.scrollTop = 0;
@@ -234,6 +252,9 @@
     currentPath = reqPath;
     loading = true;
     error = null;
+    diskChanged = false;
+    lastDiskMarker = null;
+    dismissedDiskMarker = null;
     highlightStart = reqLine;
     highlightEnd = reqEndLine ?? reqLine;
     try {
@@ -276,6 +297,86 @@
     }
   }
 
+  async function silentRefresh(options?: { preserveScroll?: boolean }): Promise<void> {
+    if (!active || loading || saving || refreshing || !loaded) return;
+    const preserveScroll = options?.preserveScroll ?? true;
+    const sid = session.id;
+    const reqPath = loaded.rel_path ?? loaded.path;
+    const startGen = loadGen;
+    refreshing = true;
+    try {
+      const res = await api.sessions.file(sid, reqPath || undefined);
+      if (startGen !== loadGen || sid !== session.id || saving) return;
+      if (res.kind === 'file') {
+        const raw = res.content ?? '';
+        const nextHadCrlf = raw.includes('\r\n');
+        const norm = raw.replace(/\r\n/g, '\n');
+        if (dirty) {
+          lastDiskMarker = norm;
+          if (norm === savedContent) {
+            dismissedDiskMarker = null;
+            diskChanged = false;
+          } else {
+            diskChanged = norm !== dismissedDiskMarker;
+          }
+        } else {
+          diskChanged = false;
+          if (
+            loaded?.kind !== 'file' ||
+            norm !== savedContent ||
+            nextHadCrlf !== hadCrlf ||
+            res.size !== loaded.size
+          ) {
+            const prevTop = scrollContainerEl?.scrollTop ?? 0;
+            const prevLeft = scrollContainerEl?.scrollLeft ?? 0;
+            loaded = res;
+            hadCrlf = nextHadCrlf;
+            draft = norm;
+            savedContent = norm;
+            error = null;
+            if (preserveScroll) {
+              requestAnimationFrame(() => {
+                if (scrollContainerEl) {
+                  scrollContainerEl.scrollTop = prevTop;
+                  scrollContainerEl.scrollLeft = prevLeft;
+                }
+              });
+            }
+          }
+        }
+      } else {
+        if (dirty) {
+          lastDiskMarker = '__dir__';
+          diskChanged = dismissedDiskMarker !== '__dir__';
+          return;
+        }
+        diskChanged = false;
+        if (loaded?.kind !== 'dir' || !sameDirEntries(loaded.entries, res.entries)) {
+          loaded = res;
+          error = null;
+        }
+      }
+    } catch (e) {
+      if (startGen !== loadGen || sid !== session.id || saving) return;
+      if (e instanceof ApiError && e.status === 404) {
+        if (dirty) {
+          lastDiskMarker = '__deleted__';
+          diskChanged = dismissedDiskMarker !== '__deleted__';
+        } else {
+          loaded = null;
+          hadCrlf = false;
+          draft = '';
+          savedContent = '';
+          diskChanged = false;
+          error = errorMessage(e);
+        }
+      }
+      // Ignore other transient poll errors; manual Reload still surfaces errors.
+    } finally {
+      refreshing = false;
+    }
+  }
+
   async function syncFromTarget(snap: TargetSnapshot): Promise<void> {
     if (sameSnapshot(skipNextPropSync, snap)) {
       skipNextPropSync = null;
@@ -291,6 +392,9 @@
       savedContent = '';
       error = null;
       saving = false;
+      diskChanged = false;
+      lastDiskMarker = null;
+      dismissedDiskMarker = null;
       await fetchFile(snap.sid, snap.path, snap.line, snap.endLine);
       return;
     }
@@ -298,7 +402,11 @@
     if (loaded !== null && matchesLoaded(snap.path, loaded)) {
       highlightStart = snap.line;
       highlightEnd = snap.endLine ?? snap.line;
-      if (loaded.kind === 'file' && snap.line != null && snap.line >= 1) {
+      if (!dirty) {
+        await silentRefresh({ preserveScroll: snap.line == null });
+        if (snap.sid !== session.id) return;
+      }
+      if (loaded?.kind === 'file' && snap.line != null && snap.line >= 1) {
         cursorLine = snap.line;
         cursorCol = 1;
         activeLine = snap.line;
@@ -340,6 +448,61 @@
     });
   });
 
+  // Refresh immediately when switching back to the Files tab.
+  let wasActive = untrack(() => active);
+  $effect(() => {
+    const isActive = active;
+    if (isActive && !wasActive) {
+      untrack(() => {
+        void silentRefresh();
+      });
+    }
+    wasActive = isActive;
+  });
+
+  // Debounced refresh on file/diff activity ticks while active.
+  let lastRefreshTick = untrack(() => refreshTick);
+  $effect(() => {
+    const tick = refreshTick;
+    const isActive = active;
+    if (tick === lastRefreshTick) return;
+    lastRefreshTick = tick;
+    if (!isActive) return;
+    const timer = setTimeout(() => {
+      untrack(() => {
+        void silentRefresh();
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  });
+
+  // Refresh on window focus, tab visibility, and periodic poll while active.
+  $effect(() => {
+    if (!active) return;
+    const onFocus = (): void => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void silentRefresh();
+      }
+    }, 2000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(interval);
+    };
+  });
+
   async function navigateTo(next: OpenFileTarget): Promise<void> {
     const reqPath = next.path;
     const reqLine = next.line ?? null;
@@ -361,7 +524,7 @@
   async function save(): Promise<void> {
     if (!loaded || loaded.kind !== 'file' || !canWrite || !dirty || saving) return;
     saving = true;
-    const saveGen = loadGen;
+    const saveGen = ++loadGen;
     const contentToSave = draft;
     const payload = hadCrlf ? contentToSave.replace(/\n/g, '\r\n') : contentToSave;
     const pathToSave = loaded.path;
@@ -373,6 +536,9 @@
       if (saveGen === loadGen) {
         savedContent = contentToSave;
         loaded = { ...res, content: payload };
+        diskChanged = false;
+        lastDiskMarker = null;
+        dismissedDiskMarker = null;
       }
       app.toast('File saved', 'info');
     } catch (e) {
@@ -556,6 +722,25 @@
     </div>
   </header>
 
+  {#if diskChanged && dirty}
+    <div class="ed-disk-banner" role="status">
+      <CircleAlert size={13} class="ed-disk-icon" aria-hidden="true" />
+      <span class="ed-disk-msg">File changed on disk.</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn sm ed-disk-btn" onclick={() => void reload()}>Reload</button>
+      <button
+        type="button"
+        class="btn sm ghost ed-disk-btn"
+        onclick={() => {
+          dismissedDiskMarker = lastDiskMarker;
+          diskChanged = false;
+        }}
+      >
+        Dismiss
+      </button>
+    </div>
+  {/if}
+
   <div class="ed-body">
     {#if loading && !loaded}
       <div class="ed-state muted small">
@@ -710,6 +895,33 @@
     padding: 6px 8px;
     border-bottom: 1px solid var(--border);
     background: var(--panel-2);
+  }
+
+  .ed-disk-banner {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: 11.5px;
+  }
+
+  .ed-disk-banner :global(.ed-disk-icon) {
+    flex: none;
+    color: var(--accent);
+  }
+
+  .ed-disk-msg {
+    font-weight: 500;
+  }
+
+  .ed-disk-btn {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
   }
 
   .ed-path-row {
