@@ -13,6 +13,7 @@
   import Code from '@lucide/svelte/icons/code';
   import Copy from '@lucide/svelte/icons/copy';
   import CornerLeftUp from '@lucide/svelte/icons/corner-left-up';
+  import ExternalLink from '@lucide/svelte/icons/external-link';
   import FileCode from '@lucide/svelte/icons/file-code';
   import FileIcon from '@lucide/svelte/icons/file';
   import Folder from '@lucide/svelte/icons/folder';
@@ -28,6 +29,9 @@
   import { formatBytes } from '../files';
   import { highlightCode, langFromPath } from '../highlight';
   import { copyText } from '../manage';
+  import { buildBreadcrumbs, resolveAgainst } from './fileBreadcrumbs';
+  import type { LightboxItem } from './MediaLightbox.svelte';
+  import { fetchSessionMedia, getMediaResolvedPath, isPreviewableMedia, type MediaKind } from './media';
 
   interface Props {
     session: Session;
@@ -36,11 +40,13 @@
     active?: boolean;
     refreshTick?: number;
     onnavigate?: (next: OpenFileTarget) => void;
+    /** Open an image preview in the full-screen lightbox. */
+    onopenmedia?: (item: LightboxItem) => void;
   }
 
-  interface Breadcrumb {
-    label: string;
-    path: string;
+  interface NonTextError {
+    code: 'binary_file' | 'file_too_large';
+    message: string;
   }
 
   interface TargetSnapshot {
@@ -50,7 +56,15 @@
     endLine: number | null;
   }
 
-  let { session, target, readonly = false, active = true, refreshTick = 0, onnavigate }: Props = $props();
+  let {
+    session,
+    target,
+    readonly = false,
+    active = true,
+    refreshTick = 0,
+    onnavigate,
+    onopenmedia,
+  }: Props = $props();
 
   let loaded = $state.raw<SessionFileResponse | null>(null);
   let loading = $state(false);
@@ -67,6 +81,13 @@
   let activeLine = $state<number | null>(null);
   let highlightStart = $state<number | null>(null);
   let highlightEnd = $state<number | null>(null);
+  /** Set while the viewer shows an image / video / audio / PDF preview instead of text. */
+  let mediaKind = $state<MediaKind | null>(null);
+  let mediaUrl = $state<string | null>(null);
+  /** Path the daemon actually served the preview from (e.g. the session's uploads folder). */
+  let mediaResolvedPath = $state<string | null>(null);
+  /** Set when the file exists but cannot be edited inline (binary or too large). */
+  let nonTextError = $state<NonTextError | null>(null);
 
   let scrollContainerEl: HTMLDivElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
@@ -89,7 +110,24 @@
   const lineCount = $derived(isFile ? countLines(draft) : 0);
   const draftBytes = $derived(isFile ? utf8ByteLength(draft) : (loaded?.size ?? 0));
   const lineRangeLabel = $derived(formatLineRange(highlightStart, highlightEnd));
-  const breadcrumbs = $derived(buildBreadcrumbs(loaded, session.cwd));
+  const showingMedia = $derived(mediaKind !== null && mediaUrl !== null);
+  /** For media previews: the daemon-resolved path when known, else the requested one. */
+  const effectiveMediaPath = $derived(mediaResolvedPath || currentPath);
+  const breadcrumbs = $derived(
+    loaded
+      ? buildBreadcrumbs(loaded.rel_path, loaded.path, session.cwd)
+      : showingMedia
+        ? buildBreadcrumbs(null, effectiveMediaPath, session.cwd)
+        : nonTextError
+          ? buildBreadcrumbs(null, currentPath, session.cwd)
+          : null,
+  );
+  /** Absolute path of what is shown, for copy / open actions. */
+  const actionPath = $derived(
+    loaded
+      ? loaded.path
+      : resolveAgainst(session.cwd, mediaUrl !== null ? effectiveMediaPath : currentPath),
+  );
   const parentRelPath = $derived(parentOfRelPath(loaded?.rel_path ?? null));
   const errorOpenPath = $derived(target?.path || currentPath || session.cwd);
   const headerFallbackPath = $derived(loaded ? (loaded.rel_path ?? loaded.path) : (currentPath || session.cwd));
@@ -129,21 +167,6 @@
     if (!clean) return null;
     const idx = clean.lastIndexOf('/');
     return idx === -1 ? '' : clean.slice(0, idx);
-  }
-
-  function buildBreadcrumbs(file: SessionFileResponse | null, cwd: string): Breadcrumb[] | null {
-    if (!file || file.rel_path === null) return null;
-    const rootLabel = basenameOf(cwd) || 'workspace';
-    const crumbs: Breadcrumb[] = [{ label: rootLabel, path: '' }];
-    const rel = normalizePath(file.rel_path);
-    if (!rel) return crumbs;
-    const parts = rel.split('/').filter(Boolean);
-    let acc = '';
-    for (const part of parts) {
-      acc = acc ? `${acc}/${part}` : part;
-      crumbs.push({ label: part, path: acc });
-    }
-    return crumbs;
   }
 
   function matchesLoaded(reqPath: string, file: SessionFileResponse | null): boolean {
@@ -257,6 +280,29 @@
     dismissedDiskMarker = null;
     highlightStart = reqLine;
     highlightEnd = reqEndLine ?? reqLine;
+    mediaKind = null;
+    mediaUrl = null;
+    mediaResolvedPath = null;
+    nonTextError = null;
+    const mk = reqPath ? isPreviewableMedia(reqPath, reqLine) : null;
+    if (mk) {
+      const url = await fetchSessionMedia(sid, reqPath);
+      if (gen !== loadGen) return;
+      if (url) {
+        loaded = null;
+        hadCrlf = false;
+        draft = '';
+        savedContent = '';
+        activeLine = null;
+        mediaKind = mk;
+        mediaUrl = url;
+        mediaResolvedPath = getMediaResolvedPath(sid, reqPath);
+        error = null;
+        loading = false;
+        return;
+      }
+      // No preview (missing, forbidden, too large…): ask the file endpoint so the real error shows.
+    }
     try {
       const res = await api.sessions.file(sid, reqPath || undefined);
       if (gen !== loadGen) return;
@@ -291,14 +337,48 @@
       draft = '';
       savedContent = '';
       activeLine = reqLine;
-      error = errorMessage(e);
+      if (e instanceof ApiError && (e.code === 'binary_file' || e.code === 'file_too_large')) {
+        nonTextError = { code: e.code, message: e.message };
+        error = null;
+      } else {
+        error = errorMessage(e);
+      }
     } finally {
       if (gen === loadGen) loading = false;
     }
   }
 
+  /** Revalidate the media preview (ETag); swap the URL when the file changed on disk. */
+  async function refreshMedia(): Promise<void> {
+    const sid = session.id;
+    const path = currentPath;
+    const startGen = loadGen;
+    refreshing = true;
+    try {
+      const url = await fetchSessionMedia(sid, path);
+      if (startGen !== loadGen || sid !== session.id || !mediaKind) return;
+      if (url) {
+        if (url !== mediaUrl) mediaUrl = url;
+        mediaResolvedPath = getMediaResolvedPath(sid, path);
+      } else {
+        // Gone or no longer previewable: show why instead of a stale preview.
+        mediaKind = null;
+        mediaUrl = null;
+        mediaResolvedPath = null;
+        error = 'This file is no longer available to preview.';
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
   async function silentRefresh(options?: { preserveScroll?: boolean }): Promise<void> {
-    if (!active || loading || saving || refreshing || !loaded) return;
+    if (!active || loading || saving || refreshing) return;
+    if (mediaKind && mediaUrl && currentPath) {
+      await refreshMedia();
+      return;
+    }
+    if (!loaded) return;
     const preserveScroll = options?.preserveScroll ?? true;
     const sid = session.id;
     const reqPath = loaded.rel_path ?? loaded.path;
@@ -391,11 +471,25 @@
       draft = '';
       savedContent = '';
       error = null;
+      mediaKind = null;
+      mediaUrl = null;
+      mediaResolvedPath = null;
+      nonTextError = null;
       saving = false;
       diskChanged = false;
       lastDiskMarker = null;
       dismissedDiskMarker = null;
       await fetchFile(snap.sid, snap.path, snap.line, snap.endLine);
+      return;
+    }
+
+    if (
+      mediaKind &&
+      mediaUrl &&
+      normalizePath(snap.path) === normalizePath(currentPath) &&
+      isPreviewableMedia(snap.path, snap.line) !== null
+    ) {
+      await silentRefresh();
       return;
     }
 
@@ -563,7 +657,8 @@
       await api.sessions.open(session.id, mode, path, mode === 'editor' ? (line ?? null) : null);
     } catch (e) {
       app.noteForbidden(e);
-      app.toast(`Could not open ${mode === 'editor' ? 'in editor' : 'folder'}: ${errorMessage(e)}`);
+      const what = mode === 'editor' ? 'in editor' : mode === 'folder' ? 'folder' : 'file';
+      app.toast(`Could not open ${what}: ${errorMessage(e)}`);
     }
   }
 
@@ -590,6 +685,11 @@
 
   function openEntry(entry: FileEntry): void {
     void navigateTo({ path: entry.path });
+  }
+
+  function zoomImage(): void {
+    if (!mediaUrl || mediaKind !== 'image') return;
+    onopenmedia?.({ url: mediaUrl, path: actionPath, alt: basenameOf(currentPath), kind: 'image' });
   }
 </script>
 
@@ -685,25 +785,37 @@
         </button>
       {/if}
 
-      {#if loaded}
+      {#if loaded || showingMedia}
         <button
           type="button"
           class="icon-btn sm"
           title="Copy full path"
           aria-label="Copy full path"
-          onclick={() => loaded && void copyText(loaded.path, 'Path')}
+          onclick={() => void copyText(actionPath, 'Path')}
         >
           <Copy size={13} aria-hidden="true" />
         </button>
 
         {#if canOpenLocal}
+          {#if !isDir}
+            <button
+              type="button"
+              class="icon-btn sm"
+              title="Open with Default App"
+              aria-label="Open with Default App"
+              onclick={() => void openExternal('system', actionPath)}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+            </button>
+          {/if}
+
           <button
             type="button"
             class="icon-btn sm"
             title="Open in Editor"
             aria-label="Open in Editor"
             onclick={() =>
-              loaded && void openExternal('editor', loaded.path, isFile ? (activeLine ?? target?.line ?? null) : null)}
+              void openExternal('editor', actionPath, isFile ? (activeLine ?? target?.line ?? null) : null)}
           >
             <Code size={13} aria-hidden="true" />
           </button>
@@ -713,7 +825,7 @@
             class="icon-btn sm"
             title="Reveal in Folder"
             aria-label="Reveal in Folder"
-            onclick={() => loaded && void openExternal('folder', loaded.path)}
+            onclick={() => void openExternal('folder', actionPath)}
           >
             <FolderOpen size={13} aria-hidden="true" />
           </button>
@@ -742,7 +854,7 @@
   {/if}
 
   <div class="ed-body">
-    {#if loading && !loaded}
+    {#if loading && !loaded && !showingMedia}
       <div class="ed-state muted small">
         <LoaderCircle size={16} class="spin" aria-hidden="true" />
         <span>Loading…</span>
@@ -760,6 +872,10 @@
             Retry
           </button>
           {#if canOpenLocal && errorOpenPath}
+            <button type="button" class="btn sm" onclick={() => void openExternal('system', errorOpenPath)}>
+              <ExternalLink size={12} aria-hidden="true" />
+              Open
+            </button>
             <button
               type="button"
               class="btn sm"
@@ -773,7 +889,64 @@
               Reveal in Folder
             </button>
           {/if}
+          {#if errorOpenPath}
+            <button type="button" class="btn sm" onclick={() => void copyText(errorOpenPath, 'Path')}>
+              <Copy size={12} aria-hidden="true" />
+              Copy path
+            </button>
+          {/if}
         </div>
+      </div>
+    {:else if nonTextError}
+      <div class="ed-state ed-nontext">
+        <FileIcon size={22} class="ed-nontext-icon" aria-hidden="true" />
+        <p class="ed-nontext-title">
+          {nonTextError.code === 'binary_file' ? 'Binary file' : 'File too large to edit inline'}
+        </p>
+        <p class="ed-err-msg muted small">{nonTextError.message}</p>
+        {#if errorOpenPath}
+          <p class="ed-err-path mono small muted ellipsis" title={errorOpenPath}>{errorOpenPath}</p>
+        {/if}
+        <div class="row wrap ed-err-actions">
+          {#if canOpenLocal && errorOpenPath}
+            <button type="button" class="btn sm primary" onclick={() => void openExternal('system', errorOpenPath)}>
+              <ExternalLink size={12} aria-hidden="true" />
+              Open
+            </button>
+            <button type="button" class="btn sm" onclick={() => void openExternal('editor', errorOpenPath)}>
+              <Code size={12} aria-hidden="true" />
+              Open in Editor
+            </button>
+            <button type="button" class="btn sm" onclick={() => void openExternal('folder', errorOpenPath)}>
+              <FolderOpen size={12} aria-hidden="true" />
+              Reveal in Folder
+            </button>
+          {/if}
+          {#if errorOpenPath}
+            <button type="button" class="btn sm" onclick={() => void copyText(errorOpenPath, 'Path')}>
+              <Copy size={12} aria-hidden="true" />
+              Copy path
+            </button>
+          {/if}
+        </div>
+      </div>
+    {:else if mediaKind && mediaUrl}
+      <div class="ed-media" class:pdf={mediaKind === 'pdf'}>
+        {#if mediaKind === 'image'}
+          <button type="button" class="ed-media-zoom" title="Click to zoom" onclick={zoomImage}>
+            <img src={mediaUrl} alt={basenameOf(currentPath)} class="ed-media-img" />
+          </button>
+        {:else if mediaKind === 'video'}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video src={mediaUrl} controls playsinline class="ed-media-video"></video>
+        {:else if mediaKind === 'audio'}
+          <div class="ed-media-audio">
+            <span class="mono small ellipsis" title={actionPath}>{basenameOf(currentPath)}</span>
+            <audio src={mediaUrl} controls></audio>
+          </div>
+        {:else if mediaKind === 'pdf'}
+          <iframe src={mediaUrl} title={basenameOf(currentPath)} class="ed-pdf-frame"></iframe>
+        {/if}
       </div>
     {:else if isDir && loaded}
       <div class="ed-dir">
@@ -1065,6 +1238,81 @@
   .ed-err-actions {
     justify-content: center;
     margin-top: 4px;
+  }
+
+  .ed-nontext :global(.ed-nontext-icon) {
+    color: var(--text-3);
+  }
+
+  .ed-nontext-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* Media preview */
+  .ed-media {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    overflow: auto;
+    background: var(--bg);
+  }
+
+  .ed-media.pdf {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .ed-media-zoom {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+    max-height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: zoom-in;
+  }
+
+  .ed-media-img,
+  .ed-media-video {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: var(--radius-xs);
+  }
+
+  .ed-media-img {
+    cursor: zoom-in;
+    background: repeating-conic-gradient(var(--panel-2) 0% 25%, var(--panel) 0% 50%) 50% / 16px 16px;
+  }
+
+  .ed-media-audio {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    color: var(--text-2);
+  }
+
+  .ed-media-audio audio {
+    width: min(420px, 100%);
+  }
+
+  .ed-pdf-frame {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: var(--panel);
   }
 
   /* Folder view */

@@ -6,6 +6,7 @@ import {
   extractMediaPaths,
   fetchSessionMedia,
   formatFileSize,
+  getMediaResolvedPath,
   hasInlineImageToken,
   insertInlineToken,
   mediaKindFromMime,
@@ -530,5 +531,51 @@ describe('fetchSessionMedia ETag revalidation', () => {
         headers: { 'If-None-Match': '"etag-v1"' },
       },
     );
+  });
+
+  it('tracks the daemon-resolved path from X-Blirp-Resolved-Path across 200 and 304', async () => {
+    let n = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:url-${++n}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBeNull();
+
+    // 200 with a percent-encoded path (non-ASCII + space) is decoded and stored.
+    const uploads = 'C:\\Users\\me\\.blirp\\sessions\\s1\\uploads\\été shot.png';
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { etag: '"e1"', 'x-blirp-resolved-path': encodeURIComponent(uploads) },
+      }),
+    );
+    await fetchSessionMedia('sess-1', 'shot.png');
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBe(uploads);
+    expect(getMediaResolvedPath('sess-2', 'shot.png')).toBeNull();
+
+    // 304 without the header keeps the previous resolved path.
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 304 }));
+    await fetchSessionMedia('sess-1', 'shot.png');
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBe(uploads);
+
+    // 304 with the header updates it.
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 304, headers: { 'x-blirp-resolved-path': ' %2Fhome%2Fme%2Fproj%2Fshot.png ' } }),
+    );
+    await fetchSessionMedia('sess-1', 'shot.png');
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBe('/home/me/proj/shot.png');
+
+    // 200 without the header (older daemon / remote portal) clears it.
+    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([2]), { status: 200, headers: { etag: '"e2"' } }));
+    await fetchSessionMedia('sess-1', 'shot.png');
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBeNull();
+
+    // Malformed percent-encoding falls back to the raw value.
+    fetchMock.mockResolvedValueOnce(
+      new Response(new Uint8Array([3]), { status: 200, headers: { 'x-blirp-resolved-path': '/tmp/100%.png' } }),
+    );
+    await fetchSessionMedia('sess-1', 'shot.png');
+    expect(getMediaResolvedPath('sess-1', 'shot.png')).toBe('/tmp/100%.png');
   });
 });

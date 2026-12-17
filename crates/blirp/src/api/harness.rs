@@ -2791,20 +2791,82 @@ fn check_session_confinement(
     Ok(())
 }
 
-/// Resolve and confine a session-scoped file or directory path.
+/// Who is asking [`resolve_session_path`] for a path, which decides how far
+/// it may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionPathScope {
+    /// Remote/portal/sync caller: strictly confined to session/project roots and allowed data subdirs.
+    Confined,
+    /// Local admin reading/saving files via HTTP API: any local disk path except blirp secret files.
+    LocalAdminReadWrite,
+    /// Local admin opening in OS file manager / editor / default app: any local disk path.
+    LocalAdminOpen,
+}
+
+/// Whether `target` is one of blirp's own secrets inside its data folder
+/// (`runtime.json`, `identity.key`, `secrets/`, `tls/`), which are never
+/// served or written, not even to a local admin.
+pub(crate) fn is_blirp_secret_path(target: &Path, data_canon: &Path) -> bool {
+    let target_key = blirp_core::paths::path_key(target);
+    if !target_key.starts_with(blirp_core::paths::path_key(data_canon)) {
+        return false;
+    }
+    ["runtime.json", "identity.key", "secrets", "tls"]
+        .iter()
+        .any(|name| target_key.starts_with(blirp_core::paths::path_key(&data_canon.join(name))))
+}
+
+/// `~` or `~/...` (`~\...`) under the user's home directory; `None` for any
+/// other spelling.
+pub(crate) fn expand_tilde(raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        blirp_core::paths::user_home()
+    } else if raw.starts_with("~/") || raw.starts_with("~\\") {
+        Some(blirp_core::paths::user_home()?.join(&raw[2..]))
+    } else {
+        None
+    }
+}
+
+fn not_local_disk() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "path_outside_root",
+        "path must be a local disk path",
+    )
+}
+
+fn secret_path_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "path_in_data_dir",
+        "blirp's secret files are not served",
+    )
+}
+
+/// Resolve a session-scoped file or directory path.
 ///
 /// - When `raw_path` is `None` or empty, opens `session.cwd`.
-/// - Relative paths are resolved under `session.cwd`.
-/// - Local-absolute paths are canonicalized directly.
-/// - Canonical target must stay inside `session.cwd`, a local root of
-///   `session.project_id` on this machine, the project workspace dir, or
-///   this session's uploads dir, and must never enter `data_dir` outside
-///   this session's own uploads dir, this non-chat project's workspace dir,
-///   or this session's own worktree under `worktrees/`.
+/// - Relative paths are resolved under `session.cwd`; local admins may also
+///   spell paths under their home directory as `~/...`.
+/// - Absolute paths must be local disk paths (never UNC shares or devices),
+///   also after following symlinks.
+/// - [`SessionPathScope::Confined`]: the canonical target must stay inside
+///   `session.cwd`, a local root of `session.project_id` on this machine,
+///   the project workspace dir, or this session's uploads dir, and must
+///   never enter `data_dir` outside this session's own uploads dir, this
+///   non-chat project's workspace dir, or this session's own worktree under
+///   `worktrees/`.
+/// - [`SessionPathScope::LocalAdminReadWrite`]: any local path except
+///   blirp's secret files ([`is_blirp_secret_path`]).
+/// - [`SessionPathScope::LocalAdminOpen`]: any local path.
+///
+/// The second value is the path relative to `session.cwd` when inside it.
 pub(crate) fn resolve_session_path(
     s: &SharedState,
     session: &Session,
     raw_path: Option<&str>,
+    scope: SessionPathScope,
 ) -> ApiResult<(PathBuf, Option<String>)> {
     if let Some(raw) = raw_path
         && raw.contains('\0')
@@ -2816,24 +2878,21 @@ pub(crate) fn resolve_session_path(
     let candidate = match trimmed {
         None => cwd_path.clone(),
         Some(raw) => {
-            let p = Path::new(raw);
+            let expanded = if scope == SessionPathScope::Confined {
+                None
+            } else {
+                expand_tilde(raw)
+            };
+            let p = expanded.as_deref().unwrap_or_else(|| Path::new(raw));
             if p.is_absolute() {
                 if !blirp_core::paths::is_local_absolute(p) {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "path_outside_root",
-                        "path must be a local disk path",
-                    ));
+                    return Err(not_local_disk());
                 }
                 p.to_path_buf()
             } else {
                 #[cfg(windows)]
                 if raw.starts_with("\\\\") || raw.starts_with("//") {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "path_outside_root",
-                        "path must be a local disk path",
-                    ));
+                    return Err(not_local_disk());
                 }
                 if p.components()
                     .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
@@ -2851,20 +2910,84 @@ pub(crate) fn resolve_session_path(
 
     let data_canon =
         dunce::canonicalize(s.paths.home()).unwrap_or_else(|_| s.paths.home().to_path_buf());
+    let canonical_cwd = dunce::canonicalize(&cwd_path).ok();
+
+    let target = match scope {
+        SessionPathScope::Confined => {
+            let (allowed_roots, allowed_data_subdirs) =
+                session_allowed_roots(s, session, &data_canon, canonical_cwd.as_deref())?;
+            let target = match dunce::canonicalize(&candidate) {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let probe = resolve_lexical_deepest(&candidate);
+                    check_session_confinement(
+                        &probe,
+                        &allowed_roots,
+                        &data_canon,
+                        &allowed_data_subdirs,
+                    )?;
+                    return Err(ApiError::not_found("path"));
+                }
+                Err(e) => return Err(ApiError::bad_request(format!("cannot access path: {e}"))),
+            };
+            check_session_confinement(&target, &allowed_roots, &data_canon, &allowed_data_subdirs)?;
+            target
+        }
+        SessionPathScope::LocalAdminReadWrite | SessionPathScope::LocalAdminOpen => {
+            let target = match dunce::canonicalize(&candidate) {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if scope == SessionPathScope::LocalAdminReadWrite
+                        && is_blirp_secret_path(&resolve_lexical_deepest(&candidate), &data_canon)
+                    {
+                        return Err(secret_path_error());
+                    }
+                    return Err(ApiError::not_found("path"));
+                }
+                Err(e) => return Err(ApiError::bad_request(format!("cannot access path: {e}"))),
+            };
+            if scope == SessionPathScope::LocalAdminReadWrite
+                && is_blirp_secret_path(&target, &data_canon)
+            {
+                return Err(secret_path_error());
+            }
+            // A symlink may lead to a network share.
+            if !blirp_core::paths::is_local_absolute(&target) {
+                return Err(not_local_disk());
+            }
+            target
+        }
+    };
+
+    let rel_path = canonical_cwd
+        .as_deref()
+        .and_then(|cwd| strip_prefix_ci(&target, cwd))
+        .map(|rel| rel_slash_string(&rel));
+
+    Ok((target, rel_path))
+}
+
+/// Roots a confined caller may reach for `session`, and the parts of the
+/// data folder among them.
+fn session_allowed_roots(
+    s: &SharedState,
+    session: &Session,
+    data_canon: &Path,
+    canonical_cwd: Option<&Path>,
+) -> ApiResult<(Vec<PathBuf>, Vec<PathBuf>)> {
     let worktrees_key = blirp_core::paths::path_key(&data_canon.join("worktrees"));
     let is_chat_project = s
         .store
         .get_project(&session.project_id)?
         .is_some_and(|p| p.chats);
 
-    let canonical_cwd = dunce::canonicalize(&cwd_path).ok();
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     let mut allowed_data_subdirs: Vec<PathBuf> = Vec::new();
-    if let Some(ref c) = canonical_cwd {
-        allowed_roots.push(c.clone());
+    if let Some(c) = canonical_cwd {
+        allowed_roots.push(c.to_path_buf());
         let cwd_key = blirp_core::paths::path_key(c);
         if cwd_key.starts_with(&worktrees_key) && cwd_key != worktrees_key {
-            allowed_data_subdirs.push(c.clone());
+            allowed_data_subdirs.push(c.to_path_buf());
         }
     }
     for root in s.store.local_roots(&session.project_id, &s.machine.id)? {
@@ -2885,25 +3008,7 @@ pub(crate) fn resolve_session_path(
         allowed_roots.push(c.clone());
         allowed_data_subdirs.push(c);
     }
-
-    let target = match dunce::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let probe = resolve_lexical_deepest(&candidate);
-            check_session_confinement(&probe, &allowed_roots, &data_canon, &allowed_data_subdirs)?;
-            return Err(ApiError::not_found("path"));
-        }
-        Err(e) => return Err(ApiError::bad_request(format!("cannot access path: {e}"))),
-    };
-
-    check_session_confinement(&target, &allowed_roots, &data_canon, &allowed_data_subdirs)?;
-
-    let rel_path = canonical_cwd
-        .as_deref()
-        .and_then(|cwd| strip_prefix_ci(&target, cwd))
-        .map(|rel| rel_slash_string(&rel));
-
-    Ok((target, rel_path))
+    Ok((allowed_roots, allowed_data_subdirs))
 }
 
 fn mtime_ms(m: &std::fs::Metadata) -> Option<i64> {
@@ -2918,8 +3023,9 @@ fn read_session_file_inner(
     s: &SharedState,
     session: &Session,
     raw_path: Option<&str>,
+    scope: SessionPathScope,
 ) -> ApiResult<SessionFileResponse> {
-    let (target, rel_path) = resolve_session_path(s, session, raw_path)?;
+    let (target, rel_path) = resolve_session_path(s, session, raw_path, scope)?;
     if target.is_dir() {
         let read = std::fs::read_dir(&target)
             .map_err(|e| ApiError::bad_request(format!("cannot list directory: {e}")))?;
@@ -3026,6 +3132,7 @@ fn save_session_file_inner(
     s: &SharedState,
     session: &Session,
     body: &SaveSessionFileRequest,
+    scope: SessionPathScope,
 ) -> ApiResult<SessionFileResponse> {
     if body.path.trim().is_empty() {
         return Err(ApiError::bad_request("path is required"));
@@ -3044,7 +3151,7 @@ fn save_session_file_inner(
             "file content cannot contain NUL bytes",
         ));
     }
-    let (target, rel_path) = resolve_session_path(s, session, Some(&body.path))?;
+    let (target, rel_path) = resolve_session_path(s, session, Some(&body.path), scope)?;
     let meta = std::fs::metadata(&target)
         .map_err(|e| ApiError::bad_request(format!("cannot stat file: {e}")))?;
     if !meta.is_file() {
@@ -3091,12 +3198,17 @@ async fn get_session_file(
     }
     let st = s.clone();
     let raw_path = q.path;
+    let scope = if principal.admin {
+        SessionPathScope::LocalAdminReadWrite
+    } else {
+        SessionPathScope::Confined
+    };
     let resp = blocking(move || {
         let session = st
             .store
             .get_session(&id)?
             .ok_or_else(|| ApiError::not_found("session"))?;
-        read_session_file_inner(&st, &session, raw_path.as_deref())
+        read_session_file_inner(&st, &session, raw_path.as_deref(), scope)
     })
     .await?;
     Ok(Json(resp).into_response())
@@ -3123,12 +3235,17 @@ async fn save_session_file(
         .await;
     }
     let st = s.clone();
+    let scope = if principal.admin {
+        SessionPathScope::LocalAdminReadWrite
+    } else {
+        SessionPathScope::Confined
+    };
     let resp = blocking(move || {
         let session = st
             .store
             .get_session(&id)?
             .ok_or_else(|| ApiError::not_found("session"))?;
-        save_session_file_inner(&st, &session, &body)
+        save_session_file_inner(&st, &session, &body, scope)
     })
     .await?;
     Ok(Json(resp).into_response())
@@ -3232,39 +3349,66 @@ mod tests {
         let (dir, state, session, cwd, extra_root) = test_state_and_session();
 
         // Empty/omitted resolves to session.cwd
-        let (p_none, rel_none) = resolve_session_path(&state, &session, None).unwrap();
+        let (p_none, rel_none) =
+            resolve_session_path(&state, &session, None, SessionPathScope::Confined).unwrap();
         assert_eq!(p_none, dunce::canonicalize(&cwd).unwrap());
         assert_eq!(rel_none.as_deref(), Some(""));
 
         // Relative file under cwd
-        let (p_rel, rel) = resolve_session_path(&state, &session, Some("src/main.rs")).unwrap();
+        let (p_rel, rel) = resolve_session_path(
+            &state,
+            &session,
+            Some("src/main.rs"),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(p_rel, dunce::canonicalize(cwd.join("src/main.rs")).unwrap());
         assert_eq!(rel.as_deref(), Some("src/main.rs"));
 
         // Local-absolute file under another project root on this machine
         let extra_file = extra_root.join("extra.txt");
-        let (p_extra, rel_extra) =
-            resolve_session_path(&state, &session, Some(&extra_file.display().to_string()))
-                .unwrap();
+        let (p_extra, rel_extra) = resolve_session_path(
+            &state,
+            &session,
+            Some(&extra_file.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(p_extra, dunce::canonicalize(&extra_file).unwrap());
         assert_eq!(rel_extra, None);
 
         // `..` escape is blocked
-        let err = resolve_session_path(&state, &session, Some("../outside.txt")).unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some("../outside.txt"),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_outside_root");
 
         // Outside absolute path is blocked
         let outside = dir.path().join("outside.txt");
-        let err = resolve_session_path(&state, &session, Some(&outside.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&outside.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_outside_root");
 
         // ~/.blirp/runtime.json is blocked with path_in_data_dir
         let runtime = dir.path().join(".blirp/runtime.json");
-        let err = resolve_session_path(&state, &session, Some(&runtime.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&runtime.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
 
@@ -3273,8 +3417,13 @@ mod tests {
         std::fs::create_dir_all(&upload_dir).unwrap();
         let uploaded = upload_dir.join("notes.txt");
         std::fs::write(&uploaded, "uploaded text").unwrap();
-        let (p_up, rel_up) =
-            resolve_session_path(&state, &session, Some(&uploaded.display().to_string())).unwrap();
+        let (p_up, rel_up) = resolve_session_path(
+            &state,
+            &session,
+            Some(&uploaded.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(p_up, dunce::canonicalize(&uploaded).unwrap());
         assert_eq!(rel_up, None);
 
@@ -3283,10 +3432,151 @@ mod tests {
         std::fs::create_dir_all(&other_upload_dir).unwrap();
         let other_file = other_upload_dir.join("secret.txt");
         std::fs::write(&other_file, "nope").unwrap();
-        let err = resolve_session_path(&state, &session, Some(&other_file.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&other_file.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
+    }
+
+    #[test]
+    fn local_admin_path_access_allows_outside_files_and_blocks_secrets_and_unc() {
+        let (dir, state, session, _cwd, _extra_root) = test_state_and_session();
+        let rw = SessionPathScope::LocalAdminReadWrite;
+        let open = SessionPathScope::LocalAdminOpen;
+
+        // Outside every root: readable by a local admin, with no rel_path.
+        let outside = dir.path().join("outside.txt");
+        let outside_str = outside.display().to_string();
+        let (p, rel) = resolve_session_path(&state, &session, Some(&outside_str), rw).unwrap();
+        assert_eq!(p, dunce::canonicalize(&outside).unwrap());
+        assert_eq!(rel, None);
+        let file = read_session_file_inner(&state, &session, Some(&outside_str), rw).unwrap();
+        assert_eq!(file.content.as_deref(), Some("top secret"));
+        assert_eq!(file.rel_path, None);
+
+        // Relative paths inside cwd still report rel_path.
+        let (_, rel) = resolve_session_path(&state, &session, Some("src/main.rs"), rw).unwrap();
+        assert_eq!(rel.as_deref(), Some("src/main.rs"));
+
+        // `~/...` expands to the user's home directory.
+        let home = blirp_core::paths::user_home().unwrap();
+        let home_tmp = tempfile::tempdir_in(&home).unwrap();
+        let home_file = home_tmp.path().join("tilde.txt");
+        std::fs::write(&home_file, "from home").unwrap();
+        let tmp_name = home_tmp.path().file_name().unwrap().to_string_lossy();
+        for sep in ["/", "\\"] {
+            let tilde = format!("~{sep}{tmp_name}{sep}tilde.txt");
+            if sep == "\\" && !cfg!(windows) {
+                continue;
+            }
+            let (p, _) = resolve_session_path(&state, &session, Some(&tilde), rw).unwrap();
+            assert_eq!(p, dunce::canonicalize(&home_file).unwrap());
+        }
+        // A confined caller never expands `~`.
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&format!("~/{tmp_name}/tilde.txt")),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        // blirp's secret files stay off limits, existing or not.
+        let data_dir = dir.path().join(".blirp");
+        std::fs::write(data_dir.join("identity.key"), "key").unwrap();
+        std::fs::create_dir_all(data_dir.join("secrets")).unwrap();
+        std::fs::write(data_dir.join("secrets/provider.json"), "{}").unwrap();
+        std::fs::create_dir_all(data_dir.join("tls")).unwrap();
+        std::fs::write(data_dir.join("tls/cert.pem"), "pem").unwrap();
+        for secret in [
+            data_dir.join("runtime.json"),
+            data_dir.join("identity.key"),
+            data_dir.join("secrets"),
+            data_dir.join("secrets/provider.json"),
+            data_dir.join("secrets/missing.json"),
+            data_dir.join("tls/cert.pem"),
+        ] {
+            let err =
+                resolve_session_path(&state, &session, Some(&secret.display().to_string()), rw)
+                    .unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", secret.display());
+            assert_eq!(err.code, "path_in_data_dir");
+        }
+        let err = save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: data_dir.join("runtime.json").display().to_string(),
+                content: "hacked".into(),
+            },
+            rw,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "path_in_data_dir");
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("runtime.json")).unwrap(),
+            r#"{"token":"secret"}"#
+        );
+        // Other files of the data folder are fine for a local admin.
+        std::fs::write(data_dir.join("notes.txt"), "plain").unwrap();
+        resolve_session_path(
+            &state,
+            &session,
+            Some(&data_dir.join("notes.txt").display().to_string()),
+            rw,
+        )
+        .unwrap();
+
+        // Saving outside the roots works for a local admin.
+        save_session_file_inner(
+            &state,
+            &session,
+            &SaveSessionFileRequest {
+                path: outside_str.clone(),
+                content: "edited".into(),
+            },
+            rw,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "edited");
+
+        // Missing outside file -> 404.
+        let missing = dir.path().join("missing.txt").display().to_string();
+        let err = resolve_session_path(&state, &session, Some(&missing), rw).unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        let err = resolve_session_path(&state, &session, Some(&missing), open).unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        // Opening: outside files are fine.
+        let (p, _) = resolve_session_path(&state, &session, Some(&outside_str), open).unwrap();
+        assert_eq!(p, dunce::canonicalize(&outside).unwrap());
+
+        // NUL bytes are refused everywhere.
+        for scope in [SessionPathScope::Confined, rw, open] {
+            let err = resolve_session_path(&state, &session, Some("a\0b"), scope).unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        }
+
+        // Network shares and devices are refused in every scope.
+        #[cfg(windows)]
+        for unc in [
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\\.\pipe\blirp",
+            r"\\?\UNC\server\share\file.txt",
+        ] {
+            for scope in [SessionPathScope::Confined, rw, open] {
+                let err = resolve_session_path(&state, &session, Some(unc), scope).unwrap_err();
+                assert_eq!(err.status, StatusCode::FORBIDDEN, "{unc} {scope:?}");
+                assert_eq!(err.code, "path_outside_root", "{unc} {scope:?}");
+            }
+        }
     }
 
     #[test]
@@ -3300,9 +3590,13 @@ mod tests {
         std::fs::create_dir_all(&own_upload_dir).unwrap();
         let own_upload = own_upload_dir.join("ok.txt");
         std::fs::write(&own_upload, "mine").unwrap();
-        let (resolved, _) =
-            resolve_session_path(&state, &session, Some(&own_upload.display().to_string()))
-                .unwrap();
+        let (resolved, _) = resolve_session_path(
+            &state,
+            &session,
+            Some(&own_upload.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(resolved, dunce::canonicalize(&own_upload).unwrap());
 
         // Another session's uploads dir -> rejected with 403 path_in_data_dir
@@ -3310,8 +3604,13 @@ mod tests {
         std::fs::create_dir_all(&other_upload_dir).unwrap();
         let other_upload = other_upload_dir.join("secret.txt");
         std::fs::write(&other_upload, "not mine").unwrap();
-        let err = resolve_session_path(&state, &session, Some(&other_upload.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&other_upload.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
 
@@ -3320,8 +3619,13 @@ mod tests {
         std::fs::create_dir_all(&other_ws_dir).unwrap();
         let other_ws = other_ws_dir.join("secret.txt");
         std::fs::write(&other_ws, "other project").unwrap();
-        let err = resolve_session_path(&state, &session, Some(&other_ws.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&other_ws.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
 
@@ -3330,8 +3634,13 @@ mod tests {
         std::fs::create_dir_all(&own_ws_dir).unwrap();
         let own_ws = own_ws_dir.join("ok.txt");
         std::fs::write(&own_ws, "own project").unwrap();
-        let (resolved, _) =
-            resolve_session_path(&state, &session, Some(&own_ws.display().to_string())).unwrap();
+        let (resolved, _) = resolve_session_path(
+            &state,
+            &session,
+            Some(&own_ws.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(resolved, dunce::canonicalize(&own_ws).unwrap());
 
         // Another session's worktree -> rejected with 403 path_in_data_dir
@@ -3339,8 +3648,13 @@ mod tests {
         std::fs::create_dir_all(&other_wt_dir).unwrap();
         let other_wt = other_wt_dir.join("secret.txt");
         std::fs::write(&other_wt, "other wt").unwrap();
-        let err = resolve_session_path(&state, &session, Some(&other_wt.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&other_wt.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
 
@@ -3350,12 +3664,21 @@ mod tests {
         let own_wt_file = own_wt_dir.join("ok.txt");
         std::fs::write(&own_wt_file, "own wt").unwrap();
         session.cwd = own_wt_dir.display().to_string();
-        let (resolved, _) =
-            resolve_session_path(&state, &session, Some(&own_wt_file.display().to_string()))
-                .unwrap();
+        let (resolved, _) = resolve_session_path(
+            &state,
+            &session,
+            Some(&own_wt_file.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(resolved, dunce::canonicalize(&own_wt_file).unwrap());
-        let err = resolve_session_path(&state, &session, Some(&other_wt.display().to_string()))
-            .unwrap_err();
+        let err = resolve_session_path(
+            &state,
+            &session,
+            Some(&other_wt.display().to_string()),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "path_in_data_dir");
     }
@@ -3365,7 +3688,8 @@ mod tests {
         let (dir, state, session, cwd, _extra_root) = test_state_and_session();
 
         // Directory listing sorts dirs first
-        let listing = read_session_file_inner(&state, &session, None).unwrap();
+        let listing =
+            read_session_file_inner(&state, &session, None, SessionPathScope::Confined).unwrap();
         assert_eq!(listing.kind, FileKind::Dir);
         assert_eq!(listing.content, None);
         assert_eq!(listing.entries.len(), 2);
@@ -3376,7 +3700,13 @@ mod tests {
         assert_eq!(listing.entries[1].kind, FileKind::File);
 
         // File read + save roundtrip
-        let file = read_session_file_inner(&state, &session, Some("src/main.rs")).unwrap();
+        let file = read_session_file_inner(
+            &state,
+            &session,
+            Some("src/main.rs"),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(file.kind, FileKind::File);
         assert_eq!(file.rel_path.as_deref(), Some("src/main.rs"));
         assert_eq!(file.content.as_deref(), Some("fn main() {}\n"));
@@ -3388,13 +3718,20 @@ mod tests {
                 path: "src/main.rs".into(),
                 content: "fn main() { println!(\"hi\"); }\n".into(),
             },
+            SessionPathScope::Confined,
         )
         .unwrap();
         assert_eq!(saved.kind, FileKind::File);
         assert_eq!(saved.content, None);
         assert_eq!(saved.size, "fn main() { println!(\"hi\"); }\n".len() as i64);
 
-        let reread = read_session_file_inner(&state, &session, Some("src/main.rs")).unwrap();
+        let reread = read_session_file_inner(
+            &state,
+            &session,
+            Some("src/main.rs"),
+            SessionPathScope::Confined,
+        )
+        .unwrap();
         assert_eq!(
             reread.content.as_deref(),
             Some("fn main() { println!(\"hi\"); }\n")
@@ -3403,7 +3740,13 @@ mod tests {
         // Reject binary file on read
         let bin = cwd.join("data.bin");
         std::fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
-        let err = read_session_file_inner(&state, &session, Some("data.bin")).unwrap_err();
+        let err = read_session_file_inner(
+            &state,
+            &session,
+            Some("data.bin"),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(err.code, "binary_file");
 
@@ -3414,7 +3757,13 @@ mod tests {
             vec![b'a'; super::super::files::MAX_FILE_BYTES as usize + 1],
         )
         .unwrap();
-        let err = read_session_file_inner(&state, &session, Some("big.txt")).unwrap_err();
+        let err = read_session_file_inner(
+            &state,
+            &session,
+            Some("big.txt"),
+            SessionPathScope::Confined,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(err.code, "file_too_large");
 
@@ -3426,6 +3775,7 @@ mod tests {
                 path: "src/main.rs".into(),
                 content: "bad\0content".into(),
             },
+            SessionPathScope::Confined,
         )
         .unwrap_err();
         assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -3439,6 +3789,7 @@ mod tests {
                 path: "src/main.rs".into(),
                 content: "a".repeat(super::super::files::MAX_FILE_BYTES as usize + 1),
             },
+            SessionPathScope::Confined,
         )
         .unwrap_err();
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -3453,6 +3804,7 @@ mod tests {
                 path: outside.display().to_string(),
                 content: "hacked".into(),
             },
+            SessionPathScope::Confined,
         )
         .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
@@ -3467,6 +3819,7 @@ mod tests {
                 path: "src".into(),
                 content: "nope".into(),
             },
+            SessionPathScope::Confined,
         )
         .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);

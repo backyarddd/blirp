@@ -564,6 +564,7 @@
         onopenmcp={() => (activePopup = { kind: 'mcp' })}
         onopensubagent={openChildSession}
         onnavigatefile={(next) => (openFileTarget = next)}
+        onopenmedia={(it) => (lightboxItem = it)}
       />
     {/if}
   </div>

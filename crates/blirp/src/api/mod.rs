@@ -592,10 +592,12 @@ async fn check_origin(req: Request, next: Next) -> Response {
 /// WebAssembly execution, no JS `eval`), with `blob:` workers for worker
 /// threads. Inline styles are allowed because xterm.js and Svelte `style:`
 /// directives set element styles. Images allow `data:` for generated QR codes
-/// and icons.
+/// and icons. Frames allow `blob:` so the file viewer can preview PDFs in an
+/// inline `<iframe>`; plugins stay off (`object-src 'none'`) and the app
+/// itself can never be framed (`frame-ancestors 'none'`).
 const CSP_BASE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; \
-form-action 'self'; frame-ancestors 'none'";
+img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; frame-src 'self' blob:; object-src 'none'; \
+base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 /// `connect-src` names the same-origin WebSocket URLs explicitly: older
 /// browsers do not match `ws:`/`wss:` against `'self'`. On the loopback
@@ -690,6 +692,9 @@ mod tests {
         assert!(p.contains("default-src 'self';"));
         assert!(p.contains("script-src 'self' 'wasm-unsafe-eval' blob:;"));
         assert!(p.contains("worker-src 'self' blob:;"));
+        assert!(p.contains("frame-src 'self' blob:;"));
+        assert!(p.contains("object-src 'none';"));
+        assert!(p.contains("frame-ancestors 'none';"));
         assert!(p.ends_with(
             "connect-src 'self' ws://127.0.0.1:47770 wss://127.0.0.1:47770 http://ipc.localhost ipc:"
         ));

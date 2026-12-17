@@ -227,6 +227,21 @@ export function errorMessage(e: unknown): string {
   return String(e);
 }
 
+/**
+ * In the desktop app, let the webview hand foreground rights to the app the daemon is about to
+ * launch, so it comes to the front instead of flashing in the taskbar.
+ */
+async function prepareDesktopOpen(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') return;
+  try {
+    await invoke('allow_foreground');
+  } catch {
+    // Older desktop shell without `allow_foreground`; daemon foreground fallback still runs.
+  }
+}
+
 const enc = encodeURIComponent;
 const p = (id: string): string => `/api/projects/${enc(id)}`;
 const s = (id: string): string => `/api/sessions/${enc(id)}`;
@@ -313,7 +328,10 @@ export const api = {
     /** Admin: back from the Trash, with the folders it had on this machine. */
     restore: (id: string) => request<ProjectSummary>('POST', `${p(id)}/restore`),
     /** Admin: `path` is one of its folders on this machine or its blirp workspace. */
-    open: (id: string, target: OpenTarget, path: string) => request<void>('POST', `${p(id)}/open`, { target, path }),
+    open: async (id: string, target: OpenTarget, path: string): Promise<void> => {
+      await prepareDesktopOpen();
+      return request<void>('POST', `${p(id)}/open`, { target, path });
+    },
     merge: (id: string, into: string) => request<ProjectSummary>('POST', `${p(id)}/merge`, { into }),
     memory: (id: string) => request<ProjectMemory>('GET', `${p(id)}/memory`),
     putBrief: (id: string, body_md: string) => request<Brief>('PUT', `${p(id)}/brief`, { body_md }),
@@ -421,12 +439,14 @@ export const api = {
     rename: (id: string, title: string | null) => request<Session>('PATCH', s(id), { title }),
     /** Into another project, or into Chats with `null`; subagents and the records it produced move along. */
     move: (id: string, project_id: string | null) => request<Session>('POST', `${s(id)}/move`, { project_id }),
-    open: (id: string, target: OpenTarget, path?: string, line?: number | null) =>
-      request<void>('POST', `${s(id)}/open`, {
+    open: async (id: string, target: OpenTarget, path?: string, line?: number | null): Promise<void> => {
+      await prepareDesktopOpen();
+      return request<void>('POST', `${s(id)}/open`, {
         target,
         ...(path !== undefined ? { path } : {}),
         ...(line != null ? { line } : {}),
-      }),
+      });
+    },
     /** Read a file or list a directory within the session's workspace. */
     file: (id: string, path?: string): Promise<SessionFileResponse> =>
       request<SessionFileResponse>('GET', `${s(id)}/file`, undefined, path ? { path } : undefined),

@@ -100,6 +100,19 @@ export function extractMediaPaths(markdown: string): ExtractedMedia[] {
 interface MediaCacheEntry {
   url: string;
   etag: string | null;
+  /** Canonical on-disk path the daemon served (`X-Blirp-Resolved-Path`), when it sent one. */
+  resolvedPath: string | null;
+}
+
+/** Decode the percent-encoded `X-Blirp-Resolved-Path` header, or `null` when absent/empty. */
+export function parseResolvedPathHeader(res: Response): string | null {
+  const raw = res.headers.get('x-blirp-resolved-path')?.trim();
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 const MAX_MEDIA_CACHE_ENTRIES = 80;
@@ -159,6 +172,7 @@ function runFetch(key: string, sessionId: string, filePath: string): Promise<str
       const res = await fetch(url, { cache: 'no-cache', headers });
 
       if (res.status === 304 && cached) {
+        cached.resolvedPath = parseResolvedPathHeader(res) ?? cached.resolvedPath;
         mediaCache.delete(key);
         mediaCache.set(key, cached);
         return cached.url;
@@ -185,7 +199,11 @@ function runFetch(key: string, sessionId: string, filePath: string): Promise<str
       const nextUrl = URL.createObjectURL(blob);
       const prev = mediaCache.get(key);
       mediaCache.delete(key);
-      mediaCache.set(key, { url: nextUrl, etag: res.headers.get('etag') });
+      mediaCache.set(key, {
+        url: nextUrl,
+        etag: res.headers.get('etag'),
+        resolvedPath: parseResolvedPathHeader(res),
+      });
       if (prev && prev.url !== nextUrl) {
         retireBlobUrl(prev.url);
       }
@@ -236,6 +254,11 @@ export function fetchSessionMedia(sessionId: string, filePath: string): Promise<
   }
 
   return runFetch(key, sessionId, filePath);
+}
+
+/** The on-disk path the daemon resolved for a cached media fetch, or `null` if unknown. */
+export function getMediaResolvedPath(sessionId: string, filePath: string): string | null {
+  return mediaCache.get(`${sessionId}::${filePath}`)?.resolvedPath ?? null;
 }
 
 export type UserTextSegment =
@@ -423,4 +446,15 @@ export function renumberImageTokensAbove(
   });
   const nextCaret = Math.max(0, Math.min(text.length, caret + delta));
   return { text, caret: nextCaret };
+}
+
+/**
+ * The preview kind for a file the viewer should render as media instead of text, or `null`.
+ * An SVG opened at a line (`#L10`) is shown as source in the code editor.
+ */
+export function isPreviewableMedia(path: string, line: number | null): Exclude<MediaKind, 'file'> | null {
+  const kind = mediaKindFromPath(path);
+  if (kind === 'file') return null;
+  if (line != null && (path.split(/[?#]/)[0] ?? path).toLowerCase().endsWith('.svg')) return null;
+  return kind;
 }

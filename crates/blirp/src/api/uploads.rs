@@ -55,6 +55,37 @@ fn media_content_type(path: &Path) -> Option<(&'static str, bool)> {
     }
 }
 
+/// The canonical on-disk path a `/media` request was served from, sent to
+/// the local user only (percent-encoded UTF-8, see [`percent_encode_path`]).
+const RESOLVED_PATH_HEADER: header::HeaderName =
+    header::HeaderName::from_static("x-blirp-resolved-path");
+
+/// 403 `path_outside_root` for UNC / network paths, which are never served.
+fn non_local_path() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "path_outside_root",
+        "path must be a local disk path",
+    )
+}
+
+/// Percent-encode `s` as UTF-8 so it is a valid HTTP header value that
+/// `decodeURIComponent` restores: unreserved characters and the path
+/// separators `/`, `\` and `:` stay as they are; everything else
+/// (including `%`, spaces, controls and non-ASCII bytes) becomes `%XX`.
+fn percent_encode_path(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/\\:".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     for raw in req_headers
         .get_all(header::IF_NONE_MATCH)
@@ -116,16 +147,26 @@ async fn media(
 
     let store = s.store.clone();
     let paths = s.paths.clone();
+    let machine_id = s.machine.id.clone();
     let sid = id.clone();
     let raw_owned = raw.to_string();
-    let (bytes, content_type, is_svg, etag) = blocking(move || {
+    let is_local_admin = principal.admin;
+    let (bytes, content_type, is_svg, etag, resolved) = blocking(move || {
         let sess = store
             .get_session(&sid)?
             .ok_or_else(|| ApiError::not_found("session"))?;
 
-        let raw_path = Path::new(&raw_owned);
+        let expanded = if is_local_admin {
+            super::harness::expand_tilde(&raw_owned)
+        } else {
+            None
+        };
+        let raw_path = expanded.as_deref().unwrap_or_else(|| Path::new(&raw_owned));
         if raw_path.is_absolute() && !blirp_core::paths::is_local_absolute(raw_path) {
-            return Err(ApiError::bad_request("non-local path rejected"));
+            return Err(non_local_path());
+        }
+        if cfg!(windows) && (raw_owned.starts_with("\\\\") || raw_owned.starts_with("//")) {
+            return Err(non_local_path());
         }
 
         let cwd_root = dunce::canonicalize(Path::new(&sess.cwd)).ok();
@@ -150,18 +191,35 @@ async fn media(
             .into_iter()
             .find_map(|cand| dunce::canonicalize(cand).ok())
             .ok_or_else(|| ApiError::not_found("media file"))?;
+        // A symlink may lead to a network share.
+        if !blirp_core::paths::is_local_absolute(&resolved) {
+            return Err(non_local_path());
+        }
 
-        let allowed = [&upload_root, &cwd_root].into_iter().any(|root| {
-            root.as_ref().is_some_and(|r| {
-                blirp_core::paths::path_key(&resolved).starts_with(blirp_core::paths::path_key(r))
-            })
-        });
-        if !allowed {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "path_outside_session",
-                "media file is outside the session folder and upload directory",
-            ));
+        let data_canon =
+            dunce::canonicalize(paths.home()).unwrap_or_else(|_| paths.home().to_path_buf());
+        if is_local_admin {
+            // The local user may preview any media file on this disk (agents
+            // write screenshots and recordings outside the project), except
+            // blirp's own secrets.
+            if super::harness::is_blirp_secret_path(&resolved, &data_canon) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "path_in_data_dir",
+                    "blirp's secret files are not served",
+                ));
+            }
+        } else {
+            check_media_confinement(
+                &store,
+                &paths,
+                &sess,
+                &machine_id,
+                &resolved,
+                &data_canon,
+                upload_root.as_deref(),
+                cwd_root.as_deref(),
+            )?;
         }
 
         let (ctype, is_svg) = media_content_type(&resolved).ok_or_else(|| {
@@ -183,9 +241,18 @@ async fn media(
             std::fs::read(&resolved).map_err(|e| ApiError::internal("reading media file", e))?;
         let hex_digest = hex::encode(Sha256::digest(&bytes));
         let etag = format!("\"{}\"", &hex_digest[..32]);
-        Ok((bytes, ctype, is_svg, etag))
+        Ok((bytes, ctype, is_svg, etag, resolved))
     })
     .await?;
+    // Only the local user learns host paths; portal devices never do.
+    let resolved_val = if principal.admin {
+        Some(
+            HeaderValue::from_str(&percent_encode_path(&resolved.to_string_lossy()))
+                .map_err(|e| ApiError::internal("building resolved-path header", e))?,
+        )
+    } else {
+        None
+    };
 
     let etag_val =
         HeaderValue::from_str(&etag).map_err(|e| ApiError::internal("building ETag header", e))?;
@@ -204,6 +271,9 @@ async fn media(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static("sandbox"),
             );
+        }
+        if let Some(v) = resolved_val {
+            hdrs.insert(RESOLVED_PATH_HEADER, v);
         }
         return Ok(resp);
     }
@@ -228,7 +298,75 @@ async fn media(
             HeaderValue::from_static("sandbox"),
         );
     }
+    if let Some(v) = resolved_val {
+        hdrs.insert(RESOLVED_PATH_HEADER, v);
+    }
     Ok(resp)
+}
+
+/// Confinement for callers that are not the local admin (portal devices,
+/// relayed requests): the file must be inside the session's upload dir,
+/// working directory, a local root of its project, or its non-chat project
+/// workspace, and never elsewhere in blirp's data folder.
+#[allow(clippy::too_many_arguments)]
+fn check_media_confinement(
+    store: &blirp_core::store::Store,
+    paths: &blirp_core::paths::Paths,
+    sess: &blirp_core::model::Session,
+    machine_id: &str,
+    resolved: &Path,
+    data_canon: &Path,
+    upload_root: Option<&Path>,
+    cwd_root: Option<&Path>,
+) -> ApiResult<()> {
+    use blirp_core::paths::path_key;
+    let is_chat_project = store
+        .get_project(&sess.project_id)?
+        .is_some_and(|p| p.chats);
+    let mut roots: Vec<PathBuf> = upload_root
+        .into_iter()
+        .chain(cwd_root)
+        .map(Path::to_path_buf)
+        .collect();
+    for root in store.local_roots(&sess.project_id, machine_id)? {
+        if let Ok(c) = dunce::canonicalize(&root) {
+            roots.push(c);
+        }
+    }
+    let mut data_subdirs: Vec<PathBuf> = upload_root.into_iter().map(Path::to_path_buf).collect();
+    if !is_chat_project
+        && let Ok(ws) = paths.workspace_dir(&sess.project_id)
+        && let Ok(c) = dunce::canonicalize(&ws)
+    {
+        roots.push(c.clone());
+        data_subdirs.push(c);
+    }
+    let worktrees_key = path_key(&data_canon.join("worktrees"));
+    if let Some(cwd) = cwd_root {
+        let cwd_key = path_key(cwd);
+        if cwd_key.starts_with(&worktrees_key) && cwd_key != worktrees_key {
+            data_subdirs.push(cwd.to_path_buf());
+        }
+    }
+
+    let key = path_key(resolved);
+    if key.starts_with(path_key(data_canon))
+        && !data_subdirs.iter().any(|d| key.starts_with(path_key(d)))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_in_data_dir",
+            "blirp's own data folder is not served",
+        ));
+    }
+    if !roots.iter().any(|r| key.starts_with(path_key(r))) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_outside_session",
+            "media file is outside the session folder and upload directory",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -495,6 +633,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp1.status(), StatusCode::OK);
+        // The local user is told the canonical path it was served from.
+        let expected_resolved =
+            percent_encode_path(&dunce::canonicalize(&img_path).unwrap().to_string_lossy());
+        assert_eq!(
+            resp1.headers().get(RESOLVED_PATH_HEADER).unwrap(),
+            expected_resolved.as_str()
+        );
         assert_eq!(
             resp1.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-cache"
@@ -535,6 +680,10 @@ mod tests {
         .unwrap();
         assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(resp2.headers().get(header::ETAG).unwrap(), etag1.as_str());
+        assert_eq!(
+            resp2.headers().get(RESOLVED_PATH_HEADER).unwrap(),
+            expected_resolved.as_str()
+        );
         assert_eq!(
             resp2.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-cache"
@@ -693,5 +842,152 @@ mod tests {
                 .unwrap(),
             "sandbox"
         );
+    }
+
+    #[test]
+    fn resolved_path_is_percent_encoded_utf8() {
+        assert_eq!(
+            percent_encode_path(r"C:\Users\me\été shot%.png"),
+            r"C:\Users\me\%C3%A9t%C3%A9%20shot%25.png"
+        );
+        assert_eq!(percent_encode_path("/tmp/a\nb"), "/tmp/a%0Ab");
+    }
+
+    async fn fetch(
+        state: &SharedState,
+        principal: Principal,
+        sid: &str,
+        path: &str,
+    ) -> ApiResult<Response> {
+        media(
+            State(state.clone()),
+            principal,
+            ApiPath(sid.to_string()),
+            ApiQuery(MediaQuery { path: path.into() }),
+            HeaderMap::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn media_local_admin_allows_outside_root_and_blocks_secrets_while_remote_stays_confined()
+    {
+        let (dir, state, session, cwd) = test_state_and_session();
+        let png = b"\x89PNG\r\n\x1a\nOUTSIDE";
+        let brain = dir.path().join(".gemini/antigravity-cli/brain/abc");
+        std::fs::create_dir_all(&brain).unwrap();
+        let outside_png = brain.join("shot.png");
+        std::fs::write(&outside_png, png).unwrap();
+        let outside = outside_png.display().to_string();
+
+        // Local admin: any local media file.
+        let resp = fetch(&state, Principal::local(), &session.id, &outside)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], png);
+
+        // ...but never blirp's secrets.
+        let data_dir = dir.path().join(".blirp");
+        std::fs::create_dir_all(data_dir.join("secrets")).unwrap();
+        std::fs::write(data_dir.join("secrets/leak.png"), png).unwrap();
+        std::fs::write(data_dir.join("runtime.json"), "{}").unwrap();
+        for secret in [
+            data_dir.join("secrets/leak.png"),
+            data_dir.join("runtime.json"),
+        ] {
+            let err = fetch(
+                &state,
+                Principal::local(),
+                &session.id,
+                &secret.display().to_string(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", secret.display());
+            assert_eq!(err.code, "path_in_data_dir");
+        }
+
+        // A remote (non-admin) caller stays confined to the session.
+        let remote = Principal {
+            control: true,
+            admin: false,
+            files: true,
+            device: Some("dev1".into()),
+            label: "portal".into(),
+        };
+        let err = fetch(&state, remote.clone(), &session.id, &outside)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_outside_session");
+        let err = fetch(
+            &state,
+            remote.clone(),
+            &session.id,
+            &data_dir.join("secrets/leak.png").display().to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "path_in_data_dir");
+        // Other data-folder files are blocked for remote callers too.
+        std::fs::write(data_dir.join("other.png"), png).unwrap();
+        let err = fetch(
+            &state,
+            remote.clone(),
+            &session.id,
+            &data_dir.join("other.png").display().to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "path_in_data_dir");
+        // `~` is not expanded for remote callers.
+        let err = fetch(&state, remote.clone(), &session.id, "~/x.png")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        // Inside the session folder still works.
+        std::fs::write(cwd.join("inside.png"), png).unwrap();
+        let resp = fetch(&state, remote.clone(), &session.id, "inside.png")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Host paths are never disclosed to remote callers, on 200 or 304.
+        assert!(resp.headers().get(RESOLVED_PATH_HEADER).is_none());
+        let etag = resp.headers().get(header::ETAG).unwrap().clone();
+        let mut inm = HeaderMap::new();
+        inm.insert(header::IF_NONE_MATCH, etag);
+        let resp = media(
+            State(state.clone()),
+            remote,
+            ApiPath(session.id.clone()),
+            ApiQuery(MediaQuery {
+                path: "inside.png".into(),
+            }),
+            inm,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp.headers().get(RESOLVED_PATH_HEADER).is_none());
+
+        #[cfg(windows)]
+        for unc in [r"\\server\share\a.png", "//server/share/a.png"] {
+            for p in [
+                Principal::local(),
+                Principal {
+                    admin: false,
+                    ..Principal::local()
+                },
+            ] {
+                let err = fetch(&state, p, &session.id, unc).await.unwrap_err();
+                assert_eq!(err.status, StatusCode::FORBIDDEN, "{unc}");
+                assert_eq!(err.code, "path_outside_root", "{unc}");
+            }
+        }
     }
 }

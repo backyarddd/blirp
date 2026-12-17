@@ -789,7 +789,7 @@ force?: boolean, };
 /**
  * Where `POST /api/sessions/:id/open` shows the session folder.
  */
-export type OpenTarget = "folder" | "editor";
+export type OpenTarget = "folder" | "editor" | "system";
 
 export type OpenSession = { target: OpenTarget, path?: string, line?: number, };
 

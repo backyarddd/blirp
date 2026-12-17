@@ -36,6 +36,7 @@ fn main() {
             "retry",
             "open_logs",
             "notify",
+            "allow_foreground",
         ]));
     if let Err(e) = tauri_build::try_build(attrs) {
         println!("cargo::error=tauri build step failed: {e:#}");

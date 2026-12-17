@@ -7,7 +7,7 @@
 //!
 //! Only the bundled loading page may call the three startup commands below
 //! (`capabilities/main.json`); the daemon's remote UI may only call `notify`
-//! (`capabilities/daemon-ui.json`, see `notify.rs`). The UI can also ask the
+//! (see `notify.rs`) and `allow_foreground` (`capabilities/daemon-ui.json`). The UI can also ask the
 //! shell for a relaunch after an update, by navigating to [`RESTART_PATH`] on
 //! the daemon's origin; the navigation is cancelled.
 
@@ -124,6 +124,28 @@ fn open_logs(app: AppHandle, shell: State<'_, Arc<Shell>>) -> Result<(), String>
     app.opener()
         .open_path(dir.display().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+/// Grant Windows foreground-window permission to external apps (Explorer,
+/// editors) about to be opened by the local daemon on the user's click.
+/// Limited to the daemon's own UI origin (`daemon-ui` capability).
+#[tauri::command]
+fn allow_foreground(webview: tauri::Webview, shell: State<'_, Arc<Shell>>) -> Result<(), String> {
+    if !webview.url().is_ok_and(|u| shell.is_daemon_url(&u)) {
+        return Err("not allowed from this page".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+        // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` takes an integer sentinel
+        // and does not dereference memory; ignoring failure is harmless because
+        // the daemon also runs its own foreground fallback.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+    }
+    Ok(())
 }
 
 /// Ensure the daemon runs, then log the window in. No-op while a start is
@@ -568,7 +590,8 @@ pub fn run() -> anyhow::Result<()> {
             startup_state,
             retry,
             open_logs,
-            notify::notify
+            notify::notify,
+            allow_foreground
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

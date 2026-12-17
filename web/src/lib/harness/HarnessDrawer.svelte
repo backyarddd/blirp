@@ -55,6 +55,7 @@
   import { isLive } from '../status';
   import { formatTime } from '../time';
   import FileEditorTab, { type OpenFileTarget } from './FileEditorTab.svelte';
+  import type { LightboxItem } from './MediaLightbox.svelte';
   import type { DrawerTab } from './HarnessHeader.svelte';
   import SubagentMiniSession from './SubagentMiniSession.svelte';
   import {
@@ -96,6 +97,7 @@
     onopenmcp?: () => void;
     onopensubagent?: (childSessionId: string) => void;
     onnavigatefile?: (next: OpenFileTarget) => void;
+    onopenmedia?: (item: LightboxItem) => void;
   }
 
   let {
@@ -118,6 +120,7 @@
     onopenmcp,
     onopensubagent,
     onnavigatefile,
+    onopenmedia,
   }: Props = $props();
 
   interface ReviewComment {
@@ -1092,6 +1095,7 @@
           active={tab === 'file'}
           refreshTick={diffTick + stream.fileActivityTick}
           onnavigate={onnavigatefile}
+          {onopenmedia}
         />
       </div>
     {/if}

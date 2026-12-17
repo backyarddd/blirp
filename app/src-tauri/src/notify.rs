@@ -199,8 +199,8 @@ mod tests {
         assert!(!allowed("http://127.0.0.1.evil.example/"));
         assert_eq!(
             cap["permissions"],
-            serde_json::json!(["allow-notify"]),
-            "the remote UI gets nothing but notify"
+            serde_json::json!(["allow-notify", "allow-allow-foreground"]),
+            "the remote UI gets nothing but notify and allow_foreground"
         );
     }
 }

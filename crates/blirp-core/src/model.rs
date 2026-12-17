@@ -1364,6 +1364,9 @@ pub enum OpenTarget {
     Folder,
     /// `$VISUAL`, `$EDITOR` or `code` when on PATH, else the OS default handler.
     Editor,
+    /// The OS default application for the file (Photos, a PDF viewer, ...);
+    /// a folder opens in the file manager. Executables and scripts are refused.
+    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
