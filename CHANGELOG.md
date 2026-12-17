@@ -10,6 +10,17 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-17
+
+### Added
+
+- **Inline media previews and OS default-app opener in Files**: `FileEditorTab` now previews local images (clickable to open the lightbox), video, audio, and PDFs (with `frame-src 'self' blob:` in the daemon CSP) inline instead of failing with a binary-file error, shows a clean card for non-text/large files, adds `OpenTarget::System` ("Open" with the OS default application while refusing executable, script, shortcut, `PATHEXT`, and extensionless files with `422 unsafe_file_type`), and renders clickable directory breadcrumbs for external and `~/` paths.
+
+### Fixed
+
+- **Local file, media, and folder access outside project roots**: allowed local admin clients (`principal.admin == true`) to view, edit, preview, open, and reveal any local disk file or folder (such as Antigravity brain artifacts, Claude plans, and `~/` paths) while keeping UNC/network paths (`403 path_outside_root`) and blirp secret files (`runtime.json`, `identity.key`, `secrets/`, `tls/`) blocked and preserving strict project-root confinement for remote/portal/sync callers; `GET /api/sessions/{id}/media` also returns `X-Blirp-Resolved-Path` for local admins so copy/open/reveal use the exact resolved file.
+- **Windows Explorer reveal, slash normalization, and foreground window focus**: replaced raw `explorer.exe` launches with Win32 `SHOpenFolderAndSelectItems` (file reveal) and `ShellExecuteExW` under STA COM (folder and default-app open) using normalized backslash paths without `\\?\` prefixes, added a Windows focus watcher that brings new or reused Windows 11 tabbed Explorer and launched app windows to the front, and added a daemon-origin-verified `allow_foreground` Tauri desktop command (`AllowSetForegroundWindow(ASFW_ANY)`) so opened folders and editors appear on top instead of hiding behind the browser or app.
+
 ## [0.7.3] - 2026-12-16
 
 ### Changed
@@ -784,7 +795,10 @@ done before it.
   all-or-nothing) and `blirp uninstall`; classic NSIS, MSI, DMG, deb, rpm
   and AppImage packages.
 
-[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/backyarddd/blirp/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/backyarddd/blirp/compare/v0.7.3...v0.7.4
+[0.7.3]: https://github.com/backyarddd/blirp/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/backyarddd/blirp/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/backyarddd/blirp/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/backyarddd/blirp/compare/v0.6.7...v0.7.0
 [0.6.7]: https://github.com/backyarddd/blirp/compare/v0.6.6...v0.6.7
