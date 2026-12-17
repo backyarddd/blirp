@@ -710,7 +710,8 @@ async fn harness_media_serving_and_memory_distill_end_to_end() {
     assert_eq!(media_ws.status(), reqwest::StatusCode::OK);
     assert_eq!(media_ws.bytes().await.unwrap().as_ref(), png_bytes);
 
-    // Reject non-media extension (.rs) and path traversal outside session cwd.
+    // Reject non-media extension (.rs), allow local admin outside-cwd PNGs,
+    // and still block blirp's own secret files.
     let bad_ext = td
         .http
         .get(media_url("code.rs"))
@@ -720,14 +721,28 @@ async fn harness_media_serving_and_memory_distill_end_to_end() {
         .unwrap();
     assert_eq!(bad_ext.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    let traversal = td
+    let outside = td
         .http
         .get(media_url("../outside.png"))
         .bearer_auth(&td.token)
         .send()
         .await
         .unwrap();
-    assert_eq!(traversal.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(outside.status(), reqwest::StatusCode::OK);
+    assert_eq!(outside.bytes().await.unwrap().as_ref(), png_bytes);
+
+    let secrets_dir = td.daemon.state.paths.secrets_dir();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let secret_png = secrets_dir.join("leak.png");
+    std::fs::write(&secret_png, png_bytes).unwrap();
+    let secret_resp = td
+        .http
+        .get(media_url(&secret_png.display().to_string()))
+        .bearer_auth(&td.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secret_resp.status(), reqwest::StatusCode::FORBIDDEN);
 
     // Wait for the initial turn to finish writing events before distilling.
     let deadline = Instant::now() + Duration::from_secs(10);
