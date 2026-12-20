@@ -10,6 +10,15 @@ so every tag needs one.
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-20
+
+### Fixed
+
+- **Bypass-mode policy guards and immutable approval UI**: narrowed `PolicyEngine`'s hard shell guard in `Bypass` mode so read-only commands inspecting `.git/config` or non-secret `BLIRP_HOME` paths (such as `logs/` or read-only DB queries) no longer trigger false `HIGH RISK` prompts, while keeping `.git/hooks`, `BLIRP_HOME` secrets (`runtime.json`, `identity.key`, `secrets/`, `tls/`), `..` traversals, directory-change escapes, recursive root scans, and mutating commands guarded; propagated hard-guard risk/reasons across CLI runtimes, stopped writing dead `harness_allowlist` entries for immutable guards, and hid non-functional `Allow session` / `Allow project` buttons (and the `a` shortcut) on immutable hard-guard cards in `HarnessStream`.
+- **Subagent provider routing, ACP 3-minute MCP timeouts, and Codex phantom children**: accepted `provider` alongside `provider_id` in `spawn_agent` so cross-provider calls no longer silently fall back to the parent provider; auto-promoted long-running foreground ACP `spawn_agent` calls to background at 150 s with an atomic CAS handoff before Antigravity's 180 s MCP deadline so children aren't stranded in `detached`; filtered non-spawn Codex collab control calls (`wait`, `close_agent`, `send_input`, etc.) out of child-session creation while preserving `collab_call_by_thread` routing; and disabled `code_mode` for `claude_code` sessions in `Plan` mode so Claude reviewers aren't instructed to call a plan-blocked `mcp__blirp__code_exec`.
+- **Usage accounting, telemetry hygiene, and secret redaction**: redacted secrets in `ToolOutputDelta`, `ToolCallFinished`, and `ToolCallStarted` inside `emit_locked` before persistence or broadcast; upserted duplicate `ToolCallStarted` frames by `(turn_id, call_id)` in place to eliminate Claude Code's 2:1 start-event inflation in SQLite; emitted `TurnStarted` and monotonic usage with `catalog.rs` cost fallback for external subagent children; guarded `backfill_session_tree` against zeroing parent `tokens_in` on mismatched child repairs; clamped `context_used` against `context_limit`; suppressed duplicate `runtime_protocol_error` events after runtime-emitted errors; normalized raw ACP shell command titles to `Shell`; and included `cache_read_tokens` + `cache_write_tokens` in `StatusPopup` provider and session token totals.
+- **Code Mode sandbox ergonomics and daemon log noise**: sanitized ANSI/control characters in `$().json()`, mapped blocked dynamic `import()` to an actionable sandbox hint, improved directory-read errors in `read_file`, added `WARN` logging for `code_exec` and runtime turn failures, deduplicated repeated file-sync mass-delete hold and P2P hub disconnect warnings, and slowed `SyncError::ReleaseMismatch` retries to 5 minutes (resetting to normal backoff after upgrade).
+
 ## [0.7.4] - 2026-12-17
 
 ### Added
