@@ -1129,13 +1129,17 @@ pub(crate) fn normalize_tool_call(
             }
         }
         ToolCategory::Shell => {
-            if is_noisy_title
-                || stripped.eq_ignore_ascii_case("run_command")
-                || stripped.eq_ignore_ascii_case("shell")
-            {
-                "Shell".to_string()
+            if matches!(
+                stripped.to_ascii_lowercase().as_str(),
+                "bash" | "powershell" | "shell" | "terminal"
+            ) {
+                if stripped.eq_ignore_ascii_case("shell") {
+                    "Shell".to_string()
+                } else {
+                    stripped.to_string()
+                }
             } else {
-                stripped.to_string()
+                "Shell".to_string()
             }
         }
         ToolCategory::Search => {
@@ -3377,6 +3381,28 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
                 !is_blirp_mcp_spawn_tool(unmatched),
                 "expected `{unmatched}` NOT to match is_blirp_mcp_spawn_tool"
             );
+        }
+    }
+
+    #[test]
+    fn normalize_shell_titles_preserves_only_recognized_shell_names() {
+        for (title, command, expected) in [
+            ("git status --short", "git status --short", "Shell"),
+            (
+                "cargo check --workspace",
+                "cargo check --workspace",
+                "Shell",
+            ),
+            ("Bash", "ls", "Bash"),
+            ("PowerShell", "dir", "PowerShell"),
+        ] {
+            let (name, category, _) = normalize_tool_call(
+                title,
+                Some("execute"),
+                serde_json::json!({ "command": command }),
+            );
+            assert_eq!(name, expected, "{title}");
+            assert_eq!(category, ToolCategory::Shell, "{title}");
         }
     }
 

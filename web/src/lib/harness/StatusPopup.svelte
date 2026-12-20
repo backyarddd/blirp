@@ -1,3 +1,22 @@
+<script module lang="ts">
+  import type { ProviderUsageSummary } from '../api/types.gen';
+
+  export function providerTotalTokens(
+    p: Pick<ProviderUsageSummary, 'tokens_in' | 'tokens_out' | 'cache_read_tokens' | 'cache_write_tokens'>,
+  ): number {
+    return p.tokens_in + p.tokens_out + p.cache_read_tokens + p.cache_write_tokens;
+  }
+
+  export function sessionTotalTokens(s: {
+    tokensIn: number;
+    tokensOut: number;
+    cacheRead: number;
+    cacheWrite: number;
+  }): number {
+    return s.tokensIn + s.tokensOut + s.cacheRead + s.cacheWrite;
+  }
+</script>
+
 <script lang="ts">
   import Activity from '@lucide/svelte/icons/activity';
   import Bot from '@lucide/svelte/icons/bot';
@@ -546,7 +565,10 @@
                   <span class="prov-right mono num tiny">
                     <span>{formatCost(p.today_usd)}</span>
                     <span class="faint">/ {formatCost(p.total_usd)}</span>
-                    <span class="faint">· {formatTokens(p.tokens_in + p.tokens_out)} tok</span>
+                    <span
+                      class="faint"
+                      title={`In ${formatTokens(p.tokens_in)} · Out ${formatTokens(p.tokens_out)} · Cache read ${formatTokens(p.cache_read_tokens)} · Cache write ${formatTokens(p.cache_write_tokens)}`}
+                    >· {formatTokens(providerTotalTokens(p))} tok</span>
                   </span>
                 </div>
               {/each}
@@ -558,8 +580,11 @@
   </div>
 
   <footer class="foot">
-    <span class="faint small mono num">
-      {formatTokens(stream.tokensIn + stream.tokensOut)} tok · {formatCost(stream.costUsd)}
+    <span
+      class="faint small mono num"
+      title={`In ${formatTokens(stream.tokensIn)} · Out ${formatTokens(stream.tokensOut)} · Cache read ${formatTokens(stream.cacheRead)} · Cache write ${formatTokens(stream.cacheWrite)}`}
+    >
+      {formatTokens(sessionTotalTokens(stream))} tok · {formatCost(stream.costUsd)}
     </span>
     <span class="faint small">
       {tab === 'overview' ? '/cost for quotas & spend' : '/status for session details'}

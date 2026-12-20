@@ -36,6 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const RELEASE_MISMATCH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+const REPEAT_WARN_INTERVAL: Duration = Duration::from_secs(1800);
 const LAN_DISCOVERY: Duration = Duration::from_secs(5);
 /// Hub: how often connected machines' `last_seen` advances (and presence is
 /// sent to the nodes) while nothing connects or disconnects.
@@ -1215,12 +1217,36 @@ async fn hub_compact_loop(inner: Arc<Inner>) {
 
 // ---------------------------------------------------------------- node
 
+fn should_emit_disconnect_warn(
+    last_msg: Option<&str>,
+    last_warn_at: Option<Instant>,
+    now: Instant,
+    msg: &str,
+) -> bool {
+    last_msg != Some(msg)
+        || last_warn_at.is_none_or(|t| now.saturating_duration_since(t) >= REPEAT_WARN_INTERVAL)
+}
+
+fn next_retry_delay(
+    result: &std::result::Result<(), SyncError>,
+    backoff: Duration,
+) -> (Duration, Duration) {
+    if matches!(result, Err(SyncError::ReleaseMismatch { .. })) {
+        (RELEASE_MISMATCH_RETRY_INTERVAL, BACKOFF_MIN)
+    } else {
+        (backoff, (backoff * 2).min(BACKOFF_MAX))
+    }
+}
+
 async fn node_loop(inner: Arc<Inner>) {
     let Role::Node { hub } = inner.role.clone() else {
         return;
     };
     let mut backoff = BACKOFF_MIN;
     let mut shutdown = inner.shutdown.clone();
+    let mut last_warn_msg: Option<String> = None;
+    let mut last_warn_at: Option<Instant> = None;
+    let mut suppressed_repeats: u32 = 0;
     loop {
         let started = Instant::now();
         let result = node_session(&inner, &hub).await;
@@ -1231,14 +1257,14 @@ async fn node_loop(inner: Arc<Inner>) {
             Ok(()) => "connection closed".to_string(),
             Err(e) => e.to_string(),
         };
-        tracing::warn!(error = %message, "hub connection lost; retrying");
-        {
+        let was_connected = {
             let mut st = lock(&inner.status);
-            if st.connected {
+            let connected = st.connected;
+            if connected {
                 *lock(&inner.hub_seen) = Some(blirp_core::now_ms());
             }
             st.connected = false;
-            st.last_error = Some(message);
+            st.last_error = Some(message.clone());
             st.update_needed = match &result {
                 Err(SyncError::ReleaseMismatch { peer_older: true }) => Some(UpdateNeeded::Hub),
                 Err(SyncError::ReleaseMismatch { peer_older: false }) => {
@@ -1246,6 +1272,30 @@ async fn node_loop(inner: Arc<Inner>) {
                 }
                 _ => None,
             };
+            connected
+        };
+        if was_connected || (started.elapsed() > BACKOFF_MAX && result.is_ok()) {
+            last_warn_msg = None;
+            last_warn_at = None;
+            suppressed_repeats = 0;
+        }
+        let now = Instant::now();
+        if should_emit_disconnect_warn(last_warn_msg.as_deref(), last_warn_at, now, &message) {
+            tracing::warn!(
+                error = %message,
+                suppressed_repeats,
+                "hub connection lost; retrying"
+            );
+            suppressed_repeats = 0;
+            last_warn_msg = Some(message);
+            last_warn_at = Some(now);
+        } else {
+            suppressed_repeats = suppressed_repeats.saturating_add(1);
+            tracing::debug!(
+                error = %message,
+                suppressed_repeats,
+                "hub connection lost; retrying"
+            );
         }
         // Other machines' presence came from the hub; unknown without it.
         lock(&inner.presence).clear();
@@ -1253,13 +1303,14 @@ async fn node_loop(inner: Arc<Inner>) {
         if started.elapsed() > BACKOFF_MAX {
             backoff = BACKOFF_MIN;
         }
+        let (sleep_for, next_backoff) = next_retry_delay(&result, backoff);
         let jitter =
             Duration::from_millis(u64::try_from(blirp_core::now_ms().rem_euclid(500)).unwrap_or(0));
         tokio::select! {
-            _ = tokio::time::sleep(backoff + jitter) => {}
+            _ = tokio::time::sleep(sleep_for + jitter) => {}
             _ = shutdown.changed() => return,
         }
-        backoff = (backoff * 2).min(BACKOFF_MAX);
+        backoff = next_backoff;
     }
 }
 
@@ -1378,5 +1429,59 @@ mod tests {
             "advertised {addr:?}"
         );
         ep.close().await;
+    }
+
+    #[test]
+    fn disconnect_warn_deduplicates_until_change_or_interval() {
+        let t0 = Instant::now();
+        assert!(should_emit_disconnect_warn(None, None, t0, "timed out"));
+        assert!(!should_emit_disconnect_warn(
+            Some("timed out"),
+            Some(t0),
+            t0 + Duration::from_secs(60),
+            "timed out",
+        ));
+        assert!(should_emit_disconnect_warn(
+            Some("timed out"),
+            Some(t0),
+            t0 + Duration::from_secs(10),
+            "connection refused",
+        ));
+        assert!(should_emit_disconnect_warn(
+            Some("timed out"),
+            Some(t0),
+            t0 + REPEAT_WARN_INTERVAL,
+            "timed out",
+        ));
+    }
+
+    #[test]
+    fn next_retry_delay_backs_off_or_slows_release_mismatch() {
+        let mismatch = Err(SyncError::ReleaseMismatch { peer_older: true });
+        assert_eq!(
+            next_retry_delay(&mismatch, BACKOFF_MIN),
+            (RELEASE_MISMATCH_RETRY_INTERVAL, BACKOFF_MIN)
+        );
+        let mismatch_self = Err(SyncError::ReleaseMismatch { peer_older: false });
+        assert_eq!(
+            next_retry_delay(&mismatch_self, Duration::from_secs(16)),
+            (RELEASE_MISMATCH_RETRY_INTERVAL, BACKOFF_MIN)
+        );
+        let transient = Err(SyncError::Connect {
+            what: "the hub".into(),
+            message: "timed out".into(),
+        });
+        assert_eq!(
+            next_retry_delay(&transient, BACKOFF_MIN),
+            (BACKOFF_MIN, Duration::from_secs(2))
+        );
+        assert_eq!(
+            next_retry_delay(&transient, Duration::from_secs(40)),
+            (Duration::from_secs(40), BACKOFF_MAX)
+        );
+        assert_eq!(
+            next_retry_delay(&Ok(()), BACKOFF_MAX),
+            (BACKOFF_MAX, BACKOFF_MAX)
+        );
     }
 }

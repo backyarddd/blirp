@@ -396,7 +396,25 @@ function makeShellTask(cmdString, cwdOverride = null, noThrow = false) {
     },
     nothrow() { _noThrow = true; return task; },
     text() { return run().then((r) => (r.stdout || '') + (r.stderr && !r.stdout ? r.stderr : '')); },
-    json() { return run().then((r) => JSON.parse(r.stdout)); },
+    json() {
+      return run().then((r) => {
+        // Strip ANSI CSI color/cursor sequences and stray non-whitespace control chars
+        // that CLIs emit even when piped, which otherwise break JSON.parse.
+        const cleaned = String(r.stdout ?? '')
+          .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+          .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+        try {
+          return JSON.parse(cleaned);
+        } catch (err) {
+          if (err instanceof SyntaxError || (err && err.name === 'SyntaxError')) {
+            throw new Error(
+              `$().json() failed: ${err.message} (stdout preview: ${JSON.stringify(cleaned.slice(0, 160))})`
+            );
+          }
+          throw err;
+        }
+      });
+    },
     then(onFulfilled, onRejected) { return run().then(onFulfilled, onRejected); },
     catch(onRejected) { return run().catch(onRejected); },
   };
@@ -646,6 +664,14 @@ async function handleEval(req) {
   } catch (err) {
     ok = false;
     errMsg = err && err.stack ? err.stack.split('\n').slice(0, 6).join('\n') : String(err);
+    if (
+      err &&
+      (err.code === 'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING' ||
+        String(err.message || err).includes('ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING'))
+    ) {
+      errMsg =
+        "Dynamic import() is blocked in Code Mode sandbox; use built-in async helpers (await read, write, edit, glob, grep, file, $) or require('path' | 'url' | 'crypto').";
+    }
   } finally {
     if (timer !== null) {
       clearTimeout(timer);

@@ -353,37 +353,62 @@ pub fn build_codex_approval_response(id: &JsonValue, decision: ApprovalDecision)
     })
 }
 
+fn is_codex_collab_spawn_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "wait"
+            | "wait_agent"
+            | "waitagent"
+            | "close"
+            | "close_agent"
+            | "closeagent"
+            | "send_input"
+            | "sendinput"
+            | "send_message"
+            | "sendmessage"
+            | "resume_agent"
+            | "resumeagent"
+            | "list_agents"
+            | "listagents"
+            | "status"
+    )
+}
+
 fn register_collab_threads_and_states(
     item: &JsonValue,
     call_id: &str,
+    register_threads: bool,
     state: &mut CodexStreamState,
     events: &mut Vec<HarnessEvent>,
 ) {
-    if let Some(arr) = item.get("receiverThreadIds").and_then(JsonValue::as_array) {
-        for tid in arr
-            .iter()
-            .filter_map(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            state
-                .collab_call_by_thread
-                .insert(tid.to_string(), call_id.to_string());
+    if register_threads {
+        if let Some(arr) = item.get("receiverThreadIds").and_then(JsonValue::as_array) {
+            for tid in arr
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state
+                    .collab_call_by_thread
+                    .insert(tid.to_string(), call_id.to_string());
+            }
         }
-    }
-    for key in ["receiverThreadId", "agentThreadId", "threadId"] {
-        if let Some(tid) = item
-            .get(key)
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            state
-                .collab_call_by_thread
-                .insert(tid.to_string(), call_id.to_string());
+        for key in ["receiverThreadId", "agentThreadId", "threadId"] {
+            if let Some(tid) = item
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state
+                    .collab_call_by_thread
+                    .insert(tid.to_string(), call_id.to_string());
+            }
         }
     }
     if let Some(states) = item.get("agentsStates").and_then(JsonValue::as_object) {
         for (tid, st_val) in states {
-            if !tid.is_empty() {
+            if register_threads && !tid.is_empty() {
                 state
                     .collab_call_by_thread
                     .insert(tid.clone(), call_id.to_string());
@@ -394,8 +419,17 @@ fn register_collab_threads_and_states(
                 .and_then(JsonValue::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
+                let target_call_id = if register_threads {
+                    call_id.to_string()
+                } else {
+                    state
+                        .collab_call_by_thread
+                        .get(tid)
+                        .cloned()
+                        .unwrap_or_else(|| call_id.to_string())
+                };
                 events.push(HarnessEvent::SubagentEvent {
-                    call_id: call_id.to_string(),
+                    call_id: target_call_id,
                     kind: "progress".to_string(),
                     text: text.to_string(),
                     tool_name: None,
@@ -928,9 +962,10 @@ pub fn parse_codex_notification(
                             }
                         });
                     state.tool_starts.insert(call_id.clone(), Instant::now());
-                    let started_at = blirp_core::now_ms();
-                    state.subagent_start_ms.insert(call_id.clone(), started_at);
-                    if state.active_subagents.insert(call_id.clone()) {
+                    let is_spawn = is_codex_collab_spawn_tool(&name);
+                    if is_spawn && state.active_subagents.insert(call_id.clone()) {
+                        let started_at = blirp_core::now_ms();
+                        state.subagent_start_ms.insert(call_id.clone(), started_at);
                         let desc = item
                             .get("description")
                             .or_else(|| item.get("role"))
@@ -975,7 +1010,13 @@ pub fn parse_codex_notification(
                         category: ToolCategory::Agent,
                         input_preview,
                     });
-                    register_collab_threads_and_states(item, &call_id, state, &mut events);
+                    register_collab_threads_and_states(
+                        item,
+                        &call_id,
+                        is_spawn,
+                        state,
+                        &mut events,
+                    );
                 }
                 "reasoning" => {
                     state.thinking_started = Some(Instant::now());
@@ -1106,7 +1147,14 @@ pub fn parse_codex_notification(
 
                     let collab_output =
                         if matches!(item_type, "collabAgentToolCall" | "collab_agent_tool_call") {
-                            register_collab_threads_and_states(item, &call_id, state, &mut events);
+                            let is_tracked_spawn = state.active_subagents.contains(&call_id);
+                            register_collab_threads_and_states(
+                                item,
+                                &call_id,
+                                is_tracked_spawn,
+                                state,
+                                &mut events,
+                            );
                             item.get("output")
                                 .or_else(|| item.get("result"))
                                 .or_else(|| item.get("aggregatedOutput"))
@@ -3508,6 +3556,38 @@ mod tests {
     }
 
     #[test]
+    fn collab_controls_emit_tool_events_without_child_sessions() {
+        for tool in ["wait", "close_agent", "send_input"] {
+            let mut state = CodexStreamState::default();
+            let mut params = json!({
+                "item": {
+                    "id": "control",
+                    "type": "collabAgentToolCall",
+                    "tool": tool,
+                    "receiverThreadIds": ["child"]
+                }
+            });
+            let started = parse_codex_notification("t", "item/started", &params, &mut state);
+            assert!(matches!(
+                started.events.as_slice(),
+                [HarnessEvent::ToolCallStarted { call_id, name, .. }]
+                    if call_id == "control" && name == tool
+            ));
+            assert!(!state.collab_call_by_thread.contains_key("child"));
+            assert!(state.subagent_start_ms.is_empty());
+            assert!(state.active_subagents.is_empty());
+
+            params["item"]["status"] = json!("completed");
+            let completed = parse_codex_notification("t", "item/completed", &params, &mut state);
+            assert!(completed.events.iter().any(|event| matches!(
+                event,
+                HarnessEvent::ToolCallFinished { call_id, .. } if call_id == "control"
+            )));
+            assert!(state.pending_subagent_actions.is_empty(), "{tool}");
+        }
+    }
+
+    #[test]
     fn parse_codex_rate_limits_and_collab_agent_tool_call() {
         let mut state = CodexStreamState::default();
 
@@ -3581,6 +3661,13 @@ mod tests {
             &completed.events[1],
             HarnessEvent::ToolCallFinished { call_id, ok: true, summary, .. }
                 if call_id == "collab_1" && summary == "Looks clean, no regressions."
+        ));
+        assert!(matches!(
+            state.pending_subagent_actions.as_slice(),
+            [
+                ExternalSubagentAction::Start { call_id: start, .. },
+                ExternalSubagentAction::Finish { call_id: finish, .. }
+            ] if start == "collab_1" && finish == "collab_1"
         ));
     }
 
@@ -4313,6 +4400,129 @@ mod tests {
                 tokens_used: Some(1500),
                 tool_uses: Some(1),
             } if call_id == "call_collab_42" && sum == "All clear"
+        )));
+    }
+
+    #[test]
+    fn codex_non_spawn_collab_call_does_not_overwrite_child_thread_mapping() {
+        let mut state = CodexStreamState {
+            main_thread_id: Some("main-thread".into()),
+            ..CodexStreamState::default()
+        };
+
+        // 1. spawn_agent maps "child_thread" -> "spawn_1".
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/started",
+            &json!({
+                "threadId": "main-thread",
+                "item": {
+                    "id": "spawn_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "spawn_agent",
+                    "receiverThreadIds": ["child_thread"]
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            state
+                .collab_call_by_thread
+                .get("child_thread")
+                .map(String::as_str),
+            Some("spawn_1")
+        );
+        state.pending_subagent_actions.clear();
+
+        // 2. Subsequent wait control call (started + completed) must NOT overwrite "child_thread".
+        let wait_started = parse_codex_notification(
+            "turn_main",
+            "item/started",
+            &json!({
+                "threadId": "main-thread",
+                "item": {
+                    "id": "wait_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "wait",
+                    "receiverThreadIds": ["child_thread"],
+                    "agentsStates": {
+                        "child_thread": { "status": "running" }
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            state
+                .collab_call_by_thread
+                .get("child_thread")
+                .map(String::as_str),
+            Some("spawn_1")
+        );
+        assert!(wait_started.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::SubagentEvent {
+                call_id,
+                kind,
+                text,
+                ..
+            } if call_id == "spawn_1" && kind == "progress" && text == "running"
+        )));
+
+        let wait_completed = parse_codex_notification(
+            "turn_main",
+            "item/completed",
+            &json!({
+                "threadId": "main-thread",
+                "item": {
+                    "id": "wait_1",
+                    "type": "collabAgentToolCall",
+                    "tool": "wait",
+                    "status": "completed",
+                    "receiverThreadIds": ["child_thread"],
+                    "agentsStates": {
+                        "child_thread": { "status": "still working" }
+                    }
+                }
+            }),
+            &mut state,
+        );
+        assert_eq!(
+            state
+                .collab_call_by_thread
+                .get("child_thread")
+                .map(String::as_str),
+            Some("spawn_1")
+        );
+        assert!(wait_completed.events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::SubagentEvent {
+                call_id,
+                kind,
+                text,
+                ..
+            } if call_id == "spawn_1" && kind == "progress" && text == "still working"
+        )));
+        state.pending_subagent_actions.clear();
+
+        // 3. Subsequent child-thread notification still routes ExternalSubagentAction::Event to "spawn_1".
+        let _ = parse_codex_notification(
+            "turn_main",
+            "item/agentMessage/delta",
+            &json!({
+                "threadId": "child_thread",
+                "delta": "checking files"
+            }),
+            &mut state,
+        );
+        assert!(state.pending_subagent_actions.iter().any(|a| matches!(
+            a,
+            ExternalSubagentAction::Event {
+                call_id,
+                event: HarnessEvent::TextDelta { turn_id, text }
+            } if call_id == "spawn_1"
+                && turn_id == "sub-spawn_1"
+                && text == "checking files"
         )));
     }
 }

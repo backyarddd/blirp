@@ -499,7 +499,7 @@ pub async fn upload_with(
         Deletes::Confirm(_) => false,
     };
     if hold {
-        tracing::warn!(
+        tracing::debug!(
             files = doomed.len(),
             synced,
             "many files disappeared from a synced folder; holding the upload"

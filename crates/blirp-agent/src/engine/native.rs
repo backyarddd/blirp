@@ -1473,6 +1473,7 @@ impl NativeEngine {
             PolicyDecision::Allow => Ok(()),
             PolicyDecision::Deny { reason } => Err(ToolOutput::err(reason)),
             PolicyDecision::Prompt { risk, reason } => {
+                let hard_guard = crate::policy::is_hard_guard_reason(&reason);
                 let cmd_or_path = ToolRegistry::command_preview(&call.name, &call.arguments);
                 let request_id = blirp_core::new_id();
                 let approval = PendingApproval {
@@ -1506,14 +1507,16 @@ impl NativeEngine {
                     ApprovalDecision::AllowOnce
                     | ApprovalDecision::AllowSession
                     | ApprovalDecision::AllowProject => {
-                        PolicyEngine::record_allow(
-                            &self.store,
-                            resolved.0,
-                            &params.project_id,
-                            &params.session_id,
-                            &call.name,
-                            cmd_or_path.as_deref(),
-                        );
+                        if !hard_guard {
+                            PolicyEngine::record_allow(
+                                &self.store,
+                                resolved.0,
+                                &params.project_id,
+                                &params.session_id,
+                                &call.name,
+                                cmd_or_path.as_deref(),
+                            );
+                        }
                         Ok(())
                     }
                     ApprovalDecision::Deny => {

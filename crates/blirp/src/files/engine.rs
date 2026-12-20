@@ -425,6 +425,7 @@ impl Engine {
             Ok(r) => {
                 let now = blirp_core::now_ms();
                 let held = r.held_deletes.len();
+                let prev_held = lock(&self.held).get(&key).map(Vec::len).unwrap_or(0);
                 lock(&self.logged).remove(&key);
                 if held > 0 {
                     lock(&self.held).insert(key.clone(), r.held_deletes.clone());
@@ -432,7 +433,14 @@ impl Engine {
                     lock(&self.held).remove(&key);
                 }
                 if held > 0 {
-                    tracing::warn!(files = held, "upload held: many files disappeared at once");
+                    if held != prev_held {
+                        tracing::warn!(files = held, "upload held: many files disappeared at once");
+                    } else {
+                        tracing::debug!(
+                            files = held,
+                            "upload still held: many files disappeared at once"
+                        );
+                    }
                 }
                 self.set_status(&key, |s| {
                     s.held_deletes = i64::try_from(held).unwrap_or(i64::MAX);

@@ -79,6 +79,12 @@ pub fn read_file(ctx: &ToolContext, args: &JsonValue) -> ToolOutput {
             return ToolOutput::err(format!("cannot stat {}: {e}", resolved.display()));
         }
     };
+    if meta.is_dir() {
+        return ToolOutput::err(format!(
+            "{} is a directory, not a file — use `glob` to list its contents",
+            resolved.display()
+        ));
+    }
     if !meta.is_file() {
         return ToolOutput::err(format!("{} is not a regular file", resolved.display()));
     }
@@ -707,6 +713,17 @@ mod tests {
         let bin_err = read_file(&ctx, &json!({"path": "bin.dat"}));
         assert!(bin_err.is_error);
         assert!(bin_err.content.contains("binary"));
+    }
+
+    #[test]
+    fn read_file_on_directory_suggests_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _rx, _store) = make_ctx(dir.path());
+        std::fs::create_dir_all(ctx.cwd.join("subdir")).unwrap();
+        let out = read_file(&ctx, &json!({"path": "subdir"}));
+        assert!(out.is_error);
+        assert!(out.content.contains("directory"), "{}", out.content);
+        assert!(out.content.contains("glob"), "{}", out.content);
     }
 
     #[test]

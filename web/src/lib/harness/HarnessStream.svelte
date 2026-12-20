@@ -1,3 +1,16 @@
+<script module lang="ts">
+  import type { PendingApproval } from '../api/types.gen';
+
+  export function isImmutableHardGuard(ap: Pick<PendingApproval, 'summary'>): boolean {
+    const summary = (ap.summary ?? '').trim();
+    return (
+      summary.startsWith('Refusing silent write') ||
+      summary.startsWith('Shell command references protected path') ||
+      summary.startsWith('Shell command mutates protected path')
+    );
+  }
+</script>
+
 <script lang="ts">
   import ArrowDown from '@lucide/svelte/icons/arrow-down';
   import Check from '@lucide/svelte/icons/check';
@@ -16,7 +29,7 @@
   import { tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api, errorMessage } from '../api/client';
-  import type { ApprovalDecision, JsonValue, PendingApproval, Session } from '../api/types.gen';
+  import type { ApprovalDecision, JsonValue, Session } from '../api/types.gen';
   import { app } from '../app.svelte';
   import { uiPrefs } from '../appearance.svelte';
   import Markdown from '../components/Markdown.svelte';
@@ -834,6 +847,7 @@
         e.preventDefault();
         decide(first, 'allow_once');
       } else if (e.key === 'a') {
+        if (isImmutableHardGuard(first)) return;
         e.preventDefault();
         decide(first, 'allow_session');
       } else if (e.key === 'n') {
@@ -1569,22 +1583,24 @@
               >
                 <Check size={12} aria-hidden="true" />Allow once{#if !compact} <kbd>y</kbd>{/if}
               </button>
-              <button
-                type="button"
-                class="btn sm"
-                disabled={!app.control || stream.readonly}
-                onclick={() => decide(ap, 'allow_session')}
-              >
-                Allow session{#if !compact} <kbd>a</kbd>{/if}
-              </button>
-              <button
-                type="button"
-                class="btn sm"
-                disabled={!app.control || stream.readonly}
-                onclick={() => decide(ap, 'allow_project')}
-              >
-                Allow project
-              </button>
+              {#if !isImmutableHardGuard(ap)}
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={!app.control || stream.readonly}
+                  onclick={() => decide(ap, 'allow_session')}
+                >
+                  Allow session{#if !compact} <kbd>a</kbd>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  disabled={!app.control || stream.readonly}
+                  onclick={() => decide(ap, 'allow_project')}
+                >
+                  Allow project
+                </button>
+              {/if}
               <button
                 type="button"
                 class="btn sm danger"

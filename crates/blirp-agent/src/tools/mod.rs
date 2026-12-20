@@ -864,6 +864,7 @@ pub fn parse_spawn_agent_args(
         .to_string();
     let provider_id = args
         .get("provider_id")
+        .or_else(|| args.get("provider"))
         .and_then(JsonValue::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -916,6 +917,33 @@ pub fn parse_spawn_agent_args(
 mod tests {
     use super::*;
     use blirp_core::paths::Paths;
+
+    #[test]
+    fn parse_spawn_agent_args_accepts_provider_alias() {
+        let req = parse_spawn_agent_args(
+            &json!({
+                "description": "Review",
+                "prompt": "hi",
+                "provider": "claude_code",
+                "model": "claude-opus-5-5"
+            }),
+            "call-1".to_string(),
+        )
+        .unwrap();
+        assert_eq!(req.provider_id.as_deref(), Some("claude_code"));
+        assert_eq!(req.model_id.as_deref(), Some("claude-opus-5-5"));
+
+        let both = parse_spawn_agent_args(
+            &json!({
+                "prompt": "hi",
+                "provider_id": "codex",
+                "provider": "claude_code"
+            }),
+            "call-2".to_string(),
+        )
+        .unwrap();
+        assert_eq!(both.provider_id.as_deref(), Some("codex"));
+    }
 
     #[test]
     fn parse_user_questions_handles_structured_and_legacy() {

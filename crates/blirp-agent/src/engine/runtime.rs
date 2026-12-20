@@ -20,7 +20,7 @@ use blirp_core::store::{Store, StoredTurn};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,14 @@ pub struct RuntimeEngineResult {
 pub struct RuntimeEngine {
     store: Arc<Store>,
     quota: QuotaTracker,
+}
+
+pub(super) fn clamp_context_used(used: i64, limit: i64) -> i64 {
+    if limit > 0 && used > limit {
+        limit
+    } else {
+        used
+    }
 }
 
 impl RuntimeEngine {
@@ -244,6 +252,7 @@ impl RuntimeEngine {
                         }
                     }
 
+                    let mut is_hard_guard = false;
                     // Enforce unified PolicyEngine across all CLI runtimes (AutoEdit, Plan,
                     // hard .git/BLIRP_HOME guards, deny_rules, and persisted session/project allowlists).
                     if !is_ask_user {
@@ -266,7 +275,10 @@ impl RuntimeEngine {
                             PolicyDecision::Deny { reason } => {
                                 return (ApprovalDecision::Deny, Some(reason));
                             }
-                            PolicyDecision::Prompt { .. } => {}
+                            PolicyDecision::Prompt { risk, reason } => {
+                                is_hard_guard =
+                                    apply_runtime_prompt_hard_guard(&mut approval, risk, reason);
+                            }
                         }
                     } else if is_ask_user_denied(&deny_rules, Some(&approval.tool)) {
                         return (
@@ -295,6 +307,7 @@ impl RuntimeEngine {
                     };
 
                     if !is_ask_user
+                        && !is_hard_guard
                         && matches!(
                             res.0,
                             ApprovalDecision::AllowSession | ApprovalDecision::AllowProject
@@ -398,6 +411,8 @@ impl RuntimeEngine {
         let fwd_cwd = req_cwd_for_hooks.clone();
         let fwd_provider = req_provider_for_hooks.clone();
         let fwd_model = params.model_id.clone();
+        let emitted_error = Arc::new(AtomicBool::new(false));
+        let fwd_error = emitted_error.clone();
         let fwd_task = tokio::spawn(async move {
             let mut usage_tracker = RuntimeUsageTracker::new(
                 fwd_provider.clone(),
@@ -440,6 +455,7 @@ impl RuntimeEngine {
                         } else {
                             prev_ctx_limit
                         };
+                        let eff_ctx_used = clamp_context_used(eff_ctx_used, eff_ctx_limit);
                         prev_ctx_used = eff_ctx_used;
                         prev_ctx_limit = eff_ctx_limit;
 
@@ -615,6 +631,9 @@ impl RuntimeEngine {
                         let _ = fwd_tx.send(ev);
                     }
                     other => {
+                        if matches!(other, HarnessEvent::Error { .. }) {
+                            fwd_error.store(true, Ordering::Release);
+                        }
                         let _ = fwd_tx.send(other);
                     }
                 }
@@ -710,11 +729,14 @@ impl RuntimeEngine {
                     RuntimeError::Exited(m) => ("runtime_exited", m),
                     RuntimeError::Cancelled => ("cancelled", "cancelled".into()),
                 };
-                let _ = tx.send(HarnessEvent::Error {
-                    code: code.into(),
-                    message: msg,
-                    retryable: false,
-                });
+                tracing::warn!(session_id = %params.session_id, provider = %params.provider_id, code, error = %msg, "harness runtime turn failed");
+                if !emitted_error.load(Ordering::Acquire) {
+                    let _ = tx.send(HarnessEvent::Error {
+                        code: code.into(),
+                        message: msg,
+                        retryable: false,
+                    });
+                }
                 let _ = tx.send(HarnessEvent::TurnFinished {
                     turn_id: params.turn_id,
                     stop_reason: StopReason::Error,
@@ -792,6 +814,23 @@ pub(crate) fn is_code_exec_denied(deny_rules: &[String], tool_name: Option<&str>
             || crate::policy::matches_rule(r, "mcp__blirp_harness__code_exec", None)
             || tool_name.is_some_and(|t| crate::policy::matches_rule(r, t, None))
     })
+}
+
+/// Propagate non-bypassable hard-guard risk and reason onto a runtime
+/// [`PendingApproval`] so the UI hides session/project allow buttons and
+/// callers skip persisting any allowlist row.
+fn apply_runtime_prompt_hard_guard(
+    approval: &mut PendingApproval,
+    risk: blirp_core::model::RiskLevel,
+    reason: String,
+) -> bool {
+    if crate::policy::is_hard_guard_reason(&reason) {
+        approval.risk = risk;
+        approval.summary = reason;
+        true
+    } else {
+        false
+    }
 }
 
 /// Evaluate an outer CLI runtime tool approval request against `PolicyEngine`,
@@ -969,6 +1008,13 @@ impl RuntimeUsageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_usage_respects_known_limits() {
+        assert_eq!(clamp_context_used(2_490_000, 1_000_000), 1_000_000);
+        assert_eq!(clamp_context_used(42, 100), 42);
+        assert_eq!(clamp_context_used(42, 0), 42);
+    }
 
     #[test]
     fn codex_and_acp_usage_accumulation_handles_fresh_resumed_and_provider_switch() {
@@ -1556,5 +1602,88 @@ mod tests {
             &["tool:AskUserQuestion".to_string()],
             None
         ));
+    }
+
+    #[test]
+    fn runtime_hard_guard_prompt_propagates_reason_and_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = blirp_core::paths::Paths::at(dir.path().join("blirp"));
+        std::fs::create_dir_all(paths.home()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let policy = PolicyEngine::new(&paths);
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut protected = PendingApproval {
+            request_id: "req_hg".into(),
+            call_id: "call_hg".into(),
+            tool: "edit_file".into(),
+            summary: "Edit .git/config".into(),
+            command_or_path: Some(".git/config".into()),
+            risk: blirp_core::model::RiskLevel::Low,
+            created_at: 0,
+            questions: Vec::new(),
+            session_id: Some("sess_1".into()),
+        };
+
+        let decision = evaluate_runtime_approval_policy(
+            &policy,
+            &store,
+            PermissionMode::Bypass,
+            &protected,
+            &cwd,
+            "proj_1",
+            "sess_1",
+            &[],
+            &[],
+            false,
+            false,
+        );
+        match decision {
+            PolicyDecision::Prompt { risk, reason } => {
+                assert!(apply_runtime_prompt_hard_guard(
+                    &mut protected,
+                    risk,
+                    reason
+                ));
+            }
+            other => panic!("expected hard-guard Prompt, got {other:?}"),
+        }
+        assert_eq!(protected.risk, blirp_core::model::RiskLevel::High);
+        assert!(crate::policy::is_hard_guard_reason(&protected.summary));
+
+        // Ordinary (non-hard-guard) prompts preserve the runtime's original summary and risk.
+        let mut normal = PendingApproval {
+            request_id: "req_norm".into(),
+            call_id: "call_norm".into(),
+            tool: "edit_file".into(),
+            summary: "Edit src/lib.rs".into(),
+            command_or_path: Some("src/lib.rs".into()),
+            risk: blirp_core::model::RiskLevel::Medium,
+            created_at: 0,
+            questions: Vec::new(),
+            session_id: Some("sess_1".into()),
+        };
+        let decision = evaluate_runtime_approval_policy(
+            &policy,
+            &store,
+            PermissionMode::Ask,
+            &normal,
+            &cwd,
+            "proj_1",
+            "sess_1",
+            &[],
+            &[],
+            false,
+            false,
+        );
+        match decision {
+            PolicyDecision::Prompt { risk, reason } => {
+                assert!(!apply_runtime_prompt_hard_guard(&mut normal, risk, reason));
+            }
+            other => panic!("expected normal Prompt, got {other:?}"),
+        }
+        assert_eq!(normal.risk, blirp_core::model::RiskLevel::Medium);
+        assert_eq!(normal.summary, "Edit src/lib.rs");
     }
 }

@@ -446,7 +446,7 @@ impl CodeModeRuntime {
             match WorkerProcess::spawn(&self.extra_env).await {
                 Ok(proc) => *guard = Some(proc),
                 Err(msg) => {
-                    return CodeModeEvalOutcome {
+                    let outcome = CodeModeEvalOutcome {
                         ok: false,
                         summary: msg.clone(),
                         text: msg,
@@ -455,6 +455,8 @@ impl CodeModeRuntime {
                         raw_inner_bytes: 0,
                         returned_bytes: 0,
                     };
+                    self.log_eval_failure(eval_id, false, &outcome);
+                    return outcome;
                 }
             }
         }
@@ -530,7 +532,7 @@ impl CodeModeRuntime {
                 dead.kill().await;
             }
             let msg = format!("failed to send eval to Code Mode worker: {e}");
-            return CodeModeEvalOutcome {
+            let outcome = CodeModeEvalOutcome {
                 ok: false,
                 summary: msg.clone(),
                 text: msg,
@@ -539,6 +541,8 @@ impl CodeModeRuntime {
                 raw_inner_bytes: 0,
                 returned_bytes: 0,
             };
+            self.log_eval_failure(eval_id, false, &outcome);
+            return outcome;
         }
 
         // Channel for concurrent host tool replies to be written back to worker stdin.
@@ -556,6 +560,7 @@ impl CodeModeRuntime {
         active.writer_abort = Some(writer_task.abort_handle());
 
         let mut line = String::new();
+        let mut eval_timed_out = false;
         let outcome = loop {
             line.clear();
             let read_step = {
@@ -675,6 +680,7 @@ impl CodeModeRuntime {
                                 returned_bytes,
                                 &inner_ops,
                             );
+                            eval_timed_out = timed_out;
                             if timed_out {
                                 // A timed-out JS promise can keep running in the worker
                                 // with orphaned host awaits; restart a clean worker next call.
@@ -717,7 +723,29 @@ impl CodeModeRuntime {
 
         drop(reply_tx);
         drop(active);
+        if !outcome.ok || eval_timed_out {
+            self.log_eval_failure(eval_id, eval_timed_out, &outcome);
+        }
         outcome
+    }
+
+    /// Surface failed / timed-out `code_exec` evals in `blirpd.*.log` at WARN.
+    fn log_eval_failure(&self, eval_id: u64, timed_out: bool, outcome: &CodeModeEvalOutcome) {
+        let session_id = self
+            .extra_env
+            .iter()
+            .find(|(k, _)| k == "BLIRP_SESSION_ID")
+            .map_or("unknown", |(_, v)| v.as_str());
+        let error: String = outcome.text.chars().take(500).collect();
+        tracing::warn!(
+            session_id = %session_id,
+            eval_id,
+            timed_out,
+            duration_ms = outcome.duration_ms,
+            inner_ops = outcome.inner_ops.len(),
+            error = %error,
+            "code_exec failed"
+        );
     }
 }
 
@@ -1381,6 +1409,7 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                     return HostToolReply::err(reason, started.elapsed().as_millis() as u64);
                 }
                 crate::policy::PolicyDecision::Prompt { risk, reason } => {
+                    let hard_guard = crate::policy::is_hard_guard_reason(&reason);
                     let cmd_or_path =
                         crate::tools::ToolRegistry::command_preview(&actual_name, &actual_args);
                     let request_id = blirp_core::new_id();
@@ -1423,14 +1452,16 @@ pub fn build_code_mode_host(cfg: CodeModeHostConfig) -> CodeModeHost {
                         blirp_core::model::ApprovalDecision::AllowOnce
                         | blirp_core::model::ApprovalDecision::AllowSession
                         | blirp_core::model::ApprovalDecision::AllowProject => {
-                            crate::policy::PolicyEngine::record_allow(
-                                &cfg.store,
-                                resolved.0,
-                                &cfg.project_id,
-                                &cfg.session_id,
-                                &actual_name,
-                                cmd_or_path.as_deref(),
-                            );
+                            if !hard_guard {
+                                crate::policy::PolicyEngine::record_allow(
+                                    &cfg.store,
+                                    resolved.0,
+                                    &cfg.project_id,
+                                    &cfg.session_id,
+                                    &actual_name,
+                                    cmd_or_path.as_deref(),
+                                );
+                            }
                         }
                         blirp_core::model::ApprovalDecision::Deny => {
                             let msg = resolved

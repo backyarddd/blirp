@@ -44,7 +44,7 @@ use blirp_core::secrets::{read_provider_secret, resolve_provider_secret};
 use blirp_core::store::{SessionFilter, Store, StoreError, StoredTurn};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -562,6 +562,21 @@ fn is_managed_child_session(session: &Session) -> bool {
             || session.agent_type.is_some())
 }
 
+fn sanitize_harness_event(event: &mut HarnessEvent) {
+    match event {
+        HarnessEvent::ToolOutputDelta { chunk: text, .. }
+        | HarnessEvent::ToolCallFinished { summary: text, .. } => {
+            if let std::borrow::Cow::Owned(redacted) = blirp_core::redact::redact(text) {
+                *text = redacted;
+            }
+        }
+        HarnessEvent::ToolCallStarted { input_preview, .. } => {
+            blirp_core::redact::redact_json(input_preview)
+        }
+        _ => {}
+    }
+}
+
 impl LiveHarnessSession {
     #[cfg(test)]
     fn new(
@@ -792,8 +807,9 @@ impl LiveHarnessSession {
     fn emit_locked(
         &self,
         st: &mut SessionRuntimeState,
-        event: HarnessEvent,
+        mut event: HarnessEvent,
     ) -> SequencedHarnessEvent {
+        sanitize_harness_event(&mut event);
         let seq = st.next_seq;
         st.next_seq = seq.saturating_add(1);
         let entry = SequencedHarnessEvent {
@@ -817,6 +833,7 @@ impl LiveHarnessSession {
 
         let mut coalesced = false;
         let mut updated_subagent_in_place = false;
+        let mut updated_tool_start_seq: Option<i64> = None;
         if !matches!(entry.event, HarnessEvent::QueueUpdated { .. }) {
             coalesced = match (st.snapshot_events.back_mut(), &entry.event) {
                 (
@@ -938,7 +955,25 @@ impl LiveHarnessSession {
                 } else {
                     false
                 };
-                if !updated_subagent_in_place {
+                if !updated_subagent_in_place
+                    && let HarnessEvent::ToolCallStarted {
+                        turn_id: incoming_tid,
+                        call_id: incoming_cid,
+                        ..
+                    } = &entry.event
+                    && let Some(slot) = st.snapshot_events.iter_mut().rev().find(|existing| {
+                        matches!(
+                            &existing.event,
+                            HarnessEvent::ToolCallStarted { turn_id, call_id, .. }
+                                if turn_id == incoming_tid && call_id == incoming_cid
+                        )
+                    })
+                {
+                    updated_tool_start_seq = Some(slot.seq);
+                    slot.ts = entry.ts;
+                    slot.event = entry.event.clone();
+                }
+                if !updated_subagent_in_place && updated_tool_start_seq.is_none() {
                     if st.snapshot_events.len() >= RING_BUFFER_CAPACITY {
                         let _ = st.snapshot_events.pop_front();
                     }
@@ -959,6 +994,10 @@ impl LiveHarnessSession {
                 } else {
                     st.last_persisted_seq = Some(ev.seq);
                 }
+                ev
+            } else if let Some(orig_seq) = updated_tool_start_seq {
+                let mut ev = entry.clone();
+                ev.seq = orig_seq;
                 ev
             } else {
                 // `last_persisted_seq` tracks the DB row of `snapshot_events.back()`.
@@ -1944,7 +1983,13 @@ fn backfill_session_tree(
 
     let mut s = session;
     let mut total_repaired_in_delta = child_repaired_in_delta;
-    let mut next_tokens_in = s.tokens_in.saturating_sub(child_repaired_in_delta).max(0);
+    let mut next_tokens_in = if child_repaired_in_delta > 0
+        && s.tokens_in >= child_in.saturating_add(child_repaired_in_delta)
+    {
+        s.tokens_in.saturating_sub(child_repaired_in_delta)
+    } else {
+        s.tokens_in
+    };
 
     let own_cost_recorded = (s.cost_usd - child_cost_before).max(0.0);
     let mut own_in = next_tokens_in.saturating_sub(child_in).max(0);
@@ -4331,7 +4376,10 @@ impl HarnessManager {
                             &cfg.harness.deny_rules,
                             None,
                         );
-                        let code_mode_executor = if code_mode && !code_exec_denied {
+                        let effective_code_mode = code_mode
+                            && !(provider_id == "claude_code"
+                                && permission_mode == PermissionMode::Plan);
+                        let code_mode_executor = if effective_code_mode && !code_exec_denied {
                             Some(mgr.make_runtime_code_mode_executor(
                                 live.clone(),
                                 &cfg,
@@ -4383,20 +4431,20 @@ impl HarnessManager {
                             .map(|server| vec![server.mcp_config()])
                             .unwrap_or_default();
                         let announced_code_mode =
-                            code_mode && !code_exec_denied && blirp_mcp.is_some();
+                            effective_code_mode && !code_exec_denied && blirp_mcp.is_some();
                         let has_ask_user_mcp =
                             provider_id != "claude_code" && !ask_user_denied && blirp_mcp.is_some();
                         let ask_user_native = !ask_user_denied && provider_id == "claude_code";
                         let had_external_session = external_session_id.is_some();
                         let code_mode_delta_prompt = if had_external_session
-                            && acp_code_mode_announced != Some(code_mode)
+                            && acp_code_mode_announced != Some(effective_code_mode)
                         {
                             if announced_code_mode {
                                 Some(format!(
                                     "## Code Mode Enabled (blirp MCP `code_exec`)\nCode Mode was just enabled for this session. Prefer `blirp`'s `code_exec` MCP tool over calling individual file/search/shell tools one by one.\n\n{}",
                                     crate::code_mode::CODE_MODE_SYSTEM_RULES
                                 ))
-                            } else if !code_mode {
+                            } else if !effective_code_mode {
                                 Some(
                                     "## Code Mode Disabled\nCode Mode was just disabled for this session. Use standard workspace tools directly instead of `code_exec`."
                                         .to_string(),
@@ -4854,6 +4902,8 @@ impl HarnessManager {
                 };
 
                 let now = blirp_core::now_ms();
+                let child_code_mode = parent_code_mode
+                    && !(provider == "claude_code" && child_mode == PermissionMode::Plan);
                 let child_session = Session {
                     id: child_id.clone(),
                     project_id: parent_session.project_id.clone(),
@@ -4897,14 +4947,30 @@ impl HarnessManager {
                     cache_write_tokens: 0,
                     spawned_by_tool_call_id: Some(call_id.clone()),
                     agent_type: Some(agent_type.clone()),
-                    code_mode: parent_code_mode,
+                    code_mode: child_code_mode,
                 };
                 mgr.store
                     .insert_session(&child_session)
                     .map_err(|e| e.to_string())?;
                 mgr.notify_session_updated(&child_session);
 
-                let child_cancel = if run_in_background {
+                let parent_provider = parent_session
+                    .provider_id
+                    .as_deref()
+                    .unwrap_or(&parent_session.agent)
+                    .to_string();
+                let is_acp_parent = matches!(
+                    parent_provider.as_str(),
+                    "antigravity" | "gemini" | "copilot" | "opencode"
+                );
+                let auto_bg_after = (!run_in_background && is_acp_parent)
+                    .then_some(std::time::Duration::from_secs(150));
+                const FG_STATE_RUNNING: u8 = 0;
+                const FG_STATE_COMPLETED_INLINE: u8 = 1;
+                const FG_STATE_PROMOTED: u8 = 2;
+                const FG_STATE_CANCELLED: u8 = 3;
+                let fg_state = Arc::new(AtomicU8::new(FG_STATE_RUNNING));
+                let child_cancel = if run_in_background || auto_bg_after.is_some() {
                     parent.session_cancel.child_token()
                 } else {
                     turn_cancel.child_token()
@@ -5011,7 +5077,9 @@ impl HarnessManager {
                     &cfg,
                 ));
 
+                let child_cancel_for_wait = child_cancel.clone();
                 let run_child_fut = {
+                    let fg_state_inner = fg_state.clone();
                     let mgr = mgr.clone();
                     let parent = parent.clone();
                     let child_live = child_live.clone();
@@ -5331,8 +5399,8 @@ impl HarnessManager {
                                             ),
                                             allowed_tools,
                                             system_prompt_override,
-                                            code_mode: parent_code_mode && !code_exec_denied,
-                                            code_mode_runtime: (parent_code_mode
+                                            code_mode: child_code_mode && !code_exec_denied,
+                                            code_mode_runtime: (child_code_mode
                                                 && !code_exec_denied)
                                                 .then(|| child_live.code_mode_runtime.clone()),
                                             extra_env: parent.extra_env.clone(),
@@ -5360,7 +5428,7 @@ impl HarnessManager {
                                 let child_spawner =
                                     can_spawn_children.then_some(nested_spawner).flatten();
                                 let child_code_mode_executor =
-                                    (parent_code_mode && !code_exec_denied).then(|| {
+                                    (child_code_mode && !code_exec_denied).then(|| {
                                         mgr.make_runtime_code_mode_executor(
                                             child_live.clone(),
                                             &cfg,
@@ -5398,7 +5466,7 @@ impl HarnessManager {
                                     None
                                 };
                                 let child_code_mode_active =
-                                    parent_code_mode && !code_exec_denied && blirp_mcp.is_some();
+                                    child_code_mode && !code_exec_denied && blirp_mcp.is_some();
                                 let child_system_prompt = if child_code_mode_active {
                                     system_prompt_override.map(|base| {
                                         format!(
@@ -5536,7 +5604,23 @@ impl HarnessManager {
                         drop(managed_child_guard);
                         drop(_subagent_guard);
 
-                        if run_in_background {
+                        let should_deliver_bg_notice = if run_in_background {
+                            true
+                        } else if auto_bg_after.is_some() {
+                            match fg_state_inner.compare_exchange(
+                                FG_STATE_RUNNING,
+                                FG_STATE_COMPLETED_INLINE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => false,
+                                Err(FG_STATE_PROMOTED) => true,
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if should_deliver_bg_notice {
                             let summary_clip: String = final_text.chars().take(2000).collect();
                             let notice = format!(
                                 "[Background subagent `{description}` ({child_id}) finished with status {}]\n\n{}",
@@ -5568,6 +5652,49 @@ impl HarnessManager {
                     Ok(format!(
                         "Background subagent `{description}` started (session_id: {child_id}). It will report back automatically when complete."
                     ))
+                } else if let Some(soft_deadline) = auto_bg_after {
+                    let (res_tx, mut res_rx) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        let r = run_child_fut.await;
+                        let _ = res_tx.send(r);
+                    });
+                    tokio::select! {
+                        biased;
+                        res = &mut res_rx => res.unwrap_or_else(|_| Err(format!("subagent `{description}` task ended unexpectedly"))),
+                        () = turn_cancel.cancelled() => {
+                            match fg_state.compare_exchange(
+                                FG_STATE_RUNNING,
+                                FG_STATE_CANCELLED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    child_cancel_for_wait.cancel();
+                                    Ok("Subagent was stopped by user.".into())
+                                }
+                                Err(FG_STATE_COMPLETED_INLINE) => res_rx
+                                    .await
+                                    .unwrap_or_else(|_| Err(format!("subagent `{description}` task ended unexpectedly"))),
+                                Err(_) => Ok("Subagent was stopped by user.".into()),
+                            }
+                        }
+                        () = tokio::time::sleep(soft_deadline) => {
+                            match fg_state.compare_exchange(
+                                FG_STATE_RUNNING,
+                                FG_STATE_PROMOTED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => Ok(format!(
+                                    "Subagent `{description}` is still running in the background (session_id: {child_id}) to avoid the 3-minute MCP deadline. It will report back automatically when complete."
+                                )),
+                                Err(FG_STATE_COMPLETED_INLINE) => res_rx
+                                    .await
+                                    .unwrap_or_else(|_| Err(format!("subagent `{description}` task ended unexpectedly"))),
+                                Err(_) => Ok("Subagent was stopped by user.".into()),
+                            }
+                        }
+                    }
                 } else {
                     run_child_fut.await
                 }
@@ -5724,6 +5851,12 @@ impl HarnessManager {
                                 source: PromptSource::User,
                             });
                         }
+                        child_live.emit(HarnessEvent::TurnStarted {
+                            turn_id: format!("sub-{call_id}"),
+                            provider_id: provider.clone(),
+                            model_id: eff_model.clone().unwrap_or_default(),
+                            effort: parent_session.effort.unwrap_or(EffortLevel::Medium),
+                        });
                         {
                             let mut st = parent_live
                                 .state
@@ -5790,18 +5923,35 @@ impl HarnessManager {
                                 .saturating_add(*cache_write);
                             track.tokens_used = track.tokens_used.max(total);
                             let _ = mgr.store.modify_session(&track.child_id, |s| {
-                                s.tokens_in = *tokens_in;
-                                s.tokens_out = *tokens_out;
-                                s.cache_read_tokens = *cache_read;
-                                s.cache_write_tokens = *cache_write;
-                                if *context_used > 0 {
-                                    s.context_used = *context_used;
-                                }
+                                s.tokens_in = s.tokens_in.max(*tokens_in);
+                                s.tokens_out = s.tokens_out.max(*tokens_out);
+                                s.cache_read_tokens = s.cache_read_tokens.max(*cache_read);
+                                s.cache_write_tokens = s.cache_write_tokens.max(*cache_write);
                                 if *context_limit > 0 {
                                     s.context_limit = *context_limit;
                                 }
+                                if *context_used > 0 {
+                                    s.context_used =
+                                        runtime::clamp_context_used(*context_used, s.context_limit);
+                                }
                                 if *cost_usd > 0.0 {
-                                    s.cost_usd = *cost_usd;
+                                    s.cost_usd = s.cost_usd.max(*cost_usd);
+                                } else if s.tokens_in > 0
+                                    || s.tokens_out > 0
+                                    || s.cache_read_tokens > 0
+                                    || s.cache_write_tokens > 0
+                                {
+                                    let est = crate::catalog::estimate_cost_for_model(
+                                        s.provider_id.as_deref().unwrap_or(&s.agent),
+                                        s.model_id.as_deref().unwrap_or(""),
+                                        &crate::ir::UsageReport {
+                                            tokens_in: s.tokens_in,
+                                            tokens_out: s.tokens_out,
+                                            cache_read: s.cache_read_tokens,
+                                            cache_write: s.cache_write_tokens,
+                                        },
+                                    );
+                                    s.cost_usd = s.cost_usd.max(est);
                                 }
                                 s.last_activity_at = blirp_core::now_ms();
                             });
@@ -7280,6 +7430,115 @@ mod tests {
     use super::*;
     use blirp_core::model::{PendingApproval, RiskLevel};
     use blirp_core::store::StoredCheckpoint;
+
+    #[tokio::test]
+    async fn tool_output_and_summary_are_redacted_before_persistence() {
+        let (_dir, _, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        let mut rx = live.events_tx.subscribe();
+        let secret = "a7B9k4P2v8Z1x0Q3";
+        live.emit(HarnessEvent::ToolOutputDelta {
+            turn_id: "t".into(),
+            call_id: "c".into(),
+            stream: OutputStream::Stdout,
+            chunk: format!("Authorization: Bearer {secret}"),
+        });
+        live.emit(HarnessEvent::ToolCallFinished {
+            turn_id: "t".into(),
+            call_id: "c".into(),
+            ok: true,
+            duration_ms: 1,
+            summary: serde_json::json!({"token": secret}).to_string(),
+        });
+        live.flush_persisted_events().await;
+        let rows = store.list_harness_events(&session.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let sent = rx.try_recv().unwrap();
+            assert_eq!(sent.seq, row.seq);
+            for event in [sent.event, row.event] {
+                let text = match event {
+                    HarnessEvent::ToolOutputDelta { chunk, .. } => chunk,
+                    HarnessEvent::ToolCallFinished { summary, .. } => summary,
+                    _ => panic!("unexpected event"),
+                };
+                assert!(!text.contains(secret));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enriched_tool_start_updates_original_row_without_disrupting_deltas() {
+        let (_dir, _, store, work, mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let session = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        store.insert_session(&session).unwrap();
+        let live = mgr.ensure_live_session(&session.id).unwrap();
+        let start = |turn: &str, input_preview| HarnessEvent::ToolCallStarted {
+            turn_id: turn.into(),
+            call_id: "c".into(),
+            name: "Read".into(),
+            category: ToolCategory::Read,
+            input_preview,
+        };
+        let delta = || HarnessEvent::TextDelta {
+            turn_id: "t".into(),
+            text: "x".into(),
+        };
+        let first = live.emit(start("t", serde_json::json!({})));
+        live.emit(delta());
+        live.flush_persisted_events().await;
+        let enriched = live.emit(start(
+            "t",
+            serde_json::json!({"path":"lib.rs", "header":"Authorization: Bearer a7B9k4P2v8Z1x0Q3"}),
+        ));
+        assert!(enriched.seq > first.seq);
+        live.emit(delta());
+        live.emit(start("other", serde_json::json!({})));
+        live.flush_persisted_events().await;
+        let rows = store.list_harness_events(&session.id).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].seq, first.seq);
+        assert!(
+            matches!(&rows[0].event, HarnessEvent::ToolCallStarted { input_preview, .. }
+            if input_preview["path"] == "lib.rs" && !input_preview.to_string().contains("a7B9k4P2v8Z1x0Q3"))
+        );
+        assert!(matches!(&rows[1].event, HarnessEvent::TextDelta { text, .. } if text == "xx"));
+        assert!(
+            matches!(&rows[2].event, HarnessEvent::ToolCallStarted { turn_id, .. } if turn_id == "other")
+        );
+        let state = live.state.lock().unwrap();
+        assert_eq!(state.snapshot_events.len(), 3);
+        assert_eq!(state.snapshot_events[0].seq, first.seq);
+    }
+
+    #[tokio::test]
+    async fn backfill_preserves_parent_input_when_child_repair_exceeds_it() {
+        let (_dir, _, store, work, _mgr) = make_manager();
+        let project = store.register_project("m1", &work, Some("Demo")).unwrap();
+        let mut parent = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        parent.tokens_in = 10;
+        let mut child = make_session(&project.id, &work, PermissionMode::AutoEdit);
+        child.agent = "subagent:general".into();
+        child.parent_session_id = Some(parent.id.clone());
+        child.spawned_by_tool_call_id = Some("call_child_1".into());
+        child.engine_kind = EngineKind::Runtime;
+        child.provider_id = Some("codex".into());
+        child.model_id = Some("gpt-5.4".into());
+        child.tokens_in = 80;
+        child.cache_read_tokens = 60;
+        store.insert_session(&parent).unwrap();
+        store.insert_session(&child).unwrap();
+        backfill_session_tree(&store, parent.clone(), &mut HashSet::new(), &mut 0);
+        assert_eq!(store.get_session(&child.id).unwrap().unwrap().tokens_in, 20);
+        assert_eq!(
+            store.get_session(&parent.id).unwrap().unwrap().tokens_in,
+            10
+        );
+    }
 
     fn make_manager() -> (
         tempfile::TempDir,
@@ -9747,6 +10006,9 @@ mod tests {
         let child_events = store.list_harness_events(&child.id).unwrap();
         assert!(child_events.iter().all(|e| e.session_id == child.id));
         assert!(child_events.iter().any(|e| matches!(
+            &e.event, HarnessEvent::TurnStarted { turn_id, .. } if turn_id == "sub-toolu_agent_1"
+        )));
+        assert!(child_events.iter().any(|e| matches!(
             &e.event,
             HarnessEvent::UserMessage { text, .. } if text.contains("quota.rs")
         )));
@@ -9771,8 +10033,8 @@ mod tests {
             &e.event,
             HarnessEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn,
-                ..
-            }
+                turn_id, ..
+            } if turn_id == "sub-toolu_agent_1"
         )));
 
         // Child thinking/Read/text NEVER leaked onto parent events!
